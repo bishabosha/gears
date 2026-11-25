@@ -384,7 +384,7 @@ abstract class Worker(val id: Int, final val handleOwner: HandleOwner) extends T
 }
 
 object Worker {
-  @static private val WakePending = BooleanField[Worker]("wakePending")(_.wakePending, _.wakePending = _)
+  @static private val WakePending = BooleanField[Worker, "wakePending"](_.wakePending, _.wakePending = _)
 
   /** How many futures a worker keeps to resume itself before it shares half of them with a worker that has nothing. */
   inline val SharedBacklog = 4

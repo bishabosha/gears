@@ -349,9 +349,9 @@ abstract class WorkpoolScheduler[I <: Interface { type Op <: AsyncOp & Reentrant
 
 object WorkpoolScheduler {
   @static private val WorkerTicker =
-    IntField[WorkpoolScheduler[?]]("workerTicker")(_.workerTicker, _.workerTicker = _)
+    IntField[WorkpoolScheduler[?], "workerTicker"](_.workerTicker, _.workerTicker = _)
   @static private val FirstFatal =
-    RefField[WorkpoolScheduler[?], Throwable | Null]("firstFatal")(_.firstFatal, _.firstFatal = _)
+    RefField[WorkpoolScheduler[?], Throwable | Null, "firstFatal"](_.firstFatal, _.firstFatal = _)
 
   trait AsyncOp extends TimerOp {
     def setTimeout(timeoutMillis: Long): Unit

@@ -70,5 +70,5 @@ private[shareable] final class Inbox {
 }
 
 private[shareable] object Inbox {
-  @static private val Queued = IntField[Inbox]("queued")(_.queued, _.queued = _)
+  @static private val Queued = IntField[Inbox, "queued"](_.queued, _.queued = _)
 }

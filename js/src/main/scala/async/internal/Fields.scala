@@ -18,15 +18,15 @@ private[async] final class static extends scala.annotation.StaticAnnotation
   *   def add(): Int = Inbox.Queued.getAndIncrement(this)
   *
   * object Inbox:
-  *   @static private val Queued = IntField[Inbox]("queued")(_.queued, _.queued = _)
+  *   @static private val Queued = IntField[Inbox, "queued"](_.queued, _.queued = _)
   * }}}
   *
-  * The field is named, for the platforms that look it up, and read and written, for the one that cannot. A field held
-  * by a `RefField` is declared `AnyRef | Null`, whatever the handle gives it as.
+  * The field is named, in the type, for the platforms that find it by name, and read and written, for the one that
+  * cannot. A field held by a `RefField` is declared `AnyRef | Null`, whatever the handle gives it as.
   */
 private[async] object Fields
 
-private[async] abstract class IntField[C <: AnyRef]:
+private[async] abstract class IntField[C <: AnyRef, N <: String & Singleton]:
   def get(owner: C): Int
   def set(owner: C, value: Int): Unit
   inline def setRelease(owner: C, value: Int): Unit = set(owner, value)
@@ -50,15 +50,15 @@ private[async] abstract class IntField[C <: AnyRef]:
 
 private[async] object IntField:
   @nowarn("msg=anonymous class definition will be duplicated")
-  inline def apply[C <: AnyRef](inline name: String)(
+  inline def apply[C <: AnyRef, N <: String & Singleton](
       inline read: C => Int,
       inline write: (C, Int) => Unit
-  ): IntField[C] =
-    new IntField[C]:
+  ): IntField[C, N] =
+    new IntField[C, N]:
       def get(owner: C): Int = read(owner)
       def set(owner: C, value: Int): Unit = write(owner, value)
 
-private[async] abstract class LongField[C <: AnyRef]:
+private[async] abstract class LongField[C <: AnyRef, N <: String & Singleton]:
   def get(owner: C): Long
   def set(owner: C, value: Long): Unit
   inline def setRelease(owner: C, value: Long): Unit = set(owner, value)
@@ -82,15 +82,15 @@ private[async] abstract class LongField[C <: AnyRef]:
 
 private[async] object LongField:
   @nowarn("msg=anonymous class definition will be duplicated")
-  inline def apply[C <: AnyRef](inline name: String)(
+  inline def apply[C <: AnyRef, N <: String & Singleton](
       inline read: C => Long,
       inline write: (C, Long) => Unit
-  ): LongField[C] =
-    new LongField[C]:
+  ): LongField[C, N] =
+    new LongField[C, N]:
       def get(owner: C): Long = read(owner)
       def set(owner: C, value: Long): Unit = write(owner, value)
 
-private[async] abstract class BooleanField[C <: AnyRef]:
+private[async] abstract class BooleanField[C <: AnyRef, N <: String & Singleton]:
   def get(owner: C): Boolean
   def set(owner: C, value: Boolean): Unit
   inline def setRelease(owner: C, value: Boolean): Unit = set(owner, value)
@@ -106,15 +106,15 @@ private[async] abstract class BooleanField[C <: AnyRef]:
 
 private[async] object BooleanField:
   @nowarn("msg=anonymous class definition will be duplicated")
-  inline def apply[C <: AnyRef](inline name: String)(
+  inline def apply[C <: AnyRef, N <: String & Singleton](
       inline read: C => Boolean,
       inline write: (C, Boolean) => Unit
-  ): BooleanField[C] =
-    new BooleanField[C]:
+  ): BooleanField[C, N] =
+    new BooleanField[C, N]:
       def get(owner: C): Boolean = read(owner)
       def set(owner: C, value: Boolean): Unit = write(owner, value)
 
-private[async] abstract class RefField[C <: AnyRef, T]:
+private[async] abstract class RefField[C <: AnyRef, T, N <: String & Singleton]:
   protected def read(owner: C): AnyRef | Null
   protected def write(owner: C, value: AnyRef | Null): Unit
   inline def get(owner: C): T = read(owner).asInstanceOf[T]
@@ -131,10 +131,10 @@ private[async] abstract class RefField[C <: AnyRef, T]:
 
 private[async] object RefField:
   @nowarn("msg=anonymous class definition will be duplicated")
-  inline def apply[C <: AnyRef, T](inline name: String)(
+  inline def apply[C <: AnyRef, T, N <: String & Singleton](
       inline reader: C => AnyRef | Null,
       inline writer: (C, AnyRef | Null) => Unit
-  ): RefField[C, T] =
-    new RefField[C, T]:
+  ): RefField[C, T, N] =
+    new RefField[C, T, N]:
       protected def read(owner: C): AnyRef | Null = reader(owner)
       protected def write(owner: C, value: AnyRef | Null): Unit = writer(owner, value)

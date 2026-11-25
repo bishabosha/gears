@@ -1,7 +1,7 @@
 package gears.async.internal
 
 import java.lang.invoke.{MethodHandles, VarHandle}
-import scala.compiletime.summonInline
+import scala.compiletime.{constValue, summonInline}
 import scala.reflect.ClassTag
 
 // On the JVM a handle is a `VarHandle`, looked up as its class is initialized. Every method is inline, so that each
@@ -20,25 +20,25 @@ private[async] type static = scala.annotation.static
   *   def add(): Int = Inbox.Queued.getAndIncrement(this)
   *
   * object Inbox:
-  *   @static private val Queued = IntField[Inbox]("queued")(_.queued, _.queued = _)
+  *   @static private val Queued = IntField[Inbox, "queued"](_.queued, _.queued = _)
   * }}}
   *
-  * The field is named, for the platforms that look it up, and read and written, for the one that cannot. A field held
-  * by a `RefField` is declared `AnyRef | Null`, whatever the handle gives it as.
+  * The field is named, in the type, for the platforms that find it by name, and read and written, for the one that
+  * cannot. A field held by a `RefField` is declared `AnyRef | Null`, whatever the handle gives it as.
   */
 private[async] object Fields
 
-private[async] opaque type IntField[C <: AnyRef] = VarHandle
+private[async] opaque type IntField[C <: AnyRef, N <: String & Singleton] = VarHandle
 
 private[async] object IntField:
-  inline def apply[C <: AnyRef](inline name: String)(
+  inline def apply[C <: AnyRef, N <: String & Singleton](
       inline read: C => Int,
       inline write: (C, Int) => Unit
-  ): IntField[C] =
+  ): IntField[C, N] =
     val owner = summonInline[ClassTag[C]].runtimeClass
-    MethodHandles.privateLookupIn(owner, MethodHandles.lookup()).findVarHandle(owner, name, classOf[Int])
+    MethodHandles.privateLookupIn(owner, MethodHandles.lookup()).findVarHandle(owner, constValue[N], classOf[Int])
 
-  extension [C <: AnyRef](field: IntField[C])
+  extension [C <: AnyRef, N <: String & Singleton](field: IntField[C, N])
     inline def get(owner: C): Int = field.getVolatile(owner: AnyRef)
     inline def set(owner: C, value: Int): Unit = field.setVolatile(owner: AnyRef, value)
 
@@ -53,17 +53,17 @@ private[async] object IntField:
     inline def incrementAndGet(owner: C): Int = (field.getAndAdd(owner: AnyRef, 1): Int) + 1
     inline def decrementAndGet(owner: C): Int = (field.getAndAdd(owner: AnyRef, -1): Int) - 1
 
-private[async] opaque type LongField[C <: AnyRef] = VarHandle
+private[async] opaque type LongField[C <: AnyRef, N <: String & Singleton] = VarHandle
 
 private[async] object LongField:
-  inline def apply[C <: AnyRef](inline name: String)(
+  inline def apply[C <: AnyRef, N <: String & Singleton](
       inline read: C => Long,
       inline write: (C, Long) => Unit
-  ): LongField[C] =
+  ): LongField[C, N] =
     val owner = summonInline[ClassTag[C]].runtimeClass
-    MethodHandles.privateLookupIn(owner, MethodHandles.lookup()).findVarHandle(owner, name, classOf[Long])
+    MethodHandles.privateLookupIn(owner, MethodHandles.lookup()).findVarHandle(owner, constValue[N], classOf[Long])
 
-  extension [C <: AnyRef](field: LongField[C])
+  extension [C <: AnyRef, N <: String & Singleton](field: LongField[C, N])
     inline def get(owner: C): Long = field.getVolatile(owner: AnyRef)
     inline def set(owner: C, value: Long): Unit = field.setVolatile(owner: AnyRef, value)
 
@@ -78,17 +78,17 @@ private[async] object LongField:
     inline def incrementAndGet(owner: C): Long = (field.getAndAdd(owner: AnyRef, 1L): Long) + 1L
     inline def decrementAndGet(owner: C): Long = (field.getAndAdd(owner: AnyRef, -1L): Long) - 1L
 
-private[async] opaque type BooleanField[C <: AnyRef] = VarHandle
+private[async] opaque type BooleanField[C <: AnyRef, N <: String & Singleton] = VarHandle
 
 private[async] object BooleanField:
-  inline def apply[C <: AnyRef](inline name: String)(
+  inline def apply[C <: AnyRef, N <: String & Singleton](
       inline read: C => Boolean,
       inline write: (C, Boolean) => Unit
-  ): BooleanField[C] =
+  ): BooleanField[C, N] =
     val owner = summonInline[ClassTag[C]].runtimeClass
-    MethodHandles.privateLookupIn(owner, MethodHandles.lookup()).findVarHandle(owner, name, classOf[Boolean])
+    MethodHandles.privateLookupIn(owner, MethodHandles.lookup()).findVarHandle(owner, constValue[N], classOf[Boolean])
 
-  extension [C <: AnyRef](field: BooleanField[C])
+  extension [C <: AnyRef, N <: String & Singleton](field: BooleanField[C, N])
     inline def get(owner: C): Boolean = field.getVolatile(owner: AnyRef)
     inline def set(owner: C, value: Boolean): Unit = field.setVolatile(owner: AnyRef, value)
 
@@ -98,17 +98,17 @@ private[async] object BooleanField:
       field.compareAndSet(owner: AnyRef, expected, value)
     inline def getAndSet(owner: C, value: Boolean): Boolean = field.getAndSet(owner: AnyRef, value)
 
-private[async] opaque type RefField[C <: AnyRef, T] = VarHandle
+private[async] opaque type RefField[C <: AnyRef, T, N <: String & Singleton] = VarHandle
 
 private[async] object RefField:
-  inline def apply[C <: AnyRef, T](inline name: String)(
+  inline def apply[C <: AnyRef, T, N <: String & Singleton](
       inline read: C => AnyRef | Null,
       inline write: (C, AnyRef | Null) => Unit
-  ): RefField[C, T] =
+  ): RefField[C, T, N] =
     val owner = summonInline[ClassTag[C]].runtimeClass
-    MethodHandles.privateLookupIn(owner, MethodHandles.lookup()).findVarHandle(owner, name, classOf[Object])
+    MethodHandles.privateLookupIn(owner, MethodHandles.lookup()).findVarHandle(owner, constValue[N], classOf[Object])
 
-  extension [C <: AnyRef, T](field: RefField[C, T])
+  extension [C <: AnyRef, T, N <: String & Singleton](field: RefField[C, T, N])
     inline def get(owner: C): T = (field.getVolatile(owner: AnyRef): AnyRef).asInstanceOf[T]
     inline def set(owner: C, value: T): Unit = field.setVolatile(owner: AnyRef, value.asInstanceOf[AnyRef])
     inline def compareAndSet(owner: C, expected: T, value: T): Boolean =

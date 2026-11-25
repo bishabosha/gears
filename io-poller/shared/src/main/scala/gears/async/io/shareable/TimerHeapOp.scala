@@ -46,8 +46,8 @@ trait TimerHeapOp extends WorkpoolScheduler.AsyncOp, WorkpoolScheduler.Reentrant
 }
 
 object AbstractTimerHeapOp {
-  @static private val Claim = RefField[AbstractTimerHeapOp, AnyRef | Null]("claim")(_.claim, _.claim = _)
-  @static private val Result = RefField[AbstractTimerHeapOp, AnyRef | Null]("result")(_.result, _.result = _)
+  @static private val Claim = RefField[AbstractTimerHeapOp, AnyRef | Null, "claim"](_.claim, _.claim = _)
+  @static private val Result = RefField[AbstractTimerHeapOp, AnyRef | Null, "result"](_.result, _.result = _)
 }
 
 abstract class AbstractTimerHeapOp private[shareable] ()
@@ -316,7 +316,7 @@ abstract class AbstractTimerHeapOp private[shareable] ()
 
 object SingleUseAbstractTimerHeapOp {
   @static private val SpentState =
-    IntField[SingleUseAbstractTimerHeapOp]("spentState")(_.spentState, _.spentState = _)
+    IntField[SingleUseAbstractTimerHeapOp, "spentState"](_.spentState, _.spentState = _)
 }
 
 abstract class SingleUseAbstractTimerHeapOp extends AbstractTimerHeapOp {
@@ -343,7 +343,7 @@ abstract class SingleUseAbstractTimerHeapOp extends AbstractTimerHeapOp {
 
 object RepeatableAbstractTimerHeapOp {
   @static private val Entered =
-    BooleanField[RepeatableAbstractTimerHeapOp]("entered")(_.entered, _.entered = _)
+    BooleanField[RepeatableAbstractTimerHeapOp, "entered"](_.entered, _.entered = _)
 }
 
 abstract class RepeatableAbstractTimerHeapOp extends AbstractTimerHeapOp with Repeatable {

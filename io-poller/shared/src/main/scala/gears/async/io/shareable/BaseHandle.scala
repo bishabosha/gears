@@ -49,7 +49,7 @@ trait CloseListener:
 
 object AbstractBaseHandle:
   @static private val CloseListening =
-    RefField[AbstractBaseHandle, CloseListener | Closed.type | Null]("closeListener")(
+    RefField[AbstractBaseHandle, CloseListener | Closed.type | Null, "closeListener"](
       _.closeListener,
       _.closeListener = _
     )

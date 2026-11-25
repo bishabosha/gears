@@ -168,7 +168,7 @@ final class FifoRead(fd: Int, owner: HandleOwner)
   override protected def beforeDescriptorCloses(): Unit = if LinktimeInfo.isMac then FifoWatcher.forget(fd)
 
 object FifoRead:
-  @static private val LookPending = BooleanField[FifoRead]("lookPending")(_.lookPending, _.lookPending = _)
+  @static private val LookPending = BooleanField[FifoRead, "lookPending"](_.lookPending, _.lookPending = _)
 
   /** How long a read waits before its descriptor is watched with `select`. */
   inline val WatchAfterNanos = 1_000_000L

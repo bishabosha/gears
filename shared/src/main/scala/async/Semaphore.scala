@@ -78,7 +78,7 @@ class Semaphore(initialValue: Int) extends Async.Source[Semaphore.Guard]:
             onComplete(listener)
 
 object Semaphore:
-  @static private val Value = IntField[Semaphore]("value")(_.value, _.value = _)
+  @static private val Value = IntField[Semaphore, "value"](_.value, _.value = _)
 
   /** A guard that marks a single usage of the [[Semaphore]]. Implements [[java.lang.AutoCloseable]] so it can be used
     * as a try-with-resource (e.g. with [[scala.util.Using]]).

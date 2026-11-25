@@ -38,7 +38,7 @@ abstract class AbstractMakeTimerOp(duration: FiniteDuration) extends RepeatableA
 
 object AbstractMakeDeadlineOp {
   @static private val MyDeadline =
-    LongField[AbstractMakeDeadlineOp]("myDeadline")(_.myDeadline, _.myDeadline = _)
+    LongField[AbstractMakeDeadlineOp, "myDeadline"](_.myDeadline, _.myDeadline = _)
 }
 
 abstract class AbstractMakeDeadlineOp(initial: Long) extends RepeatableAbstractTimerHeapOp with Deadline {

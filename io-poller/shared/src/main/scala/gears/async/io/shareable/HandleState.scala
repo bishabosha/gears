@@ -29,7 +29,7 @@ object HandleState:
   private inline def wordOf(state: Int, claimed: Long): Long = (state.toLong << StateShift) | claimed
 
   object Holder:
-    @static private val Word = LongField[Holder]("word")(_.word, _.word = _)
+    @static private val Word = LongField[Holder, "word"](_.word, _.word = _)
 
   abstract class Holder:
     @volatile private var word: Long = wordOf(UnenteredState, 0L)

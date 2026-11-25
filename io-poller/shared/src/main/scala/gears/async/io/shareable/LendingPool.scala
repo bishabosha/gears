@@ -75,6 +75,6 @@ object LendingPool {
   }
 
   private object Lent {
-    @static private val Released = BooleanField[Lent]("released")(_.released, _.released = _)
+    @static private val Released = BooleanField[Lent, "released"](_.released, _.released = _)
   }
 }

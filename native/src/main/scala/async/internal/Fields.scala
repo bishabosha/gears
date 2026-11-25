@@ -1,10 +1,13 @@
 package gears.async.internal
 
-import java.lang.invoke.VarHandle
+import scala.compiletime.constValue
+import scala.scalanative.libc.stdatomic.memory_order.memory_order_release
+import scala.scalanative.libc.stdatomic.{AtomicBool, AtomicInt, AtomicLongLong, AtomicRef}
+import scala.scalanative.runtime.{Intrinsics, fromRawPtr}
 
-// On Scala Native a handle is a `VarHandle`, which its compiler makes of a lookup whose class, name and type are all
-// literals where it is written: a macro writes it (`FieldMacros`). The methods are not inline: a call of a `VarHandle`
-// in an inline method does not compile in a project that also defines a macro, and the optimizer inlines them.
+// On Scala Native a handle is nothing at run time: the field's name is in the handle's type, and each use is the
+// atomic instruction on the field's address, which the compiler finds by that name (`classFieldRawPtr`), as its own
+// library's atomic classes do on theirs. A `VarHandle` is a look-up and several calls for each use here (0.5.13).
 
 /** Marks a handle as a static field of its class. */
 private[async] type static = scala.annotation.static
@@ -19,90 +22,97 @@ private[async] type static = scala.annotation.static
   *   def add(): Int = Inbox.Queued.getAndIncrement(this)
   *
   * object Inbox:
-  *   @static private val Queued = IntField[Inbox]("queued")(_.queued, _.queued = _)
+  *   @static private val Queued = IntField[Inbox, "queued"](_.queued, _.queued = _)
   * }}}
   *
-  * The field is named, for the platforms that look it up, and read and written, for the one that cannot. A field held
-  * by a `RefField` is declared `AnyRef | Null`, whatever the handle gives it as.
+  * The field is named, in the type, for the platforms that find it by name, and read and written, for the one that
+  * cannot. A field held by a `RefField` is declared `AnyRef | Null`, whatever the handle gives it as.
   */
 private[async] object Fields
 
-private[async] opaque type IntField[C <: AnyRef] = VarHandle
+private[async] final class IntField[C <: AnyRef, N <: String & Singleton] private ()
 
 private[async] object IntField:
-  inline def apply[C <: AnyRef](inline name: String)(
+  inline def apply[C <: AnyRef, N <: String & Singleton](
       inline read: C => Int,
       inline write: (C, Int) => Unit
-  ): IntField[C] = ${ FieldMacros.int[C]('name) }
+  ): IntField[C, N] = null.asInstanceOf[IntField[C, N]]
 
-  extension [C <: AnyRef](field: IntField[C])
-    def get(owner: C): Int = field.getVolatile(owner: AnyRef)
-    def set(owner: C, value: Int): Unit = field.setVolatile(owner: AnyRef, value)
+  extension [C <: AnyRef, N <: String & Singleton](field: IntField[C, N])
+    private inline def atomic(owner: C): AtomicInt =
+      new AtomicInt(fromRawPtr(Intrinsics.classFieldRawPtr(owner, constValue[N])))
+    inline def get(owner: C): Int = atomic(owner).load()
+    inline def set(owner: C, value: Int): Unit = atomic(owner).store(value)
 
     /** As `lazySet`: the write is not followed by the barrier a volatile one is. */
-    def setRelease(owner: C, value: Int): Unit = field.setRelease(owner: AnyRef, value)
-    def compareAndSet(owner: C, expected: Int, value: Int): Boolean =
-      field.compareAndSet(owner: AnyRef, expected, value)
-    def getAndSet(owner: C, value: Int): Int = field.getAndSet(owner: AnyRef, value)
-    def getAndAdd(owner: C, delta: Int): Int = (field.getAndAdd(owner: AnyRef, delta): Int)
-    def getAndIncrement(owner: C): Int = (field.getAndAdd(owner: AnyRef, 1): Int)
-    def getAndDecrement(owner: C): Int = (field.getAndAdd(owner: AnyRef, -1): Int)
-    def incrementAndGet(owner: C): Int = (field.getAndAdd(owner: AnyRef, 1): Int) + 1
-    def decrementAndGet(owner: C): Int = (field.getAndAdd(owner: AnyRef, -1): Int) - 1
+    inline def setRelease(owner: C, value: Int): Unit = atomic(owner).store(value, memory_order_release)
+    inline def compareAndSet(owner: C, expected: Int, value: Int): Boolean =
+      atomic(owner).compareExchangeStrong(expected, value)
+    inline def getAndSet(owner: C, value: Int): Int = atomic(owner).exchange(value)
+    inline def getAndAdd(owner: C, delta: Int): Int = atomic(owner).fetchAdd(delta)
+    inline def getAndIncrement(owner: C): Int = atomic(owner).fetchAdd(1)
+    inline def getAndDecrement(owner: C): Int = atomic(owner).fetchAdd(-1)
+    inline def incrementAndGet(owner: C): Int = atomic(owner).fetchAdd(1) + 1
+    inline def decrementAndGet(owner: C): Int = atomic(owner).fetchAdd(-1) - 1
 
-private[async] opaque type LongField[C <: AnyRef] = VarHandle
+private[async] final class LongField[C <: AnyRef, N <: String & Singleton] private ()
 
 private[async] object LongField:
-  inline def apply[C <: AnyRef](inline name: String)(
+  inline def apply[C <: AnyRef, N <: String & Singleton](
       inline read: C => Long,
       inline write: (C, Long) => Unit
-  ): LongField[C] = ${ FieldMacros.long[C]('name) }
+  ): LongField[C, N] = null.asInstanceOf[LongField[C, N]]
 
-  extension [C <: AnyRef](field: LongField[C])
-    def get(owner: C): Long = field.getVolatile(owner: AnyRef)
-    def set(owner: C, value: Long): Unit = field.setVolatile(owner: AnyRef, value)
+  extension [C <: AnyRef, N <: String & Singleton](field: LongField[C, N])
+    private inline def atomic(owner: C): AtomicLongLong =
+      new AtomicLongLong(fromRawPtr(Intrinsics.classFieldRawPtr(owner, constValue[N])))
+    inline def get(owner: C): Long = atomic(owner).load()
+    inline def set(owner: C, value: Long): Unit = atomic(owner).store(value)
 
     /** As `lazySet`: the write is not followed by the barrier a volatile one is. */
-    def setRelease(owner: C, value: Long): Unit = field.setRelease(owner: AnyRef, value)
-    def compareAndSet(owner: C, expected: Long, value: Long): Boolean =
-      field.compareAndSet(owner: AnyRef, expected, value)
-    def getAndSet(owner: C, value: Long): Long = field.getAndSet(owner: AnyRef, value)
-    def getAndAdd(owner: C, delta: Long): Long = (field.getAndAdd(owner: AnyRef, delta): Long)
-    def getAndIncrement(owner: C): Long = (field.getAndAdd(owner: AnyRef, 1L): Long)
-    def getAndDecrement(owner: C): Long = (field.getAndAdd(owner: AnyRef, -1L): Long)
-    def incrementAndGet(owner: C): Long = (field.getAndAdd(owner: AnyRef, 1L): Long) + 1L
-    def decrementAndGet(owner: C): Long = (field.getAndAdd(owner: AnyRef, -1L): Long) - 1L
+    inline def setRelease(owner: C, value: Long): Unit = atomic(owner).store(value, memory_order_release)
+    inline def compareAndSet(owner: C, expected: Long, value: Long): Boolean =
+      atomic(owner).compareExchangeStrong(expected, value)
+    inline def getAndSet(owner: C, value: Long): Long = atomic(owner).exchange(value)
+    inline def getAndAdd(owner: C, delta: Long): Long = atomic(owner).fetchAdd(delta)
+    inline def getAndIncrement(owner: C): Long = atomic(owner).fetchAdd(1L)
+    inline def getAndDecrement(owner: C): Long = atomic(owner).fetchAdd(-1L)
+    inline def incrementAndGet(owner: C): Long = atomic(owner).fetchAdd(1L) + 1L
+    inline def decrementAndGet(owner: C): Long = atomic(owner).fetchAdd(-1L) - 1L
 
-private[async] opaque type BooleanField[C <: AnyRef] = VarHandle
+private[async] final class BooleanField[C <: AnyRef, N <: String & Singleton] private ()
 
 private[async] object BooleanField:
-  inline def apply[C <: AnyRef](inline name: String)(
+  inline def apply[C <: AnyRef, N <: String & Singleton](
       inline read: C => Boolean,
       inline write: (C, Boolean) => Unit
-  ): BooleanField[C] = ${ FieldMacros.boolean[C]('name) }
+  ): BooleanField[C, N] = null.asInstanceOf[BooleanField[C, N]]
 
-  extension [C <: AnyRef](field: BooleanField[C])
-    def get(owner: C): Boolean = field.getVolatile(owner: AnyRef)
-    def set(owner: C, value: Boolean): Unit = field.setVolatile(owner: AnyRef, value)
+  extension [C <: AnyRef, N <: String & Singleton](field: BooleanField[C, N])
+    private inline def atomic(owner: C): AtomicBool =
+      new AtomicBool(fromRawPtr(Intrinsics.classFieldRawPtr(owner, constValue[N])))
+    inline def get(owner: C): Boolean = atomic(owner).load()
+    inline def set(owner: C, value: Boolean): Unit = atomic(owner).store(value)
 
     /** As `lazySet`: the write is not followed by the barrier a volatile one is. */
-    def setRelease(owner: C, value: Boolean): Unit = field.setRelease(owner: AnyRef, value)
-    def compareAndSet(owner: C, expected: Boolean, value: Boolean): Boolean =
-      field.compareAndSet(owner: AnyRef, expected, value)
-    def getAndSet(owner: C, value: Boolean): Boolean = field.getAndSet(owner: AnyRef, value)
+    inline def setRelease(owner: C, value: Boolean): Unit = atomic(owner).store(value, memory_order_release)
+    inline def compareAndSet(owner: C, expected: Boolean, value: Boolean): Boolean =
+      atomic(owner).compareExchangeStrong(expected, value)
+    inline def getAndSet(owner: C, value: Boolean): Boolean = atomic(owner).exchange(value)
 
-private[async] opaque type RefField[C <: AnyRef, T] = VarHandle
+private[async] final class RefField[C <: AnyRef, T, N <: String & Singleton] private ()
 
 private[async] object RefField:
-  inline def apply[C <: AnyRef, T](inline name: String)(
+  inline def apply[C <: AnyRef, T, N <: String & Singleton](
       inline read: C => AnyRef | Null,
       inline write: (C, AnyRef | Null) => Unit
-  ): RefField[C, T] = ${ FieldMacros.ref[C]('name) }
+  ): RefField[C, T, N] = null.asInstanceOf[RefField[C, T, N]]
 
-  extension [C <: AnyRef, T](field: RefField[C, T])
-    def get(owner: C): T = (field.getVolatile(owner: AnyRef): AnyRef).asInstanceOf[T]
-    def set(owner: C, value: T): Unit = field.setVolatile(owner: AnyRef, value.asInstanceOf[AnyRef])
-    def compareAndSet(owner: C, expected: T, value: T): Boolean =
-      field.compareAndSet(owner: AnyRef, expected.asInstanceOf[AnyRef], value.asInstanceOf[AnyRef])
-    def getAndSet(owner: C, value: T): T =
-      (field.getAndSet(owner: AnyRef, value.asInstanceOf[AnyRef]): AnyRef).asInstanceOf[T]
+  extension [C <: AnyRef, T, N <: String & Singleton](field: RefField[C, T, N])
+    private inline def atomic(owner: C): AtomicRef[AnyRef] =
+      new AtomicRef[AnyRef](fromRawPtr(Intrinsics.classFieldRawPtr(owner, constValue[N])))
+    inline def get(owner: C): T = atomic(owner).load().asInstanceOf[T]
+    inline def set(owner: C, value: T): Unit = atomic(owner).store(value.asInstanceOf[AnyRef])
+    inline def compareAndSet(owner: C, expected: T, value: T): Boolean =
+      atomic(owner).compareExchangeStrong(expected.asInstanceOf[AnyRef], value.asInstanceOf[AnyRef])
+    inline def getAndSet(owner: C, value: T): T = atomic(owner).exchange(value.asInstanceOf[AnyRef]).asInstanceOf[T]

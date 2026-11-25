@@ -111,7 +111,7 @@ object Future:
 
   private object CoreFuture:
     @static private val CancelRequested =
-      BooleanField[CoreFuture[?]]("cancelRequested")(_.cancelRequested, _.cancelRequested = _)
+      BooleanField[CoreFuture[?], "cancelRequested"](_.cancelRequested, _.cancelRequested = _)
 
   /** A future that is completed by evaluating `body` as a separate asynchronous operation in the given `scheduler`
     */

@@ -41,7 +41,7 @@ private[nio] type NioChannelWritable = NioWritable & NioChannelHandle
   * for a worker's selector to report the channel ready if it could not be done.
   */
 object NioChannelHandle:
-  @static private val Releasing = IntField[NioChannelHandle]("releasing")(_.releasing, _.releasing = _)
+  @static private val Releasing = IntField[NioChannelHandle, "releasing"](_.releasing, _.releasing = _)
 
 abstract class NioChannelHandle(val channel: SelectableChannel, owner: HandleOwner)
     extends AbstractBaseHandle(owner),
