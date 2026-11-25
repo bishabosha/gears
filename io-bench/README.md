@@ -24,7 +24,7 @@ another branch's.
 sbt "ioCapBenchJVM/run --backend threads --workers 4 --scale 0.5 --repeat 5"
 sbt "ioCapBenchJVM/run --backend pool --workers 4 --scenarios pipe-pingpong,tcp-pingpong"
 
-SCALA_NATIVE_NIGHTLY=1 sbt --server ioCapBenchNative/nativeLink
+sbt ioCapBenchNative/nativeLink
 SCALANATIVE_GC_TRAP_BASED_YIELDPOINTS=0 target/out/native0.5/scala-3.9.0/iocapbench/iocapbench --workers 4
 
 sbt ioCapBenchJS/fullLinkJS
@@ -35,11 +35,6 @@ node target/out/sjs1/scala-3.9.0/iocapbench/iocapbench-opt/main.js --scenarios t
 `--connections` is how many pairs the concurrent scenarios run (64 unless given). A scenario that needs a capability
 the backend lacks is skipped: FIFOs and Unix datagram sockets on the JVM; pipes, blocking calls and Unix datagram
 sockets on Node.js, which needs version 26 or later.
-
-A release build for Scala Native needs the nightly (`SCALA_NATIVE_NIGHTLY=1`): on 0.5.12 multithreaded release builds
-crash. sbt reads that as a JVM of its starts, and `sbt` alone is a thin client of whatever server is running for the
-directory, an IDE's as likely as not, started without it: `sbt --server` is a JVM of its own. The build refuses to link
-the bench with the release.
 
 ## Comparing with another branch
 
@@ -52,7 +47,7 @@ scala-cli run io-bench/compare -- --help
 
 `Compare` checks the other branch out in a worktree under `target/io-bench-compare`, copies this bench into it with
 that branch's `BenchMain`s, builds both sides, runs each configuration and writes a table for each platform. It
-restarts sbt's server with the nightly switch, and shuts it down when it is done. A full run takes about an hour.
+runs sbt as a server of its own, and shuts it down when it is done. A full run takes about an hour.
 
 On the JVM a configuration is one process that repeats the scenarios, with the first repeats dropped as warm-up. On
 Scala Native a configuration is run several times. Each figure is a median, from one machine with other programs

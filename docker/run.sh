@@ -4,7 +4,7 @@
 #
 #   docker/run.sh                                          a shell
 #   docker/run.sh sbt --batch ioPollerNative/testFull      the native backend's tests, over epoll
-#   SCALA_NATIVE_NIGHTLY=1 docker/run.sh sbt --batch ioCapBenchNative/nativeLink
+#   docker/run.sh sbt --batch ioCapBenchNative/nativeLink
 #
 # The copy, and what sbt and coursier download, are kept in volumes between runs, so only the first is slow. The
 # host's tree is mounted read-only: nothing the container builds comes back to it. What an editor leaves in the tree
@@ -27,6 +27,5 @@ exec docker run --rm ${tty[@]+"${tty[@]}"} \
   -v gears-linux-cache:/root/.cache \
   -v gears-linux-ivy:/root/.ivy2 \
   -v gears-linux-sbt:/root/.sbt \
-  -e SCALA_NATIVE_NIGHTLY="${SCALA_NATIVE_NIGHTLY:-}" \
   -e SCALANATIVE_GC_TRAP_BASED_YIELDPOINTS="${SCALANATIVE_GC_TRAP_BASED_YIELDPOINTS:-}" \
   "$image" bash -c "$sync && exec \"\$@\"" -- "$@"

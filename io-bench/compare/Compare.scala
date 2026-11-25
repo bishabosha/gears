@@ -14,7 +14,7 @@ import scala.jdk.CollectionConverters.*
   * JVM that repeats the scenarios, of which the first repeats, the warm-up, are dropped. kqueue's run as release
   * binaries, each configuration several times over. A figure is the median of what is kept.
   *
-  * sbt's server is restarted with `SCALA_NATIVE_NIGHTLY=1`, which the release builds need, and shut down at the end.
+  * sbt is run as a server of its own for each side, and shut down at the end.
   */
 object Compare {
   final case class Options(
@@ -55,8 +55,6 @@ object Compare {
 
   // ---- processes
 
-  private val nightly = Map("SCALA_NATIVE_NIGHTLY" -> "1")
-
   /** Runs `command` in `dir`, and gives its exit code and its output, standard error with it. */
   private def exec(dir: File, env: Map[String, String], command: String*): (Int, String) = {
     val builder = new ProcessBuilder(command*).directory(dir).redirectErrorStream(true)
@@ -85,7 +83,7 @@ object Compare {
     output
   }
 
-  private def sbt(dir: File, command: String): String = checked(dir, nightly, "sbt", "--server", "-batch", "-no-colors", command)
+  private def sbt(dir: File, command: String): String = checked(dir, Map.empty, "sbt", "--server", "-batch", "-no-colors", command)
 
   private def git(dir: File, args: String*): String = checked(dir, Map.empty, ("git" +: args)*).trim
 
@@ -116,12 +114,25 @@ object Compare {
     Files.deleteIfExists(dir.toPath.resolve("io-bench/native/src/main/scala/gears/async/io/bench/SuspendBench.scala")): Unit
     // What this branch's bench shares between the JVM and Scala Native alone is, for a build of those two, shared.
     copyTree(bench.resolve("jvm-native"), dir.toPath.resolve("io-bench").resolve("shared"))
-    // The same Scala Native nightly on both sides: the other branch's build is told this one's.
-    val nightlyVersion = """0\.5\.\d+-\d+-[0-9a-f]+-SNAPSHOT""".r
+    // The same Scala Native on both sides: the other branch's build is told this one's, and one from when the bench
+    // was linked with snapshots alone is not to refuse a release.
+    val pluginVersion = """("sbt-scala-native"\s*%\s*)(\(if[^\n]*\)|"[^"\n]*")""".r
     val plugins = "project/plugins.sbt"
-    nightlyVersion.findFirstIn(Files.readString(root.toPath.resolve(plugins))).foreach { ours =>
+    pluginVersion.findFirstMatchIn(Files.readString(root.toPath.resolve(plugins))).foreach { ours =>
       val theirs = dir.toPath.resolve(plugins)
-      Files.writeString(theirs, nightlyVersion.replaceAllIn(Files.readString(theirs), ours))
+      val told = pluginVersion.replaceAllIn(
+        Files.readString(theirs),
+        found => java.util.regex.Matcher.quoteReplacement(found.group(1) + ours.group(2))
+      )
+      Files.writeString(theirs, told)
+      val theirBuild = dir.toPath.resolve("build.sbt")
+      Files.writeString(
+        theirBuild,
+        Files
+          .readString(theirBuild)
+          .replace("if (asked != nightly)", "if (false)")
+          .replace("if (!scala.scalanative.nir.Versions.current.contains(\"SNAPSHOT\"))", "if (false)")
+      )
     }
     val main = "src/main/scala/gears/async/io/bench/BenchMain.scala"
     for platform <- Seq("jvm", "native") do
@@ -135,15 +146,10 @@ object Compare {
     Side(options.other, dir, git(dir, "rev-parse", "--short", "HEAD"))
   }
 
-  /** The Scala Native a side's bench is linked with, as its build resolves it: checked to be a nightly, since the
-    * release is what a build falls back to, saying nothing, when sbt is not given the environment that asks for one.
-    */
+  /** The Scala Native a side's bench is linked with, as its build resolves it. */
   private def nativeVersion(side: Side): String = {
     val listed = sbt(side.dir, "show ioCapBenchNative/libraryDependencies")
-    val version = """org\.scala-native:nativelib:([^\s,:]+)""".r.findFirstMatchIn(listed).map(_.group(1)).getOrElse("unknown")
-    if !version.contains("SNAPSHOT") then
-      throw new IllegalStateException(s"${side.dir}: the bench would be linked with Scala Native $version, not a nightly")
-    version
+    """org\.scala-native:nativelib:([^\s,:]+)""".r.findFirstMatchIn(listed).map(_.group(1)).getOrElse("unknown")
   }
 
   // ---- running
@@ -168,7 +174,7 @@ object Compare {
   /** One JVM that repeats the scenarios: the median of each one's figures after the warm-up. */
   private def runJvm(config: Config, options: Options): Map[String, Double] = {
     val args = benchArgs(config, options.jvmScale, options.jvmRepeats, options).mkString(" ")
-    val (_, output) = exec(config.side.dir, nightly, "sbt", "--server", "-batch", "-no-colors", s"ioCapBenchJVM/run $args")
+    val (_, output) = exec(config.side.dir, Map.empty, "sbt", "--server", "-batch", "-no-colors", s"ioCapBenchJVM/run $args")
     figures(output).groupMap(_._1)(_._2).view.mapValues(all => median(all.drop(options.jvmWarmups))).toMap
   }
 
@@ -220,7 +226,7 @@ object Compare {
     val dirty = git(root, "status", "--porcelain", "--untracked-files=no").nonEmpty
     val other = otherSide(root, options)
     val sides = Seq(here, other)
-    // The servers may be running without the nightly plugin: each side's is started afresh, and stopped at the end.
+    // Each side's sbt is a server of its own: whichever is running is stopped first, and the one started here at the end.
     sides.foreach(side => exec(side.dir, Map.empty, "sbt", "-batch", "shutdown"))
     val report = new StringBuilder
     val order = mutable.LinkedHashSet[String]()
@@ -248,7 +254,7 @@ object Compare {
           val figures = runJvm(config, options)
           config -> figures
         }.toMap
-        val names = figures(exec(here.dir, nightly, "sbt", "--server", "-batch", "-no-colors", "ioCapBenchJVM/run --scale 0.001")._2).map(_._1)
+        val names = figures(exec(here.dir, Map.empty, "sbt", "--server", "-batch", "-no-colors", "ioCapBenchJVM/run --scale 0.001")._2).map(_._1)
         names.foreach(order += _)
         report ++= s"\n## JVM\n\n${first(root, "java", "-version")}. `threads` is `NioBackend` on four selector workers and "
         report ++= "`pool` is `NioPoolBackend`, with the number of workers; `caller` is the other branch's `NioOnCaller` "

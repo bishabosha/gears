@@ -109,21 +109,10 @@ object Stacks {
       version: () => String
   )
 
-  /** For sbt, which is run as a JVM of its own (`--server`): as the thin client of a server already running, an IDE's
-    * say, it would build with that server's environment, and so with Scala Native's release, saying nothing.
-    */
-  private val nightly = Map("SCALA_NATIVE_NIGHTLY" -> "1")
-
-  /** The Scala Native the bench is linked with, as the build resolves it: checked to be a nightly, since the release is
-    * what a build falls back to, saying nothing, when sbt is not given the environment that asks for one.
-    */
+  /** The Scala Native the bench is linked with, as the build resolves it. */
   private def nativeVersion(root: File): String = {
-    val listed = checked(root, nightly, "sbt", "--server", "-batch", "-no-colors", "show ioCapBenchNative/libraryDependencies")
-    val version =
-      """org\.scala-native:nativelib:([^\s,:]+)""".r.findFirstMatchIn(listed).map(_.group(1)).getOrElse("unknown")
-    if !version.contains("SNAPSHOT") then
-      throw new IllegalStateException(s"The bench would be linked with Scala Native $version, not a nightly")
-    version
+    val listed = checked(root, Map.empty, "sbt", "--server", "-batch", "-no-colors", "show ioCapBenchNative/libraryDependencies")
+    """org\.scala-native:nativelib:([^\s,:]+)""".r.findFirstMatchIn(listed).map(_.group(1)).getOrElse("unknown")
   }
 
   /** The release binary sbt linked for the bench. */
@@ -187,8 +176,7 @@ object Stacks {
         "gears kqueue",
         threaded = true,
         () => {
-          nativeVersion(root): Unit // checked before anything is linked
-          checked(root, nightly, "sbt", "--server", "-batch", "-no-colors", "ioCapBenchNative/nativeLink")
+          checked(root, Map.empty, "sbt", "--server", "-batch", "-no-colors", "ioCapBenchNative/nativeLink")
           ()
         },
         () => Seq(nativeBinary(root).getPath()),
@@ -200,11 +188,10 @@ object Stacks {
         "nio-pool",
         "gears NIO pool",
         threaded = true,
-        () => { checked(root, nightly, "sbt", "--server", "-batch", "-no-colors", "ioCapBenchJVM/compile"); () },
+        () => { checked(root, Map.empty, "sbt", "--server", "-batch", "-no-colors", "ioCapBenchJVM/compile"); () },
         // sbt forks the bench with the flag the pool backend needs; its own JVM only waits meanwhile.
         () => Seq("sbt", "--server", "-batch", "-no-colors"),
         root,
-        env = nightly,
         extraArgs = Seq("--backend", "pool"),
         version = () => "`NioPoolBackend`, with `--add-opens java.base/java.lang=ALL-UNNAMED`"
       ),
@@ -212,10 +199,9 @@ object Stacks {
         "nio-threads",
         "gears NIO threads",
         threaded = true,
-        () => { checked(root, nightly, "sbt", "--server", "-batch", "-no-colors", "ioCapBenchJVM/compile"); () },
+        () => { checked(root, Map.empty, "sbt", "--server", "-batch", "-no-colors", "ioCapBenchJVM/compile"); () },
         () => Seq("sbt", "--server", "-batch", "-no-colors"),
         root,
-        env = nightly,
         extraArgs = Seq("--backend", "threads"),
         version = () => "`NioBackend`, its futures on the JDK's virtual threads"
       ), {
@@ -233,7 +219,7 @@ object Stacks {
           "gears-node",
           "gears on Node.js",
           threaded = false,
-          () => { checked(root, nightly, "sbt", "--server", "-batch", "-no-colors", "ioCapBenchJS/fullLinkJS"); () },
+          () => { checked(root, Map.empty, "sbt", "--server", "-batch", "-no-colors", "ioCapBenchJS/fullLinkJS"); () },
           () => Seq("node", main().getPath()),
           root,
           version = () => "`NodeBackend`, Scala.js on WebAssembly with JSPI, Node.js " + first(root, "node", "--version")
@@ -394,7 +380,8 @@ object Stacks {
     val chosen = stacks(root).filter(stack => options.stacks.forall(_.contains(stack.name)))
     val commit = checked(root, Map.empty, "git", "rev-parse", "--short", "HEAD").trim
     val dirty = checked(root, Map.empty, "git", "status", "--porcelain", "--untracked-files=no").trim.nonEmpty
-    // sbt's server may be running without the nightly plugin: it is started afresh, and stopped at the end.
+    // sbt is run as a server of its own (`--server`), not as the client of one an IDE keeps: whichever is running is
+    // stopped first, and the one started here at the end.
     val usesSbt = chosen.exists(stack => stack.name == "kqueue" || stack.name == "gears-node" || viaSbtRun(stack.name))
     if usesSbt then stopSbt(root)
     val report = new StringBuilder
