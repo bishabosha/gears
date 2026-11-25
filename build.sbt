@@ -146,9 +146,7 @@ lazy val ioReferenceDemos =
 // over selectors (`gears.async.io.nio`), on Scala Native the system's own event queue (`gears.async.io.eventpolling`),
 // kqueue on macOS and FreeBSD and epoll on Linux, and on Scala.js Node's event loop (`gears.async.io.node`), for
 // programs linked to WebAssembly, which suspend with JSPI. `shared` is what all three have in common, and
-// `jvm-native` what the two with threads do besides: the pool of workers, their inboxes, and what waits on them. The
-// native side's resources override `setjmp` and `longjmp` in every program that links it with `_setjmp` and
-// `_longjmp`, which leave the signal mask alone (see setjmp_override.S).
+// `jvm-native` what the two with threads do besides: the pool of workers, their inboxes, and what waits on them.
 lazy val ioPoller =
   crossProject(JSPlatform, JVMPlatform, NativePlatform)
     .crossType(CrossType.Full)
