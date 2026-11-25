@@ -1,7 +1,8 @@
 package gears.async
 
 import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.atomic.AtomicInteger
+
+import internal.{IntField, static}
 
 /** A semaphore that manages a number of grants. One can wait to obtain a grant (with [[acquire]]) and return it to the
   * semaphore (with [[release]]).
@@ -11,12 +12,12 @@ import java.util.concurrent.atomic.AtomicInteger
   */
 class Semaphore(initialValue: Int) extends Async.Source[Semaphore.Guard]:
   self =>
-  private val value = AtomicInteger(initialValue)
+  @volatile private var value: Int = initialValue
   private val waiting = ConcurrentLinkedQueue[Listener[Semaphore.Guard]]()
 
   override def onComplete(k: Listener[Semaphore.Guard]): Unit =
     if k.acquireLock() then // if k is gone, we are done
-      if value.getAndDecrement() > 0 then
+      if Semaphore.Value.getAndDecrement(this) > 0 then
         // we got a ticket
         k.complete(guard, this)
       else
@@ -29,12 +30,26 @@ class Semaphore(initialValue: Int) extends Async.Source[Semaphore.Guard]:
 
   override def poll(k: Listener[Semaphore.Guard]): Boolean =
     if !k.acquireLock() then return true
-    val success = value.getAndUpdate(i => if i > 0 then i - 1 else i) > 0
+    val success = takeIfPositive()
     if success then k.complete(guard, self) else k.releaseLock()
     success
 
   override def poll(): Option[Semaphore.Guard] =
-    if value.getAndUpdate(i => if i > 0 then i - 1 else i) > 0 then Some(guard) else None
+    if takeIfPositive() then Some(guard) else None
+
+  /** Takes a grant if there is one: whether it did. */
+  private def takeIfPositive(): Boolean =
+    var current = Semaphore.Value.get(this)
+    while current > 0 && !Semaphore.Value.compareAndSet(this, current, current - 1) do
+      current = Semaphore.Value.get(this)
+    current > 0
+
+  /** Gives back a grant that is owed, if one is: whether none was, and the count is left as it is. */
+  private def nothingOwed(): Boolean =
+    var current = Semaphore.Value.get(this)
+    while current < 0 && !Semaphore.Value.compareAndSet(this, current, current + 1) do
+      current = Semaphore.Value.get(this)
+    current >= 0
 
   /** Decrease the number of grants available from this semaphore, possibly waiting if none is available.
     *
@@ -49,7 +64,7 @@ class Semaphore(initialValue: Int) extends Async.Source[Semaphore.Guard]:
       */
     def release(): Unit =
       // if value is < 0, a ticket is missing anyway -> do nothing now
-      if value.getAndUpdate(i => if i < 0 then i + 1 else i) >= 0 then
+      if nothingOwed() then
         // we kept the ticket for now
 
         var listener = waiting.poll()
@@ -57,12 +72,14 @@ class Semaphore(initialValue: Int) extends Async.Source[Semaphore.Guard]:
         // if listener not null, then we quit because listener was completed -> ticket is reused -> we are done
 
         // if listener is null, return the ticket by incrementing, then recheck waiting queue (if incremented to >0)
-        if listener == null && value.getAndIncrement() >= 0 then
+        if listener == null && Semaphore.Value.getAndIncrement(self) >= 0 then
           listener = waiting.poll()
           if listener != null then // if null now, we are done
             onComplete(listener)
 
 object Semaphore:
+  @static private val Value = IntField[Semaphore]("value")(_.value, _.value = _)
+
   /** A guard that marks a single usage of the [[Semaphore]]. Implements [[java.lang.AutoCloseable]] so it can be used
     * as a try-with-resource (e.g. with [[scala.util.Using]]).
     */

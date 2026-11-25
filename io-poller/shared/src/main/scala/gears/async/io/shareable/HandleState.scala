@@ -1,6 +1,6 @@
 package gears.async.io.shareable
 
-import java.util.concurrent.atomic.AtomicLong
+import gears.async.internal.{LongField, static}
 
 /** A handle's state and the work claimed on it, in one word, so that each changes with regard to the other in one step:
   * the state in the top byte, and in the 56 bits below it the count of the work now claimed.
@@ -28,22 +28,25 @@ object HandleState:
   private inline def claimedOf(word: Long): Long = word & MaxClaimed
   private inline def wordOf(state: Int, claimed: Long): Long = (state.toLong << StateShift) | claimed
 
-  abstract class Holder:
-    private val word = AtomicLong(wordOf(UnenteredState, 0L))
+  object Holder:
+    @static private val Word = LongField[Holder]("word")(_.word, _.word = _)
 
-    final def getState: State = stateOf(word.get()).asInstanceOf[State]
+  abstract class Holder:
+    @volatile private var word: Long = wordOf(UnenteredState, 0L)
+
+    final def getState: State = stateOf(Holder.Word.get(this)).asInstanceOf[State]
 
     /** How much work is claimed on the handle now. */
-    final def claimedWork: Long = claimedOf(word.get())
+    final def claimedWork: Long = claimedOf(Holder.Word.get(this))
 
     /** Moves from `expected` to `newState`, whatever work is claimed, which stays as it is. */
     final def compareAndSetState(expected: State, newState: State): Boolean =
       var result = false
       var done = false
       while !done do
-        val current = word.get()
+        val current = Holder.Word.get(this)
         if stateOf(current) != expected then done = true
-        else if word.compareAndSet(current, wordOf(newState, claimedOf(current))) then
+        else if Holder.Word.compareAndSet(this, current, wordOf(newState, claimedOf(current))) then
           result = true
           done = true
       result
@@ -53,11 +56,11 @@ object HandleState:
       var found: Int = UnenteredState
       var done = false
       while !done do
-        val current = word.get()
+        val current = Holder.Word.get(this)
         found = stateOf(current)
         if found != OpenState then done = true
         else if claimedOf(current) == MaxClaimed then throw new IllegalStateException("Too much work claimed")
-        else done = word.compareAndSet(current, current + 1)
+        else done = Holder.Word.compareAndSet(this, current, current + 1)
       found.asInstanceOf[State]
 
     /** Gives back work claimed with `claimIfOpen`, which a handle that has begun to close still lets its work do:
@@ -67,10 +70,10 @@ object HandleState:
       var last = false
       var done = false
       while !done do
-        val current = word.get()
+        val current = Holder.Word.get(this)
         if claimedOf(current) == 0 then
           throw new IllegalStateException(s"Releasing work when none is claimed (${showState(getState)})")
-        else if word.compareAndSet(current, current - 1) then
+        else if Holder.Word.compareAndSet(this, current, current - 1) then
           last = stateOf(current) == ClosingState && claimedOf(current) == 1
           done = true
       last
@@ -83,10 +86,10 @@ object HandleState:
       var idle = false
       var done = false
       while !done do
-        val current = word.get()
+        val current = Holder.Word.get(this)
         found = stateOf(current)
         if found != OpenState then done = true
-        else if word.compareAndSet(current, wordOf(ClosingState, claimedOf(current))) then
+        else if Holder.Word.compareAndSet(this, current, wordOf(ClosingState, claimedOf(current))) then
           idle = claimedOf(current) == 0
           done = true
       (found.asInstanceOf[State], idle)

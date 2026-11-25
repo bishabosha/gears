@@ -1,7 +1,6 @@
 package gears.async
 
 import java.util.concurrent.CancellationException
-import java.util.concurrent.atomic.AtomicBoolean
 import scala.annotation.tailrec
 import scala.annotation.unchecked.uncheckedVariance
 import scala.collection.mutable
@@ -9,6 +8,8 @@ import scala.compiletime.uninitialized
 import scala.util
 import scala.util.control.NonFatal
 import scala.util.{Failure, Success, Try}
+
+import internal.{BooleanField, static}
 
 /** Futures are [[Async.Source Source]]s that has the following properties:
   *   - They represent a single value: Once resolved, [[Async.await await]]-ing on a [[Future]] should always return the
@@ -50,7 +51,10 @@ object Future:
   private class CoreFuture[+T] extends Future[T]:
 
     @volatile protected var hasCompleted: Boolean = false
-    protected var cancelRequest = AtomicBoolean(false)
+    @volatile private var cancelRequested: Boolean = false
+
+    /** Whether a cancel has been asked for. */
+    protected final def cancelRequest: Boolean = CoreFuture.CancelRequested.get(this)
     private var result: Try[T] = uninitialized // guaranteed to be set if hasCompleted = true
     private val waiting: mutable.Set[Listener[Try[T]]] = mutable.Set()
 
@@ -82,7 +86,7 @@ object Future:
 
     /** Sets the cancellation state and returns `true` if the future has not been completed and cancelled before. */
     protected final def setCancelled(): Boolean =
-      !hasCompleted && cancelRequest.compareAndSet(false, true)
+      !hasCompleted && CoreFuture.CancelRequested.compareAndSet(this, false, true)
 
     /** Complete future with result. If future was cancelled in the meantime, return a CancellationException failure
       * instead. Note: @uncheckedVariance is safe here since `complete` is called from only two places:
@@ -105,6 +109,10 @@ object Future:
 
   end CoreFuture
 
+  private object CoreFuture:
+    @static private val CancelRequested =
+      BooleanField[CoreFuture[?]]("cancelRequested")(_.cancelRequested, _.cancelRequested = _)
+
   /** A future that is completed by evaluating `body` as a separate asynchronous operation in the given `scheduler`
     */
   private class RunnableFuture[+T](body: Async.Spawn ?=> T)(using ac: Async) extends CoreFuture[T]:
@@ -117,7 +125,7 @@ object Future:
     private var innerGroup: CompletionGroup = CompletionGroup()
 
     private def checkCancellation(): Unit =
-      if cancelRequest.get() then throw new GearsCancellationException()
+      if cancelRequest then throw new GearsCancellationException()
 
     private class FutureAsync(val group: CompletionGroup)(using label: ac.support.Label[Unit])
         extends Async(using ac.support, ac.scheduler):

@@ -4,14 +4,12 @@ import gears.async.Async
 import gears.async.CompletionGroup
 import gears.async.GearsCancellationException
 import gears.async.Listener
+import gears.async.internal.{BooleanField, IntField, RefField, static}
 import gears.async.io.Repeatable
 import gears.async.io.shareable.TimerHeapOp.CancelledSentinel
 import gears.async.io.shareable.TimerHeapOp.Outcome
 
 import java.util.concurrent.CancellationException
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.TimeoutException
 import scala.util.Failure
 import scala.util.Try
@@ -47,10 +45,16 @@ trait TimerHeapOp extends WorkpoolScheduler.AsyncOp, WorkpoolScheduler.Reentrant
   def holdTimerOn(source: Source): Unit
 }
 
+object AbstractTimerHeapOp {
+  @static private val Claim = RefField[AbstractTimerHeapOp, AnyRef | Null]("claim")(_.claim, _.claim = _)
+  @static private val Result = RefField[AbstractTimerHeapOp, AnyRef | Null]("result")(_.result, _.result = _)
+}
+
 abstract class AbstractTimerHeapOp private[shareable] ()
     extends Async.Source[Outcome]
     with TimerHeapOp
     with TimerHeapOp.Hooks {
+  import AbstractTimerHeapOp.{Claim, Result}
 
   /** Perform work after a timer has woken and there was no timeout. Result will be used to complete the operation.
     */
@@ -65,7 +69,7 @@ abstract class AbstractTimerHeapOp private[shareable] ()
   def parkUntilSettled()(using async: Async): Unit = {
     exposed = true
     val out =
-      outcomeOf(result.get()) match
+      outcomeOf(Result.get(this)) match
         case null =>
           waited = true
           try Parking.parkOn(this)
@@ -95,20 +99,20 @@ abstract class AbstractTimerHeapOp private[shareable] ()
   /** Who may settle this performance: null while anyone may claim it, then the marker of whoever did, a firing timer, a
     * ready handle, a close or a cancel. Only its holder settles the op.
     */
-  private val claim = AtomicReference[AnyRef | Null](null)
+  @volatile private var claim: AnyRef | Null = null
 
   /** Null, then the waiting performer's listener if it waits, then the outcome. Settling swaps the outcome in and takes
     * the listener out as one step, so nothing of a performance is left to do once its outcome shows: a performer that
     * sees it may leave, and perform the op again, with no lock to wait on.
     */
-  private val result = AtomicReference[AnyRef | Null](null)
+  @volatile private var result: AnyRef | Null = null
 
   private def outcomeOf(value: AnyRef | Null): Outcome | Null = value match
     case outcome: Try[?]               => outcome.asInstanceOf[Try[Unit]]
     case TimerHeapOp.CancelledSentinel => TimerHeapOp.CancelledSentinel
     case _                             => null
 
-  def settled: Boolean = outcomeOf(result.get()) != null
+  def settled: Boolean = outcomeOf(Result.get(this)) != null
 
   /** Forgets the last performance, for the next of a repeatable op. Each word is written only if it has to be: an op
     * that was done as it was tried left them as they were.
@@ -117,8 +121,8 @@ abstract class AbstractTimerHeapOp private[shareable] ()
     exposed = false
     if waited then waited = false
     if _cancelLater then _cancelLater = false
-    if claim.get() != null then claim.set(null)
-    if result.get() != null then result.set(null)
+    if Claim.get(this) != null then Claim.set(this, null)
+    if Result.get(this) != null then Result.set(this, null)
   }
 
   /** Gives the waiting performer its outcome, which resumes it. */
@@ -148,7 +152,7 @@ abstract class AbstractTimerHeapOp private[shareable] ()
     * next performance: it claims the op itself, or waits for whoever already has.
     */
   protected final def leave()(using async: Async): Unit =
-    if (exposed || hasDeadline) && outcomeOf(result.get()) == null then
+    if (exposed || hasDeadline) && outcomeOf(Result.get(this)) == null then
       if !settleCancelled() then Parking.parkUncancelled(this): Unit
 
   protected def cancelledDuringWork: Boolean = {
@@ -161,19 +165,19 @@ abstract class AbstractTimerHeapOp private[shareable] ()
   }
 
   private def settleCancelled(): Boolean =
-    if claim.compareAndSet(null, TimerHeapOp.CancelledSentinel) then
+    if Claim.compareAndSet(this, null, TimerHeapOp.CancelledSentinel) then
       settle(TimerHeapOp.CancelledSentinel)
       true
     else false
 
   /** For the holder of the claim: the outcome in, and the performer told if it waits. */
   private def settle(outcome: Outcome): Unit =
-    result.getAndSet(outcome) match
+    Result.getAndSet(this, outcome) match
       case waiting: Listener[?] => tell(waiting.asInstanceOf[Listener[Outcome]], outcome)
       case _                    => ()
 
   private def settleHolding(marker: AnyRef, outcome: Outcome): Unit =
-    if claim.get() ne marker then throw new IllegalStateException("Did not claim work")
+    if Claim.get(this) ne marker then throw new IllegalStateException("Did not claim work")
     settle(outcome)
 
   private def completeFromTimer(result: Outcome): Unit = settleHolding(TimerHeapOp.TimerFired, result)
@@ -181,22 +185,23 @@ abstract class AbstractTimerHeapOp private[shareable] ()
   // gears.async.Source implementation
 
   final override def poll(k: Listener[Outcome]): Boolean =
-    val outcome = outcomeOf(result.get())
+    val outcome = outcomeOf(Result.get(this))
     outcome != null && k.completeNow(outcome, this)
 
   final override def poll(): Option[Outcome] =
-    val outcome = outcomeOf(result.get())
+    val outcome = outcomeOf(Result.get(this))
     if outcome == null then None else Some(outcome)
 
   /** One listener at a time, the performer's: registered if there is no outcome yet, and otherwise given it. */
   final override def onComplete(k: Listener[Outcome]): Unit =
-    if !result.compareAndSet(null, k) then
-      val outcome = outcomeOf(result.get())
+    if !Result.compareAndSet(this, null, k) then
+      val outcome = outcomeOf(Result.get(this))
       if outcome == null then throw new IllegalStateException("Listener already registered")
       tell(k, outcome)
 
   /** Best effort, as `Source` has it: whoever settles the op may already have taken the listener. */
-  final override def dropListener(k: Listener[Outcome]): Unit = result.compareAndSet(k, null): Unit
+  final override def dropListener(k: Listener[Outcome]): Unit =
+    Result.compareAndSet(this, k, null): Unit
 
   // end gears.async.Source implementation
 
@@ -222,24 +227,25 @@ abstract class AbstractTimerHeapOp private[shareable] ()
   final override def hasDeadline: Boolean = hasOwnDeadline || timeoutDeadline >= 0
 
   final def claimAtDeadline(): Boolean = {
-    claim.compareAndSet(null, TimerHeapOp.TimerFired)
+    Claim.compareAndSet(this, null, TimerHeapOp.TimerFired)
   }
 
   final def claimAtCloseFire(): Boolean = {
-    claim.compareAndSet(null, TimerHeapOp.CloseFired)
+    Claim.compareAndSet(this, null, TimerHeapOp.CloseFired)
   }
 
   protected def completeFromCloseFire(result: Outcome): Unit = settleHolding(TimerHeapOp.CloseFired, result)
 
   /** Claims the op for a worker that found its handle ready, or for its handle closing: as `claimAtDeadline`. */
   final def claimAtReady(): Boolean = {
-    claim.compareAndSet(null, TimerHeapOp.ReadyFired)
+    Claim.compareAndSet(this, null, TimerHeapOp.ReadyFired)
   }
 
   protected def completeFromReady(result: Outcome): Unit = settleHolding(TimerHeapOp.ReadyFired, result)
 
   /** Claims the op for the thread that did its work elsewhere (see `WorkOffThread`): as `claimAtDeadline`. */
-  protected final def claimAtWork(): Boolean = claim.compareAndSet(null, TimerHeapOp.WorkFired)
+  protected final def claimAtWork(): Boolean =
+    Claim.compareAndSet(this, null, TimerHeapOp.WorkFired)
 
   protected final def completeFromWork(result: Outcome): Unit = settleHolding(TimerHeapOp.WorkFired, result)
 
@@ -249,10 +255,10 @@ abstract class AbstractTimerHeapOp private[shareable] ()
     * sees the other's write gets it. Returns whether the op still waits.
     */
   final def releaseReady(): Boolean = {
-    if claim.get() ne TimerHeapOp.ReadyFired then throw new IllegalStateException("Did not claim work")
-    claim.set(null)
+    if Claim.get(this) ne TimerHeapOp.ReadyFired then throw new IllegalStateException("Did not claim work")
+    Claim.set(this, null)
     if _cancelLater then settleCancelled(): Unit
-    outcomeOf(result.get()) == null
+    outcomeOf(Result.get(this)) == null
   }
 
   /** Sets this performance's time limit, or none if `t` is negative. It says nothing of where the op waits: an op goes
@@ -308,48 +314,60 @@ abstract class AbstractTimerHeapOp private[shareable] ()
   // end TimerOp implementation
 }
 
+object SingleUseAbstractTimerHeapOp {
+  @static private val SpentState =
+    IntField[SingleUseAbstractTimerHeapOp]("spentState")(_.spentState, _.spentState = _)
+}
+
 abstract class SingleUseAbstractTimerHeapOp extends AbstractTimerHeapOp {
-  private val spentState = AtomicInteger(0)
+  import SingleUseAbstractTimerHeapOp.SpentState
+  @volatile private var spentState: Int = 0
   final def requestEntry()(using Async): Unit = {
-    if !spentState.compareAndSet(0, 1) then throw new IllegalStateException("Already consumed")
+    if !SpentState.compareAndSet(this, 0, 1) then throw new IllegalStateException("Already consumed")
     try onEntry()
     catch
       case failure: Throwable =>
         // Not entered after all, so not linked either: `requestExit` will not be called to undo it.
-        spentState.set(0)
+        SpentState.set(this, 0)
         throw failure
   }
   final def requestExit()(using Async): Unit = {
-    val entered = spentState.compareAndSet(1, 2) // Attempt to mark as exited
+    val entered = SpentState.compareAndSet(this, 1, 2) // Attempt to mark as exited
     if !entered then
-      val v = spentState.get()
+      val v = SpentState.get(this)
       if v == 0 then throw new IllegalStateException("Not entered")
       else throw new IllegalStateException("Already exited")
     leave()
   }
 }
 
+object RepeatableAbstractTimerHeapOp {
+  @static private val Entered =
+    BooleanField[RepeatableAbstractTimerHeapOp]("entered")(_.entered, _.entered = _)
+}
+
 abstract class RepeatableAbstractTimerHeapOp extends AbstractTimerHeapOp with Repeatable {
-  private val entered = AtomicBoolean(false)
+  import RepeatableAbstractTimerHeapOp.Entered
+  @volatile private var entered: Boolean = false
   final def requestEntry()(using Async): Unit = {
-    if !entered.compareAndSet(false, true) then throw new IllegalStateException("Concurrent entry not allowed")
+    if !Entered.compareAndSet(this, false, true) then throw new IllegalStateException("Concurrent entry not allowed")
     try {
       reset()
       onEntry()
     } catch {
       case failure: Throwable =>
         // Not entered after all, so not linked either: `requestExit` will not be called to undo it.
-        entered.set(false)
+        Entered.set(this, false)
         throw failure
     }
   }
   final def requestExit()(using Async): Unit = {
-    if !entered.get() then throw new IllegalStateException("Not entered")
+    if !Entered.get(this) then throw new IllegalStateException("Not entered")
     try {
       leave()
     } finally {
       // Last: a performer let in any sooner would find this one still leaving.
-      entered.lazySet(false)
+      Entered.setRelease(this, false)
     }
   }
 }

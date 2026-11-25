@@ -1,5 +1,6 @@
 package gears.async.io.eventpolling
 
+import gears.async.internal.{BooleanField, static}
 import gears.async.io.SocketOption
 import gears.async.io.SocketOptions
 import gears.async.io.posix.FifoWatcher
@@ -136,17 +137,18 @@ final class FifoRead(fd: Int, owner: HandleOwner)
       EventPollingWaitable:
 
   /** Whether the listener has been asked to look, in a while, at whether a read still waits. */
-  private val lookPending = new java.util.concurrent.atomic.AtomicBoolean(false)
+  @volatile private var lookPending: Boolean = false
 
   // On macOS alone, decided as the program is linked: elsewhere the watcher, and the `select` it calls, are not in it.
   override def waiterWaits(read: Boolean, listener: EventPoller): Unit =
     if LinktimeInfo.isMac then
-      if read && lookPending.compareAndSet(false, true) then listener.runAfter(FifoRead.WatchAfterNanos, () => look())
+      if read && FifoRead.LookPending.compareAndSet(this, false, true) then
+        listener.runAfter(FifoRead.WatchAfterNanos, () => look())
 
   /** A read that waits now, whether or not it is the one that asked, has the descriptor watched. */
   private def look(): Unit =
     if LinktimeInfo.isMac then
-      lookPending.set(false)
+      FifoRead.LookPending.set(this, false)
       if readiness(true).isWaitedOn then
         val open =
           try
@@ -166,6 +168,7 @@ final class FifoRead(fd: Int, owner: HandleOwner)
   override protected def beforeDescriptorCloses(): Unit = if LinktimeInfo.isMac then FifoWatcher.forget(fd)
 
 object FifoRead:
+  @static private val LookPending = BooleanField[FifoRead]("lookPending")(_.lookPending, _.lookPending = _)
 
   /** How long a read waits before its descriptor is watched with `select`. */
   inline val WatchAfterNanos = 1_000_000L

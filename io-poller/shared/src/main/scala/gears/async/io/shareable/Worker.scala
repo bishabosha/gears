@@ -3,6 +3,7 @@ package gears.async.io.shareable
 import gears.async.Async
 import gears.async.Cancellable
 import gears.async.Suspension
+import gears.async.internal.{BooleanField, static}
 import gears.async.io.shareable.TimerHeap.TimerOp
 import gears.async.io.shareable.WorkpoolScheduler.WorkerThread
 
@@ -31,12 +32,12 @@ abstract class Worker(val id: Int, final val handleOwner: HandleOwner) extends T
     * brings: a task given meanwhile needs no wake-up of its own, as it is in the inbox before that turn drains it.
     * Cleared by the worker as it begins a turn, before it looks at its inbox.
     */
-  private val wakePending = new java.util.concurrent.atomic.AtomicBoolean(false)
+  @volatile private var wakePending: Boolean = false
 
   /** Whether the worker has taken `task`, which it refuses once it has left `loop`. */
   def submit(task: Runnable): Boolean = {
     inbox.add(task): Unit
-    if wakePending.compareAndSet(false, true) then wake()
+    if Worker.WakePending.compareAndSet(this, false, true) then wake()
     !exited || !inbox.takeBack(task)
   }
 
@@ -348,7 +349,7 @@ abstract class Worker(val id: Int, final val handleOwner: HandleOwner) extends T
     drivenBy(Thread.currentThread())
     while !stopped || !isEmpty() do
       turns += 1
-      if wakePending.get() then wakePending.set(false)
+      if Worker.WakePending.get(this) then Worker.WakePending.set(this, false)
       val now = System.nanoTime()
       shareBacklog()
       if !fireTimers(now, drive) || !runReady(drive) || !drainInbox(drive) then return
@@ -383,6 +384,7 @@ abstract class Worker(val id: Int, final val handleOwner: HandleOwner) extends T
 }
 
 object Worker {
+  @static private val WakePending = BooleanField[Worker]("wakePending")(_.wakePending, _.wakePending = _)
 
   /** How many futures a worker keeps to resume itself before it shares half of them with a worker that has nothing. */
   inline val SharedBacklog = 4

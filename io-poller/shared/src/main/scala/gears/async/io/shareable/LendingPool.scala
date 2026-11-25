@@ -1,11 +1,11 @@
 package gears.async.io.shareable
 
+import gears.async.internal.{BooleanField, static}
 import gears.async.io.BufferPool
 import gears.async.io.Received
 
 import java.io.IOException
 import java.nio.ByteBuffer
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** A pool that lends its buffers one at a time from a free list, to pooled reads and, through a `Received`, to their
   * callers. The memory behind the buffers is the subclass's: `allocate` makes each buffer, once, and `free` gives the
@@ -50,14 +50,7 @@ abstract class LendingPool(val bufferSize: Int, val buffers: Int) extends Buffer
   }
 
   /** `filled`, a buffer `take` gave, as the caller's until released. */
-  final def received(filled: ByteBuffer): Received = new Received {
-    private val released = new AtomicBoolean()
-    def buffer: ByteBuffer = filled
-    def release(): Unit = {
-      if !released.compareAndSet(false, true) then throw new IllegalStateException("Released already")
-      give(filled)
-    }
-  }
+  final def received(filled: ByteBuffer): Received = new LendingPool.Lent(this, filled)
 
   final def close(): Unit = synchronized {
     if !closed then
@@ -66,5 +59,22 @@ abstract class LendingPool(val bufferSize: Int, val buffers: Int) extends Buffer
       closed = true
       freeList = null
       free()
+  }
+}
+
+object LendingPool {
+
+  /** A buffer of `pool`'s that is its caller's until released, once. */
+  private final class Lent(pool: LendingPool, filled: ByteBuffer) extends Received {
+    @volatile private var released: Boolean = false
+    def buffer: ByteBuffer = filled
+    def release(): Unit = {
+      if !Lent.Released.compareAndSet(this, false, true) then throw new IllegalStateException("Released already")
+      pool.give(filled)
+    }
+  }
+
+  private object Lent {
+    @static private val Released = BooleanField[Lent]("released")(_.released, _.released = _)
   }
 }

@@ -1,9 +1,9 @@
 package gears.async.io.shareable
 
+import gears.async.internal.{RefField, static}
 import gears.async.io.ClosedChannelException
 
 import java.io.IOException
-import java.util.concurrent.atomic.AtomicReference
 
 trait BaseHandle extends HandleState.Holder:
 
@@ -48,6 +48,12 @@ trait CloseListener:
   def handleClosed(): Unit
 
 object AbstractBaseHandle:
+  @static private val CloseListening =
+    RefField[AbstractBaseHandle, CloseListener | Closed.type | Null]("closeListener")(
+      _.closeListener,
+      _.closeListener = _
+    )
+
   private[shareable] case object Closed
 
 abstract class AbstractBaseHandle(val owner: HandleOwner) extends BaseHandle:
@@ -75,17 +81,17 @@ abstract class AbstractBaseHandle(val owner: HandleOwner) extends BaseHandle:
   /** Whoever waits for the close to be done: null until there is one, its owner while it waits, and `Closed` from when
     * the close is done, whichever comes first. The owner is told exactly once, by whichever of the two comes second.
     */
-  private val closeListener = AtomicReference[CloseListener | AbstractBaseHandle.Closed.type | Null](null)
+  @volatile private var closeListener: AnyRef | Null = null
 
   protected def completeClose(): Unit =
     owner.closed(this)
-    closeListener.getAndSet(AbstractBaseHandle.Closed) match
+    AbstractBaseHandle.CloseListening.getAndSet(this, AbstractBaseHandle.Closed) match
       case owner: CloseListener => owner.handleClosed()
       case _                    => ()
 
   final def onClosed(owner: CloseListener): Unit =
-    if !closeListener.compareAndSet(null, owner) then
-      closeListener.get() match
+    if !AbstractBaseHandle.CloseListening.compareAndSet(this, null, owner) then
+      AbstractBaseHandle.CloseListening.get(this) match
         case AbstractBaseHandle.Closed => owner.handleClosed()
         case _                         => throw new IllegalStateException("A close already has its owner waiting")
 

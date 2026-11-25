@@ -1,7 +1,8 @@
 package gears.async.io.shareable
 
+import gears.async.internal.{IntField, static}
+
 import java.util.concurrent.ConcurrentLinkedQueue
-import java.util.concurrent.atomic.AtomicInteger
 
 /** The tasks given to a worker that it has not come to yet: put in from any thread, taken out in turn by the worker,
   * and, when it has said it has more than it will come to soon, half at a time by a worker with nothing to do.
@@ -10,18 +11,18 @@ private[shareable] final class Inbox {
   private val tasks = new ConcurrentLinkedQueue[Runnable]
 
   /** How many tasks are in the inbox, or about to be: what tells one task waiting its turn from a backlog. */
-  private val queued = new AtomicInteger(0)
+  @volatile private var queued: Int = 0
 
   /** Whether the worker has tasks to spare: set as it calls for a thief, and until a turn leaves little behind. */
   @volatile private var surplus = false
 
   def isEmpty: Boolean = tasks.isEmpty()
 
-  def size: Int = queued.get()
+  def size: Int = Inbox.Queued.get(this)
 
   /** Puts `task` last, from any thread: how many were there before it. */
   def add(task: Runnable): Int = {
-    val before = queued.getAndIncrement()
+    val before = Inbox.Queued.getAndIncrement(this)
     tasks.add(task)
     before
   }
@@ -29,14 +30,14 @@ private[shareable] final class Inbox {
   /** The next task, for the worker or a thief, or null. */
   def take(): Runnable | Null = {
     val task = tasks.poll()
-    if task != null then queued.decrementAndGet()
+    if task != null then Inbox.Queued.decrementAndGet(this)
     task
   }
 
   /** Whether `task` was still here, and has been taken back. */
   def takeBack(task: Runnable): Boolean = {
     val removed = tasks.remove(task)
-    if removed then queued.decrementAndGet()
+    if removed then Inbox.Queued.decrementAndGet(this)
     removed
   }
 
@@ -45,7 +46,7 @@ private[shareable] final class Inbox {
   def clearSurplus(): Unit = if surplus then surplus = false
 
   /** How many tasks a thief may take half of now: none unless the worker has said it has some to spare. */
-  def spare: Int = if surplus then queued.get() else 0
+  def spare: Int = if surplus then Inbox.Queued.get(this) else 0
 
   /** For a worker with nothing to do, on its own thread, whose inbox `thief` is: half of the tasks here, the oldest, if
     * the worker has said it has some to spare. One is returned for the thief to run now, and the rest are put in
@@ -56,7 +57,7 @@ private[shareable] final class Inbox {
   def takeHalfInto(thief: Inbox): Runnable | Null =
     if !surplus then null
     else
-      var more = (queued.get() + 1) / 2 - 1 // besides the first
+      var more = (Inbox.Queued.get(this) + 1) / 2 - 1 // besides the first
       val first = take()
       if first != null then
         while more > 0 do
@@ -66,4 +67,8 @@ private[shareable] final class Inbox {
             thief.add(task): Unit
             more -= 1
       first
+}
+
+private[shareable] object Inbox {
+  @static private val Queued = IntField[Inbox]("queued")(_.queued, _.queued = _)
 }

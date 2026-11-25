@@ -6,6 +6,7 @@ import gears.async.AsyncSupport
 import gears.async.Cancellable
 import gears.async.CompletionGroup
 import gears.async.Scheduler
+import gears.async.internal.{IntField, RefField, static}
 import gears.async.io.Backend
 import gears.async.io.Interface
 import gears.async.io.Io
@@ -44,7 +45,7 @@ abstract class WorkpoolScheduler[I <: Interface { type Op <: AsyncOp & Reentrant
   /** What this pool's run's handles belong to: its workers', and what closes the ones left open as it shuts down. */
   private val handleOwner = new HandleOwner
 
-  private val workerTicker = new java.util.concurrent.atomic.AtomicInteger(0)
+  @volatile private var workerTicker: Int = 0
   private val workerGroup: Array[PoolWorker] = Array.tabulate(workers)(makeWorker(_, handleOwner))
 
   /** The worker of this pool that `thread` runs, or null: a worker's thread carries its worker, so this is no lookup by
@@ -68,13 +69,13 @@ abstract class WorkpoolScheduler[I <: Interface { type Op <: AsyncOp & Reentrant
     */
   val rootGroup: CompletionGroup = CompletionGroup()
 
-  private val firstFatal = new java.util.concurrent.atomic.AtomicReference[Throwable | Null](null)
+  @volatile private var firstFatal: AnyRef | Null = null
 
   /** The first fatal error a worker met, or null. Whoever runs the program rethrows it once the program has ended. */
-  final def fatalFailure: Throwable | Null = firstFatal.get()
+  final def fatalFailure: Throwable | Null = WorkpoolScheduler.FirstFatal.get(this)
 
   private def failFatally(failure: Throwable): Unit = {
-    firstFatal.compareAndSet(null, failure): Unit
+    WorkpoolScheduler.FirstFatal.compareAndSet(this, null, failure): Unit
     rootGroup.cancel()
   }
 
@@ -204,7 +205,7 @@ abstract class WorkpoolScheduler[I <: Interface { type Op <: AsyncOp & Reentrant
 
   /** The workers in turn: for what comes from outside them. */
   protected final def nextWorker(): PoolWorker = {
-    val index = Math.floorMod(workerTicker.getAndIncrement(), workerGroup.length)
+    val index = Math.floorMod(WorkpoolScheduler.WorkerTicker.getAndIncrement(this), workerGroup.length)
     workerGroup(index)
   }
 
@@ -347,6 +348,10 @@ abstract class WorkpoolScheduler[I <: Interface { type Op <: AsyncOp & Reentrant
 }
 
 object WorkpoolScheduler {
+  @static private val WorkerTicker =
+    IntField[WorkpoolScheduler[?]]("workerTicker")(_.workerTicker, _.workerTicker = _)
+  @static private val FirstFatal =
+    RefField[WorkpoolScheduler[?], Throwable | Null]("firstFatal")(_.firstFatal, _.firstFatal = _)
 
   trait AsyncOp extends TimerOp {
     def setTimeout(timeoutMillis: Long): Unit

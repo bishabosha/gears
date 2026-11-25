@@ -1,5 +1,6 @@
 package gears.async.io.nio
 
+import gears.async.internal.{IntField, static}
 import gears.async.io.SocketOption
 import gears.async.io.SocketOptions
 import gears.async.io.shareable.AbstractBaseHandle
@@ -39,6 +40,9 @@ private[nio] type NioChannelWritable = NioWritable & NioChannelHandle
 /** A handle over a channel a selector can watch, which is made non-blocking here: every op on it is tried, and waits
   * for a worker's selector to report the channel ready if it could not be done.
   */
+object NioChannelHandle:
+  @static private val Releasing = IntField[NioChannelHandle]("releasing")(_.releasing, _.releasing = _)
+
 abstract class NioChannelHandle(val channel: SelectableChannel, owner: HandleOwner)
     extends AbstractBaseHandle(owner),
       NioHandle,
@@ -57,12 +61,12 @@ abstract class NioChannelHandle(val channel: SelectableChannel, owner: HandleOwn
   private[nio] def registeredWith(poller: NioPoller): Unit = pollers.add(poller): Unit
 
   /** How many pollers have yet to take the closed channel's key out of their selectors. */
-  private val releasing = new java.util.concurrent.atomic.AtomicInteger(0)
+  @volatile private var releasing: Int = 0
 
   /** `poller`'s selector no longer has the channel: once none has, the channel is closed for good, and so the handle.
     */
   private[nio] def releasedBy(poller: NioPoller): Unit =
-    if releasing.decrementAndGet() == 0 then
+    if NioChannelHandle.Releasing.decrementAndGet(this) == 0 then
       if !compareAndSetState(HandleState.ClosingState, HandleState.ClosedState) then
         throw new IllegalStateException("Concurrent cleanup detected")
       completeClose()
@@ -87,7 +91,7 @@ abstract class NioChannelHandle(val channel: SelectableChannel, owner: HandleOwn
         throw new IllegalStateException("Concurrent cleanup detected")
       true
     else
-      releasing.set(registered.length)
+      NioChannelHandle.Releasing.set(this, registered.length)
       registered.foreach(_.release(this))
       false
 
