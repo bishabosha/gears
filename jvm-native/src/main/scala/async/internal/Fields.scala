@@ -4,10 +4,11 @@ import java.lang.invoke.{MethodHandles, VarHandle}
 import scala.compiletime.{constValue, summonInline}
 import scala.reflect.ClassTag
 
-// On the JVM a handle is a `VarHandle`, looked up as its class is initialized. Every method is inline, so that each
-// use is a call of the `VarHandle` in a `static final` field, which the JIT compiles to the access itself.
+// On the JVM and on Scala Native a handle is a `VarHandle`, looked up as its class is initialized and kept in a static
+// final field, where the JIT of the one and the optimizer of the other (0.5.14) take it for a constant: each use is
+// compiled to the atomic instruction on the field. Every method is inline, so that each use is a call of that handle.
 
-/** Marks a handle as a static field of its class: what the JIT takes as a constant. */
+/** Marks a handle as a static field of its class: what is taken as a constant. */
 private[async] type static = scala.annotation.static
 
 /** Handles on the fields a class changes atomically, so that the field is in the object itself and not in an
