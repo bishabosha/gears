@@ -121,3 +121,34 @@ collector with a young generation fixed at 64 MiB, 2 runs each:
 |---|---:|---:|
 | young collections, NIO pool | 41, 41 | 41, 40 |
 | young collections, NIO threads | 36, 36 | 36, 37 |
+
+## Where the intrinsics' allocation came from
+
+Measured 2026-11-26. Four more builds of the native bench at `22db6a78` or from it, with the collector's statistics, in a
+heap fixed at 512 MiB, over all the scenarios (the same count with 1 worker and with 4, in every run):
+
+| build | collections |
+|---|---:|
+| Atomic classes (`97a4a1c1`) | 17 |
+| intrinsics, through the handles' inline methods (`22db6a78`) | 20 |
+| intrinsics written out in each class, with no handle, each use inlined (`@alwaysinline`) | 20 |
+| intrinsics written out in each class, each operation a small method of its own | 17 |
+| intrinsics through the handles, each use a call of a small local method (the commit after `560573c1`) | 17 |
+
+Written straight into a larger method, the `Ptr` made of the field's address is allocated at every use; in a method
+that does nothing else the optimizer takes it out. The handles are not what costs.
+
+Times, microseconds per op, 1 worker, 7 runs interleaved, the median, on the scenarios where the difference showed:
+
+| scenario | Atomic classes | intrinsics inlined | intrinsics in small methods | inlined / Atomic | small methods / Atomic |
+|---|---:|---:|---:|---:|---:|
+| pipe-pingpong | 2.21 | 2.32 | 2.21 | 1.05 | 1.00 |
+| pipe-concurrent | 2.07 | 2.14 | 2.07 | 1.04 | 1.00 |
+| unix-pingpong | 2.34 | 2.45 | 2.33 | 1.05 | 0.99 |
+| fifo-pingpong | 4.52 | 4.71 | 4.50 | 1.04 | 1.00 |
+| file-concurrent | 1.34 | 1.38 | 1.30 | 1.03 | 0.97 |
+| timer-zero | 0.84 | 0.88 | 0.84 | 1.05 | 1.00 |
+| geometric mean | | | | 1.043 | 0.994 |
+
+Over all 30 scenarios, the intrinsics written out in each class, 7 runs interleaved with the Atomic classes: inlined,
+1.007 with 1 worker and 1.008 with 4; in small methods, 1.000 and 1.010.
