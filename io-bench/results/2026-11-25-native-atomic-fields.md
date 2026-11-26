@@ -96,3 +96,28 @@ Runs completed: atomic 7, varhandle 7, intrinsics 7.
 | timer-zero | 0.80 | 0.86 | 0.84 | 1.07 | 1.04 |
 | timers | 1.23 | 1.22 | 1.23 | 0.99 | 1.00 |
 | geometric mean | | | | 0.987 | 0.998 |
+
+## Memory
+
+Measured 2026-11-26, over all the scenarios at scale 1.0, each figure the same in every one of 3 runs unless a range is given.
+
+Scala Native, the three binaries built again with the collector's statistics (`-DGC_ENABLE_STATS`), in a heap fixed at
+512 MiB (`GC_INITIAL_HEAP_SIZE` and `GC_MAXIMUM_HEAP_SIZE`), so that the number of collections follows what is allocated:
+
+| | Atomic classes | VarHandle | intrinsics |
+|---|---:|---:|---:|
+| collections, 1 worker | 17 | 17 | 20 |
+| collections, 4 workers | 17 | 17 | 20 |
+| time in collections, 1 worker (ms) | 27–29 | 27–33 | 30–32 |
+| time in collections, 4 workers (ms) | 30–32 | 30–32 | 35–36 |
+| peak resident memory, 1 worker, heap not fixed (MiB) | 170 | 170 | 170 |
+
+With 4 workers and the heap not fixed, the peak is 227 or 307 MiB on every binary, from one run to the next.
+
+The JVM, `97a4a1c1` (Atomic classes) against `22db6a78` (VarHandles), 4 workers, one pass of the scenarios, the parallel
+collector with a young generation fixed at 64 MiB, 2 runs each:
+
+| | Atomic classes | VarHandle |
+|---|---:|---:|
+| young collections, NIO pool | 41, 41 | 41, 40 |
+| young collections, NIO threads | 36, 36 | 36, 37 |
