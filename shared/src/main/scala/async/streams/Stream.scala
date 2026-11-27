@@ -7,6 +7,8 @@ import gears.async.ReadableChannel
 import gears.async.SendableChannel
 
 sealed trait Stream[+A]:
+  def parEvalMap(parallelism: Int)[B](f: A => Async ?=> B): Stream[B]
+  def map[B](f: A => B): Stream[B]
   def flatMap[B](f: A => Stream[B]): Stream[B]
 
   def runDrain(using Async): Unit = ???

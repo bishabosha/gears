@@ -153,6 +153,12 @@ object Async extends AsyncImpl:
       val group = CompletionGroup() // not linked to allocAsync's group because it would not unlink itself
       (allocAsync.withGroup(group), closeAsync ?=> cancelAndWaitGroup(group)(using closeAsync))
 
+  val streamSpawning = new streams.Resource[Spawn]:
+    // override def use[V](body: Spawn => V)(using Async): V = group(spawn ?=> body(spawn))
+    override def acquire()(using allocAsync: Async): Handle[Spawn] =
+      val group = CompletionGroup() // not linked to allocAsync's group because it would not unlink itself
+      Handle(allocAsync.withGroup(group))(() => closeAsync ?=> cancelAndWaitGroup(group)(using closeAsync))
+
   /** An asynchronous data source. Sources can be persistent or ephemeral. A persistent source will always pass same
     * data to calls of [[Source!.poll]] and [[Source!.onComplete]]. An ephemeral source can pass new data in every call.
     *

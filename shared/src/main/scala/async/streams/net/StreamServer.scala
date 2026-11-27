@@ -16,7 +16,7 @@ sealed trait StreamServer:
 
 object StreamServer:
   def resource(using io: Io[StreamSockets])(pool: BufferPool)(listener: Resource[io.ops.Listener]): Resource[StreamServer] =
-    listener.loan(l =>
+    listener.map: l =>
       val pool0 = pool
       new StreamServer:
         val pool: BufferPool = pool0
@@ -32,4 +32,3 @@ object StreamServer:
                 ch.send:
                   Connection.resource(this, Resource.of(conn)(c => io.perform(io.ops.close(c))))
           }.flatMap(Stream.resource)
-    )
