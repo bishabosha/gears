@@ -2,40 +2,39 @@ package gears.async.streams
 
 import gears.async.Async
 
-trait Resource[A]:
-  def elem: A
+trait Resource[+A]:
+  class Handle[+R](private[Resource] val value: R)(private[Resource] val release: () => Async ?=> Unit)
 
-  final def use[R](f: A => R)(using Async): R =
-    try f(elem)
-    finally release()
+  protected def acquire()(using Async): Handle[A]
 
-  protected def release()(using Async): Unit
+  def use[R](f: A => R)(using Async): R =
+    val h = acquire()
+    try f(h.value)
+    finally h.release()
 
-  def loan[B](f: A => B): Resource[B] =
+  final def map[B](f: A => B): Resource[B] =
     new Resource[B]:
-      val elem = f(Resource.this.elem)
-      protected def release()(using Async): Unit =
-        Resource.this.release()
+      protected def acquire()(using Async): Handle[B] =
+        val up = Resource.this.acquire()
+        Handle(f(up.value))(() => up.release())
+
+  final def flatMap[B](f: A => Resource[B]): Resource[B] =
+    new Resource[B]:
+      protected def acquire()(using Async): Handle[B] =
+        val up = Resource.this.acquire()
+        val down = f(up.value).acquire()
+        Handle(down.value)(() => { down.release(); up.release() })
 
 
 object Resource:
-  // class Scope[A](resource: Resource[A]):
-  //   def open(using Async): Handle =
-  //     val (a, release) = resource.acquire()
-  //     new Handle(release)
 
-  class Scope
-
-  def scope[R](f: Scope => R): R = f(new Scope)
-
-  def of[A](a: A)(close: A => Async ?=> Unit)(using Async): Resource[A] =
+  def of[A](a: A)(close: A => Async ?=> Unit): Resource[A] =
     new Resource[A]:
       val elem = a
-      protected def release()(using Async): Unit =
-        close(elem)
+      protected def acquire()(using Async): Handle[A] = Handle(elem)(() => close(elem))
 
-  def acquire[A](make: => A)(close: A => Async ?=> Unit)(using Async): Resource[A] =
+  def bracket[A](make: Async ?=> A)(close: A => Async ?=> Unit): Resource[A] =
     new Resource[A]:
-      val elem = make
-      protected def release()(using Async): Unit =
-        close(elem)
+      protected def acquire()(using Async): Handle[A] =
+        val a = make
+        Handle(a)(() => close(a))
