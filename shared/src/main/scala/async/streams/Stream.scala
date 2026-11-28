@@ -3,6 +3,7 @@ package gears.async.streams
 import gears.async.Async
 import gears.async.Future
 import gears.async.Channel
+import gears.async.Channel.Closed
 import gears.async.ReadableChannel
 import gears.async.SyncChannel
 import gears.async.Semaphore
@@ -161,14 +162,49 @@ sealed trait Stream[+A]:
   def runDrain(using Async): Unit =
     run(Sink(_ => ()))(using summon[Async], Scope.root)
 
-  /** Runs the stream in a future, into a channel that is closed when the stream ends or fails. */
+  /** Runs the stream in a future, into a channel that is closed when the stream ends or fails.
+    *
+    * What was acquired for an element is kept while the reader has the element: until it reads again, whether that
+    * read takes the next element or finds the channel closed, or until the future is cancelled, as it is when the
+    * `Async.Spawn` it was started in ends.
+    */
   def runToChannel(using Async.Spawn): ReadableChannel[A] =
-    val downstream = SyncChannel[A]()
+    // The end of the stream is handed over as an element is, so that it is known when the reader has come back for
+    // more, and so is done with the last element.
+    val handover = SyncChannel[A | Stream.End.type]()
     Future {
-      try run(Sink(x => downstream.send(x)))(using summon[Async], Scope.root)
-      finally downstream.close()
+      var held: Scope | Null = null // the scope of the element the reader has
+      def letGo()(using Async): Unit =
+        val h = held
+        held = null
+        if h != null then h.unlease()
+      try
+        try
+          run(
+            new Sink[A] {
+              def emit(x: A)(using async: Async, scope: Scope): Unit =
+                scope.lease()
+                try handover.send(x) // taken when the reader reads again: it is done with the element before
+                catch
+                  case e: Throwable =>
+                    scope.unlease()
+                    throw e
+                letGo()
+                held = scope
+            }
+          )(using summon[Async], Scope.root)
+        finally handover.send(Stream.End)
+      finally
+        try letGo()
+        finally handover.close()
     }
-    downstream
+    new ReadableChannel[A] {
+      val readSource: Async.Source[Either[Closed, A]] = handover.readSource.transformValuesWith {
+        case Right(Stream.End) => Left(Closed)
+        case Right(x)          => Right(x.asInstanceOf[A])
+        case Left(closed)      => Left(closed)
+      }
+    }
 
   def runToList(using Async): List[A] =
     val buf = List.newBuilder[A]
@@ -176,6 +212,9 @@ sealed trait Stream[+A]:
     buf.result()
 
 object Stream:
+
+  /** The end of a stream, handed to a channel's reader as an element is (`runToChannel`). */
+  private[streams] object End
 
   /** A stream of the resource's one value: each run acquires the resource, and releases it once what is downstream is
     * done with the value: when its `emit` has returned, or failed, and every stage that kept the value for longer
