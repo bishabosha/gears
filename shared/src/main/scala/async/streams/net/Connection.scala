@@ -7,6 +7,7 @@ import gears.async.SendableChannel
 import gears.async.io.Slot
 import gears.async.io.Received
 import gears.async.streams.Stream
+import gears.async.streams.Pipe
 import java.nio.ByteBuffer
 import gears.async.Async
 import gears.async.Future
@@ -20,8 +21,13 @@ import scala.concurrent.TimeoutException
 import java.io.Closeable
 
 trait Connection:
-  def reads: Stream[Bytes]
-  def writes: SendableChannel[Bytes] & Closeable
+  def reads: Stream[Chunk[Byte]]
+  def writes: SendableChannel[Chunk[Byte]] & Closeable
+
+  /** Writes a stream's chunks to the connection, in order, and emits nothing: `writes` for a stream. A chunk is taken
+    * when the one before it is being written, and what was taken is written before the connection is closed.
+    */
+  def writePipe: Pipe[Chunk[Byte], Nothing] = _.foreach(chunk => writes.send(chunk))
 
 object Connection:
 
@@ -42,13 +48,13 @@ object Connection:
   private def open(using io: Io[StreamSockets], spawn: Async.Spawn)(
       server: StreamServer,
       sock: io.ops.Connection
-  ): (connection: Connection, writes: SyncChannel[Bytes], writer: Future[Unit]) =
+  ): (connection: Connection, writes: SyncChannel[Chunk[Byte]], writer: Future[Unit]) =
       println("Acquiring connection resource for socket: " + sock)
       val slot = Slot[Received]
       val wbuf = ByteBuffer.allocateDirect(8192)
       val write = io.ops.write(sock, wbuf)
       val read = io.ops.read(sock, pool = server.pool, into = slot)
-      val rdv = SyncChannel[Bytes]()
+      val rdv = SyncChannel[Chunk[Byte]]()
       val writer = Future {
         // If a write fails, or the writer is cancelled, the channel is closed: a sender then fails rather than waits
         // for ever for a writer that is gone.
@@ -71,11 +77,11 @@ object Connection:
         finally rdv.close()
       }
       val connection = new Connection {
-        val writes: SendableChannel[Bytes] & Closeable =
+        val writes: SendableChannel[Chunk[Byte]] & Closeable =
           rdv
 
-        val reads: Stream[Bytes] =
-          Stream.withEmitter[Bytes] { ch =>
+        val reads: Stream[Chunk[Byte]] =
+          Stream.withEmitter[Chunk[Byte]] { ch =>
             println("Starting connection read loop")
             var open = true
             while open do

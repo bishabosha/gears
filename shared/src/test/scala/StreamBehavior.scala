@@ -225,6 +225,104 @@ class StreamBehavior extends munit.FunSuite {
       assertEquals(closed.get(), 1)
   }
 
+  test("take stops upstream once it has what it wants, and releases what upstream acquired") {
+    Async.fromSync:
+      var emitted = 0
+      var closed = 0
+      val endless = Stream
+        .resource(Resource.bracket(0)(_ => closed += 1))
+        .flatMap(_ => Stream.withEmitter[Int] { sink => while true do { emitted += 1; sink.emit(emitted) } })
+      assertEquals(endless.take(3).runToList, List(1, 2, 3))
+      assertEquals(emitted, 3)
+      assertEquals(closed, 1)
+      assertEquals(endless.take(0).runToList, Nil)
+      assertEquals(closed, 1) // nothing run, nothing acquired
+  }
+
+  test("take stops a parallel upstream") {
+    Async.fromSync:
+      val endless = Stream.withEmitter[Int] { sink => var n = 0; while true do { n += 1; sink.emit(n) } }
+      val out = withTimeoutOption(5.seconds)(endless.parEvalMap(2)(n => n).take(4).runToList)
+      assertEquals(out.map(_.size), Some(4))
+  }
+
+  test("an inner take stops its own stream only") {
+    Async.fromSync:
+      val out = of(1, 2, 3).flatMap(n => of(n, n * 10, n * 100).take(2)).take(5).runToList
+      assertEquals(out, List(1, 10, 2, 20, 3))
+  }
+
+  test("transform reads when it wants and emits what it makes, anew for each run") {
+    Async.fromSync:
+      // Words from pieces cut anywhere.
+      val words = of("ab", "c d", "e", "f gh").transform[String] { (pieces, out) =>
+        var pending = ""
+        pieces.foreach { piece =>
+          val parts = (pending + piece).split(" ", -1)
+          parts.init.foreach(out.emit)
+          pending = parts.last
+        }
+        if pending.nonEmpty then out.emit(pending)
+      }
+      assertEquals(words.runToList, List("abc", "def", "gh"))
+      assertEquals(words.runToList, List("abc", "def", "gh"))
+  }
+
+  test("transform that returns early stops upstream, and releases what it acquired") {
+    Async.fromSync:
+      var closed = 0
+      val endless = Stream
+        .resource(Resource.bracket(0)(_ => closed += 1))
+        .flatMap(_ => Stream.withEmitter[Int] { sink => var n = 0; while true do { n += 1; sink.emit(n) } })
+      val firstTwo = endless.transform[Int] { (in, out) =>
+        out.emit(in.read().get + in.read().get)
+      }
+      assertEquals(firstTwo.runToList, List(3))
+      assertEquals(closed, 1)
+  }
+
+  test("transform's read throws upstream's failure, and its body's failure is the stream's") {
+    Async.fromSync:
+      val failing = Stream.withEmitter[Int] { sink => sink.emit(1); throw new IllegalStateException("up") }
+      var seen = List.empty[Int]
+      val up = intercept[IllegalStateException]:
+        failing.transform[Int]((in, out) => in.foreach(n => seen :+= n)).runDrain
+      assertEquals(up.getMessage, "up")
+      assertEquals(seen, List(1))
+      val body = intercept[IllegalStateException]:
+        of(1, 2).transform[Int]((in, out) => throw new IllegalStateException("body")).runDrain
+      assertEquals(body.getMessage, "body")
+  }
+
+  test("foreach performs and emits nothing; through applies a pipe") {
+    Async.fromSync:
+      var seen = List.empty[Int]
+      val out = of(1, 2, 3).through(_.map(_ * 2)).foreach(n => seen :+= n).runToList
+      assertEquals(out, Nil)
+      assertEquals(seen, List(2, 4, 6))
+      assertEquals(Stream(1, 2).runToList ++ Stream.empty.runToList, List(1, 2))
+  }
+
+  test("handleErrorWith goes on with the handler's stream after upstream's failure") {
+    Async.fromSync:
+      val failing = Stream.withEmitter[Int] { sink => sink.emit(1); throw new IllegalStateException("boom") }
+      val out = failing.handleErrorWith(e => of(-1, e.getMessage.length)).runToList
+      assertEquals(out, List(1, -1, 4))
+      val inPar = of(1, 2).parEvalMap(2)(_ => throw new IllegalStateException("boom")).handleErrorWith(_ => of(0)).runToList
+      assertEquals(inPar, List(0))
+  }
+
+  test("handleErrorWith leaves downstream's failure, and a take's stop, alone") {
+    Async.fromSync:
+      var handled = false
+      val failure = intercept[IllegalStateException]:
+        of(1, 2).handleErrorWith { _ => handled = true; of(0) }.map(_ => throw new IllegalStateException("down")).runDrain
+      assertEquals(failure.getMessage, "down")
+      val out = of(1, 2, 3).handleErrorWith { _ => handled = true; of(0) }.take(1).runToList
+      assertEquals(out, List(1))
+      assert(!handled)
+  }
+
   test("runToChannel closes its channel when the stream ends") {
     Async.fromSync:
       val ch = of(1, 2).runToChannel
