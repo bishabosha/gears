@@ -27,18 +27,17 @@ object StreamServer:
       new StreamServer:
         val pool: BufferPool = pool0
         def accepts: Stream[Connection] =
-          Stream.withEmitter[Resource[Connection]] { ch =>
+          Stream.withEmitter[Resource[Connection]] { emit =>
             val accepted = gears.async.io.Slot[Array[io.ops.Connection]]()
             val accept = io.ops.acceptAll(l, accepted, max = 64)
-
             while true do // cancel will just exit the loop
               println("Waiting for connections...")
               io.perform(accept) // TODO: handle IOException?
               val conns = accepted.clear()
               println(s"accepted ${conns.length} connections...")
               for conn <- conns do
-                ch.emit:
-                  Connection.resource(this, Resource.of(conn)(closeGracefully(_, ByteBuffer.allocateDirect(8192))))
+                val sock = Resource.of(conn)(closeGracefully(_, ByteBuffer.allocateDirect(8192)))
+                emit(Connection.resource(this, sock))
           }.flatMap(Stream.resource)
 
 

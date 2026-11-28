@@ -116,4 +116,28 @@ class ChunkBehavior extends munit.FunSuite {
     ByteChunk.copyToBuffer(Chunk.empty[Byte], ByteBuffer.allocate(0))
     ByteChunk.copyToBuffer(Chunk(1.toByte, 2.toByte).map(b => (b + 1).toByte), ByteBuffer.allocate(2))
   }
+
+  test("a chunk built up a piece at a time stays shallow, and is what it would have been") {
+    val n = 200000
+    var built: Chunk[Byte] = Chunk.empty
+    var i = 0
+    while i < n do
+      built ++= ByteChunk.wrap(Array((i % 251).toByte))
+      if built.size >= 4 then Binary.decodeInt(built) // read from the start each time, as a decoder does
+      i += 1
+    assertEquals(built.size, n)
+    assertEquals(built(n - 1), ((n - 1) % 251).toByte)
+    val (first, rest) = built.splitAt(n / 2)
+    assertEquals((first ++ rest).toArray.toList, List.tabulate(n)(i => (i % 251).toByte))
+    assertEquals(built.drop(4).size, n - 4)
+    // Of other elements too, primitive or not.
+    var ints: Chunk[Int] = Chunk.empty
+    var words: Chunk[String] = Chunk.empty
+    for i <- 0 until 1000 do
+      ints ++= Chunk(i)
+      words ++= Chunk(i.toString)
+    assertEquals(ints.toArray.toList, List.range(0, 1000))
+    assertEquals(ints.map(_ + 1)(999), 1000)
+    assertEquals(words.toArray.toList, List.range(0, 1000).map(_.toString))
+  }
 }
