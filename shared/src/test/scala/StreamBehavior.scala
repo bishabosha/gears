@@ -197,6 +197,34 @@ class StreamBehavior extends munit.FunSuite {
       assertEquals(taken.get(), 2)
   }
 
+  test("runToChannel keeps what an element needs until its reader reads again") {
+    Async.fromSync:
+      val closed = AtomicInteger(0)
+      def res(n: Int) = Resource.bracket(n)(_ => closed.incrementAndGet())
+      val ch = of(1, 2).flatMap(n => Stream.resource(res(n))).runToChannel
+      assertEquals(ch.read(), Right(1))
+      sleep(50) // the reader has the first element: the stream has had time to go on, and must not have
+      assertEquals(closed.get(), 0)
+      assertEquals(ch.read(), Right(2))
+      sleep(50)
+      assertEquals(closed.get(), 1)
+      assert(ch.read().isLeft)
+      sleep(50)
+      assertEquals(closed.get(), 2)
+      assert(ch.read().isLeft)
+  }
+
+  test("runToChannel releases what its reader has when the reader's group ends") {
+    Async.fromSync:
+      val closed = AtomicInteger(0)
+      val res = Resource.bracket(1)(_ => closed.incrementAndGet())
+      Async.group:
+        val ch = Stream.resource(res).runToChannel
+        assertEquals(ch.read(), Right(1))
+        assertEquals(closed.get(), 0)
+      assertEquals(closed.get(), 1)
+  }
+
   test("runToChannel closes its channel when the stream ends") {
     Async.fromSync:
       val ch = of(1, 2).runToChannel
