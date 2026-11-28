@@ -15,8 +15,10 @@ object StreamApp:
       self: console.type =>
       def println(msg: String)(using Async): Unit
 
-  trait Simple(using BackendInterface):
+  trait Simple[I <: System](using val b: BackendInterface { type Interface = I }):
+    type Interface = b.Interface
+
     final def main(args: Array[String]): Unit =
       Io.run(run)
 
-    def run(using Async, Io[System]): Unit
+    def run(using Async, Io[Interface]): Unit
