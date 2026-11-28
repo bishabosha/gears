@@ -1,8 +1,8 @@
 package gears.async.streams
 
+import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import scala.reflect.ClassTag
-import scala.reflect.classTag
 
 /** An immutable run of elements, as a stream carries them: what one read took, or what a stage has put together.
   *
@@ -97,7 +97,7 @@ sealed trait Chunk[+A]:
   /** Performs `f` on each of the arrays the chunk is made of, in order, without recursing: a chunk joined from many
     * leans far to one side.
     */
-  private def foreachLeaf(f: Chunk.Leaf[A] => Unit): Unit =
+  private[streams] final def foreachLeaf(f: Chunk.Leaf[A] => Unit): Unit =
     var chunk: Chunk[A] | Null = this
     var rest: List[Chunk[A]] = Nil
     while chunk != null do
@@ -114,7 +114,9 @@ sealed trait Chunk[+A]:
             case Nil => chunk = null
 
 object Chunk:
-  // Not case classes: a chunk's arrays are its own, read through the chunk's operations and never handed out.
+  // A chunk is made by the constructors below and used through `Chunk`'s operations: what it is made of, one array or
+  // several joined, is the streams' own, so that its arrays are never handed out. What is particular to one kind of
+  // element or one use of it has a namespace of its own: `ByteChunk`, `Text`, `Binary`.
 
   /** A chunk that is one stretch of one array. */
   private[streams] sealed trait Leaf[+A] extends Chunk[A]:
@@ -122,25 +124,21 @@ object Chunk:
     private[streams] def slice(from: Int, length: Int): Chunk[A]
     private[streams] def copyTo[B >: A](dest: Array[B], destPos: Int): Unit
 
-  final class Conc[A] private[streams] (private[streams] val left: Chunk[A], private[streams] val right: Chunk[A])
+  private[streams] final class Conc[A](val left: Chunk[A], val right: Chunk[A])
       extends Chunk[A]:
     val size: Int = left.size + right.size
 
   /** A chunk of bytes. */
-  final class Bytes private[streams] (values: Array[Byte], offset: Int, val size: Int) extends Leaf[Byte]:
-
-    /** A chunk of these bytes. The array is the chunk's from here on: it is not copied, and must not be written
-      * again.
-      */
-    def this(values: Array[Byte]) = this(values, 0, values.length)
+  private[streams] final class Bytes(values: Array[Byte], offset: Int, val size: Int) extends Leaf[Byte]:
 
     private[streams] def at(i: Int): Byte = values(offset + i)
     private[streams] def slice(from: Int, length: Int): Chunk[Byte] = new Bytes(values, offset + from, length)
     private[streams] def copyTo[B >: Byte](dest: Array[B], destPos: Int): Unit =
       Array.copy(values, offset, dest, destPos, size)
     private[streams] def decode(charset: Charset): String = new String(values, offset, size, charset)
+    private[streams] def putTo(dest: ByteBuffer): Unit = dest.put(values, offset, size)
 
-  final class Spec[A] private[streams] (values: Array[A], offset: Int, val size: Int) extends Leaf[A]:
+  private[streams] final class Spec[A](values: Array[A], offset: Int, val size: Int) extends Leaf[A]:
     private[streams] def at(i: Int): A = values(offset + i)
     private[streams] def slice(from: Int, length: Int): Chunk[A] = new Spec(values, offset + from, length)
     private[streams] def copyTo[B >: A](dest: Array[B], destPos: Int): Unit =
@@ -160,17 +158,5 @@ object Chunk:
 
   /** A chunk of this array, which is the chunk's from here on. */
   private[streams] def wrap[A](values: Array[A]): Chunk[A] = values match
-    case bytes: Array[Byte] => new Bytes(bytes).asInstanceOf[Chunk[A]]
+    case bytes: Array[Byte] => new Bytes(bytes, 0, bytes.length).asInstanceOf[Chunk[A]]
     case _                  => new Spec(values, 0, values.length)
-
-  extension (bytes: Chunk[Byte])
-
-    /** The big-endian `Int` in the four bytes from `index` on. */
-    def getInt(index: Int): Int =
-      (bytes(index) & 0xff) << 24 | (bytes(index + 1) & 0xff) << 16 | (bytes(index + 2) & 0xff) << 8 |
-        (bytes(index + 3) & 0xff)
-
-    /** The bytes decoded as text in `charset`. */
-    def decodeString(charset: Charset): String = bytes match
-      case leaf: Bytes => leaf.decode(charset) // one array: decoded where it is
-      case _           => new String(bytes.toArray, charset)

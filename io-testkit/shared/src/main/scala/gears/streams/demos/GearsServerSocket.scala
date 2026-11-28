@@ -24,7 +24,8 @@ import gears.async.io.IpSocketAddress
 import gears.async.streams.StreamApp
 import gears.async.streams.net.Connection
 import gears.async.GearsCancellationException
-import gears.async.streams.Chunk.Bytes
+import gears.async.streams.Chunk
+import gears.async.streams.ByteChunk
 
 /** An echo server. The acceptor is a loop, and each connection is its own future whose state machine is now plain
   * sequential code.
@@ -35,37 +36,32 @@ object GearsServerSocket {
   /** Reads a length-framed request through one 8 KiB buffer, replies with a framed response, and closes the connection
     * gracefully, so that the client reads the whole reply however the request ended.
     */
-  private def serve(client: Connection)(using Async): Unit = Async.group {
+  private def serve(client: Connection)(using Async): Unit = {
 
     println("APP, handling new client connection")
     val arena = BufferArena.open()
     try {
       val buf = arena.allocate(8192)
-      val readCh = client.reads.runToChannel
       // One repeatable op per direction for the whole connection; the buffer's limit says how much each read takes.
 
       // The request, read exactly to its frame's end: whatever the client sent after it stays unread.
-      // The stream hands over chunks of whatever size arrived, so the frame is reassembled from them: `FrameReader`
+      // A read hands over a chunk of whatever size arrived, so the frame is reassembled from them: `FrameReader`
       // is for reads made into its own buffer, whose limit it sets to exactly what it wants next.
       val parser = new FrameParser
       var request: String | Null = null
       while request == null do {
-        println("APP, about to read from channel")
-        readCh.read() match
-          case Left(_) =>
-            println("APP, read returned Left")
-            throw new EOFException("Unexpected EOF") // the stream ended before the frame did
-          case Right(value) =>
+        println("APP, about to read")
+        client.read() match
+          case None =>
+            println("APP, read returned the end")
+            throw new EOFException("Unexpected EOF") // the peer ended before the frame did
+          case Some(value) =>
             println("APP, read " + value.toArray.length + " bytes")
             parser.feed(ByteBuffer.wrap(value.toArray))
             request = parser.next()
       }
       StreamProtocol.frame(Response, buf) // framed, so that the client knows when it has all of it
-      while buf.hasRemaining() do
-        val arr = new Array[Byte](buf.remaining())
-        buf.get(arr)
-        client.writes.send(Bytes(arr))
-      client.writes.close()
+      client.write(ByteChunk.fromBuffer(buf)) // returns once it is written, or fails as the write did
     } catch {
       case invalid: IllegalArgumentException => println(s"Client socket $client: ${invalid.getMessage}")
       case _: EOFException       => println(s"Unexpected EOF from client socket $client.")

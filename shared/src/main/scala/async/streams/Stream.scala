@@ -201,15 +201,26 @@ sealed trait Stream[+A]:
     * upstream, if it has not ended, is stopped there; it fails as `body` does, and `in.read()` throws upstream's
     * failure.
     *
-    * Upstream runs in a future of its own and hands its elements over one at a time, so the stage costs a handover an
-    * element. What was acquired for an element is kept until `body` reads the next.
+    * A stream that is itself read from somewhere when an element is wanted (`Stream.untilNull`, `Stream.fromChannel`)
+    * is read by `body` directly, on its own `Async`, and nothing is read that `body` did not ask for. Any other runs
+    * in a future of its own and hands its elements over one at a time, so the stage costs a handover an element; what
+    * was acquired for an element is kept until `body` reads the next.
     */
   def transform[B](body: (Stream.Reader[A], Sink[B]) => (Async, Scope) ?=> Unit): Stream[B] = new Stream[B] {
-    protected def run(downstream: Sink[B])(using Async, Scope): Unit = Async.group {
-      val (elements, running) = Stream.this.pull
-      body(Stream.Reader(elements, running), downstream)
-    }
+    protected def run(downstream: Sink[B])(using Async, Scope): Unit =
+      val direct = Stream.this.reader
+      if direct != null then body(direct, downstream)
+      else
+        Async.group {
+          val (elements, running) = Stream.this.pull
+          body(Stream.HandedOver(elements, running), downstream)
+        }
   }
+
+  /** A reader of this stream's elements where they come from, for one run of it, if it has such a thing: a stream
+    * whose elements are read when they are wanted, rather than made by something that runs.
+    */
+  private[streams] def reader: Stream.Reader[A] | Null = null
 
   /** This stream, and if it fails, the stream `handler` makes of the failure after it. Only this stream's own failures
     * are handled: one thrown by downstream as it takes an element is downstream's, and neither a cancellation nor a
@@ -298,21 +309,63 @@ object Stream:
   private[streams] final class Stop extends RuntimeException(null, null, false, false)
 
   /** A stream's elements for a stage that reads them when it wants them (`transform`). */
-  final class Reader[+A] private[streams] (elements: ReadableChannel[A], running: Future[Unit]):
+  sealed abstract class Reader[+A]:
+
+    /** The next element, or `End` once the stream has ended. Throws the stream's failure if it failed. */
+    private[streams] def next()(using Async): A | End.type
 
     /** The next element, or `None` once the stream has ended. Throws the stream's failure if it failed. */
-    def read()(using Async): Option[A] = elements.read() match
-      case Right(x) => Some(x)
-      case Left(_) =>
-        running.await // the stream's failure, if that is how it ended
-        None
+    final def read()(using Async): Option[A] = next() match
+      case End => None
+      case x   => Some(x.asInstanceOf[A])
+
+    /** `read`, with `null` for the end and nothing allocated: for a stream none of whose elements is `null`. */
+    final def readOrNull()(using Async): A | Null = next() match
+      case End => null
+      case x   => x.asInstanceOf[A]
 
     /** Performs `f` on each element that is left. */
-    def foreach(f: A => Unit)(using Async): Unit =
-      var next = read()
-      while next.isDefined do
-        f(next.get)
-        next = read()
+    final def foreach(f: A => Unit)(using Async): Unit =
+      var x = next()
+      while x != End do
+        f(x.asInstanceOf[A])
+        x = next()
+
+  /** The reader of a stream that runs in a future of its own (`pull`). */
+  private final class HandedOver[+A](elements: ReadableChannel[A], running: Future[Unit]) extends Reader[A]:
+    private[streams] def next()(using Async): A | End.type = elements.read() match
+      case Right(x) => x
+      case Left(_) =>
+        running.await // the stream's failure, if that is how it ended
+        End
+
+  /** The reader of a stream that is read where its elements come from. */
+  private final class Direct[+A](read: Async ?=> A | End.type) extends Reader[A]:
+    private var ended = false
+    private[streams] def next()(using Async): A | End.type =
+      if ended then End
+      else
+        val x = read
+        if x == End then ended = true
+        x
+
+  /** A stream of what `read` gives each time an element is wanted, as its run emits it. */
+  private def reading[A](read: Async ?=> A | End.type): Stream[A] = new Stream[A] {
+    protected def run(downstream: Sink[A])(using Async, Scope): Unit =
+      var x = read
+      while x != End do
+        downstream.emit(x.asInstanceOf[A])
+        x = read
+    private[streams] override def reader: Reader[A] = Direct(read)
+  }
+
+  /** The stream of what `next` gives, each time it is asked, until it gives `null`: of what is read from somewhere,
+    * a connection or a file, a read at a time. `next` is asked when downstream is done with the element before, and
+    * a stage that reads (`transform`) asks it directly.
+    */
+  def untilNull[A](next: Async ?=> A | Null): Stream[A] = reading:
+    val x = next
+    if x == null then End else x.asInstanceOf[A]
 
   /** The stream of no elements. */
   val empty: Stream[Nothing] = new Stream[Nothing] {
@@ -351,13 +404,8 @@ object Stream:
       emitter(downstream)
   }
 
-  def fromChannel[A](ch: Channel[A]): Stream[A] = new Stream[A] {
-    protected def run(downstream: Sink[A])(using Async, Scope): Unit =
-      var continue = true
-      while continue do
-        ch.read() match
-          case Left(_) =>
-            continue = false
-          case Right(value) =>
-            downstream.emit(value)
-  }
+  /** The stream of what is read from `ch`, until it is closed. */
+  def fromChannel[A](ch: Channel[A]): Stream[A] = reading:
+    ch.read() match
+      case Right(value) => value
+      case Left(_)      => End

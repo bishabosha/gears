@@ -281,6 +281,49 @@ class StreamBehavior extends munit.FunSuite {
       assertEquals(closed, 1)
   }
 
+  test("transform reads a stream that is read from somewhere directly: on its own thread, and no further than asked") {
+    Async.fromSync:
+      var asked = 0
+      var askedOn = List.empty[Thread]
+      val source = Stream.untilNull[String] {
+        asked += 1
+        askedOn :+= Thread.currentThread()
+        if asked <= 5 then asked.toString else null
+      }
+      var bodyOn: Thread | Null = null
+      val firstTwo = source.transform[String] { (in, out) =>
+        bodyOn = Thread.currentThread()
+        out.emit(in.read().get + in.readOrNull())
+      }
+      assertEquals(firstTwo.runToList, List("12"))
+      assertEquals(asked, 2) // a stream run in a future of its own would have been asked for a third
+      assert(askedOn.forall(_ eq bodyOn))
+      // Read to its end, and past it: the end is not asked for twice.
+      asked = 0
+      var ends = 0
+      val all = source.transform[String] { (in, out) =>
+        in.foreach(out.emit)
+        if in.read().isEmpty && in.readOrNull() == null then ends += 1
+      }
+      assertEquals(all.runToList, List("1", "2", "3", "4", "5"))
+      assertEquals(asked, 6)
+      assertEquals(ends, 1)
+      // As a stream it is what it was.
+      asked = 0
+      assertEquals(source.map(_.toInt).take(3).runToList, List(1, 2, 3))
+  }
+
+  test("transform's direct read throws what the read threw") {
+    Async.fromSync:
+      var asked = 0
+      val failing = Stream.untilNull[String] { asked += 1; if asked == 1 then "a" else throw new IllegalStateException("read") }
+      var seen = List.empty[String]
+      val e = intercept[IllegalStateException]:
+        failing.transform[String]((in, out) => in.foreach(x => seen :+= x)).runDrain
+      assertEquals(e.getMessage, "read")
+      assertEquals(seen, List("a"))
+  }
+
   test("transform's read throws upstream's failure, and its body's failure is the stream's") {
     Async.fromSync:
       val failing = Stream.withEmitter[Int] { sink => sink.emit(1); throw new IllegalStateException("up") }
