@@ -18,7 +18,8 @@ import java.io.IOException
 
 import gears.io.demos.{DemoIO, StreamAddress, Sockets}
 
-import DemoIO.{FrameReader, InvalidFrame, StreamProtocol}
+import DemoIO.{FrameParser, StreamProtocol}
+import java.nio.ByteBuffer
 import gears.async.io.IpSocketAddress
 import gears.async.streams.StreamApp
 import gears.async.streams.net.Connection
@@ -44,22 +45,20 @@ object GearsServerSocket {
       // One repeatable op per direction for the whole connection; the buffer's limit says how much each read takes.
 
       // The request, read exactly to its frame's end: whatever the client sent after it stays unread.
-      val reader = new FrameReader(buf)
+      // The stream hands over chunks of whatever size arrived, so the frame is reassembled from them: `FrameReader`
+      // is for reads made into its own buffer, whose limit it sets to exactly what it wants next.
+      val parser = new FrameParser
       var request: String | Null = null
       while request == null do {
-        val before = buf.position()
         println("APP, about to read from channel")
         readCh.read() match
           case Left(_) =>
             println("APP, read returned Left")
-            throw IOException("Unexpected read result") // real life, send an error response to the client
+            throw new EOFException("Unexpected EOF") // the stream ended before the frame did
           case Right(value) =>
-            buf.put(value.toArray) // todo: manage buffer overflow
-            buf.flip() // prepare the buffer for reading by the FrameReader
-            println("APP, read " + (buf.position() - before) + " bytes into buffer")
-
-        if buf.position() == before then throw new EOFException("Unexpected EOF") // a read that adds nothing
-        request = reader.advance()
+            println("APP, read " + value.toArray.length + " bytes")
+            parser.feed(ByteBuffer.wrap(value.toArray))
+            request = parser.next()
       }
       StreamProtocol.frame(Response, buf) // framed, so that the client knows when it has all of it
       while buf.hasRemaining() do
@@ -68,7 +67,7 @@ object GearsServerSocket {
         client.writes.send(Bytes(arr))
       client.writes.close()
     } catch {
-      case invalid: InvalidFrame => println(s"Invalid message size from client socket $client: ${invalid.length}")
+      case invalid: IllegalArgumentException => println(s"Client socket $client: ${invalid.getMessage}")
       case _: EOFException       => println(s"Unexpected EOF from client socket $client.")
       case e: IOException        =>
         // One misbehaving client must not take the server down.
@@ -80,7 +79,7 @@ object GearsServerSocket {
   def run(address: IpSocketAddress)(using io: Io[IpStreams], async: Async, support: StreamApp.IoSupport): Unit = {
     Stream.resource(tcp.bind(address))
       .flatMap: server =>
-        server.accepts.parEvalMap(4)(client => serve(client))
+        server.accepts.parEvalMap(4)(client => client.use(serve(_))) // released, so closed, when served
       .runDrain
   }
 

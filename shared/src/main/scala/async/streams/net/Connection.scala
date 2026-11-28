@@ -28,15 +28,23 @@ object Connection:
     for
       sock <- socket
       spawn <- Async.streamSpawning
-    yield // TODO: direct style acquire?
+      // Released before `spawn` is: the writer is let finish what it was handed, rather than cancelled under it.
+      opened <- Resource.bracket(open(using io, spawn)(server, sock)): opened =>
+        opened.writes.close()
+        opened.writer.awaitResult
+    yield opened.connection
+
+  private def open(using io: Io[StreamSockets], spawn: Async.Spawn)(
+      server: StreamServer,
+      sock: io.ops.Connection
+  ): (connection: Connection, writes: SyncChannel[Bytes], writer: Future[Unit]) =
       println("Acquiring connection resource for socket: " + sock)
-      given Async.Spawn = spawn
       val slot = Slot[Received]
       val wbuf = ByteBuffer.allocateDirect(8192)
       val write = io.ops.write(sock, wbuf)
       val read = io.ops.read(sock, pool = server.pool, into = slot)
       val rdv = SyncChannel[Bytes]()
-      Future {
+      val writer = Future {
         var continue = true
         while continue do
           rdv.read() match
@@ -49,26 +57,32 @@ object Connection:
               wbuf.flip()
               io.perform(write)
       }
-      new Connection {
+      val connection = new Connection {
         val writes: SendableChannel[Bytes] & Closeable =
           rdv
 
         val reads: Stream[Bytes] =
           Stream.withEmitter[Bytes] { ch =>
             println("Starting connection read loop")
-            while true do
+            var open = true
+            while open do
               io.perform(read)
               val received = slot.clear()
               println("Performed read operation")
               println("Received " + received.buffer.remaining + " bytes")
-              val arr = try
-                val buf = received.buffer
-                val arr = new Array[Byte](buf.remaining)
-                buf.get(arr)
-                Bytes(arr)
-              finally
+              if !received.buffer.hasRemaining then // a read that adds nothing is the peer's end: the stream ends
                 received.release()
-              ch.send(arr)
-              println("Sent " + arr.toArray.length + " bytes to downstream")
+                open = false
+              else
+                val arr =
+                  try
+                    val buf = received.buffer
+                    val arr = new Array[Byte](buf.remaining)
+                    buf.get(arr)
+                    Bytes(arr)
+                  finally received.release()
+                ch.emit(arr)
+                println("Sent " + arr.toArray.length + " bytes to downstream")
           }
       }
+      (connection, rdv, writer)
