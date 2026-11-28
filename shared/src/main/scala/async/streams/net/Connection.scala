@@ -12,12 +12,18 @@ import gears.async.Async
 import gears.async.Future
 import gears.async.SyncChannel
 import gears.async.CompletionGroup
+import gears.async.streams.Chunk.Bytes
+import gears.async.streams.Chunk
+import java.io.IOException
+import scala.concurrent.TimeoutException
+import java.io.Closeable
 
 trait Connection:
-  def reads: Stream[IArray[Byte]]
-  def writes: SendableChannel[IArray[Byte]]
+  def reads: Stream[Bytes]
+  def writes: SendableChannel[Bytes] & Closeable
 
 object Connection:
+
   def resource(using io: Io[StreamSockets])(server: StreamServer, socket: Resource[io.ops.Connection]): Resource[Connection] =
     for
       sock <- socket
@@ -28,7 +34,7 @@ object Connection:
         val wbuf = ByteBuffer.allocateDirect(8192)
         val write = io.ops.write(sock, wbuf)
         val read = io.ops.read(sock, pool = server.pool, into = slot)
-        val rdv = SyncChannel[IArray[Byte]]()
+        val rdv = SyncChannel[Bytes]()
         Future {
           var continue = true
           while continue do
@@ -43,11 +49,11 @@ object Connection:
                 io.perform(write)
         }
         new Connection {
-          val writes: SendableChannel[IArray[Byte]] =
+          val writes: SendableChannel[Bytes] & Closeable =
             rdv
 
-          val reads: Stream[IArray[Byte]] =
-            Stream.withEmitter[IArray[Byte]] { ch =>
+          val reads: Stream[Bytes] =
+            Stream.withEmitter[Bytes] { ch =>
               while true do
                 io.perform(read)
                 val received = slot.clear()
@@ -55,7 +61,7 @@ object Connection:
                   val buf = received.buffer
                   val arr = new Array[Byte](buf.remaining)
                   buf.get(arr)
-                  IArray.unsafeFromArray(arr)
+                  Bytes(arr)
                 finally
                   received.release()
                 ch.send(arr)

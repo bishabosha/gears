@@ -22,6 +22,8 @@ import DemoIO.{FrameReader, InvalidFrame, StreamProtocol}
 import gears.async.io.IpSocketAddress
 import gears.async.streams.StreamApp
 import gears.async.streams.net.Connection
+import gears.async.GearsCancellationException
+import gears.async.streams.Chunk.Bytes
 
 /** An echo server. The acceptor is a loop, and each connection is its own future whose state machine is now plain
   * sequential code.
@@ -32,45 +34,49 @@ object GearsServerSocket {
   /** Reads a length-framed request through one 8 KiB buffer, replies with a framed response, and closes the connection
     * gracefully, so that the client reads the whole reply however the request ended.
     */
-  private def serve(client: Connection)(using Async): Unit = {
-    ???
-    // val arena = BufferArena.open()
-    // try {
-    //   val buf = arena.allocate(8192)
-    //   // One repeatable op per direction for the whole connection; the buffer's limit says how much each read takes.
-    //   val read = io.ops.read(client, buf)
-    //   val write = io.ops.write(client, buf)
+  private def serve(client: Connection)(using Async): Unit = Async.group {
+    val arena = BufferArena.open()
+    try {
+      val buf = arena.allocate(8192)
+      val readCh = client.reads.runToChannel
+      // One repeatable op per direction for the whole connection; the buffer's limit says how much each read takes.
 
-    //   // The request, read exactly to its frame's end: whatever the client sent after it stays unread.
-    //   val reader = new FrameReader(buf)
-    //   var request: String | Null = null
-    //   while request == null do {
-    //     val before = buf.position()
-    //     io.perform(read)
-    //     if buf.position() == before then throw new EOFException("Unexpected EOF") // a read that adds nothing
-    //     request = reader.advance()
-    //   }
-    //   StreamProtocol.frame(Response, buf) // framed, so that the client knows when it has all of it
-    //   while buf.hasRemaining() do io.perform(write)
-    // } catch {
-    //   case invalid: InvalidFrame => println(s"Invalid message size from client socket $client: ${invalid.length}")
-    //   case _: EOFException       => println(s"Unexpected EOF from client socket $client.")
-    //   case e: IOException        =>
-    //     // One misbehaving client must not take the server down.
-    //     println(s"Client socket $client failed: ${e.getMessage}")
-    // } finally
-    //   try SimpleIO.closeGracefully(using io)(client, arena.allocate(256))
-    //   finally arena.close()
+      // The request, read exactly to its frame's end: whatever the client sent after it stays unread.
+      val reader = new FrameReader(buf)
+      var request: String | Null = null
+      while request == null do {
+        val before = buf.position()
+        readCh.read() match
+          case Left(_) => throw IOException("Unexpected read result") // real life, send an error response to the client
+          case Right(value) =>
+            buf.put(value.toArray) // todo: manage buffer overflow
+            buf.flip() // prepare the buffer for reading by the FrameReader
+
+
+        if buf.position() == before then throw new EOFException("Unexpected EOF") // a read that adds nothing
+        request = reader.advance()
+      }
+      StreamProtocol.frame(Response, buf) // framed, so that the client knows when it has all of it
+      while buf.hasRemaining() do
+        val arr = new Array[Byte](buf.remaining())
+        buf.get(arr)
+        client.writes.send(Bytes(arr))
+      client.writes.close()
+    } catch {
+      case invalid: InvalidFrame => println(s"Invalid message size from client socket $client: ${invalid.length}")
+      case _: EOFException       => println(s"Unexpected EOF from client socket $client.")
+      case e: IOException        =>
+        // One misbehaving client must not take the server down.
+        println(s"Client socket $client failed: ${e.getMessage}")
+    } finally
+      arena.close()
   }
 
   def run(address: IpSocketAddress)(using io: Io[IpStreams], async: Async.Spawn, support: StreamApp.IoSupport): Unit = {
-    Stream.resource(tcp.bind(address)).map: server =>
-      server.accepts.parEvalMap(4)(client => serve(client))
-    // val server = Sockets.listen(address)
-    // try {
-    //   println("Socket is now listening for connections.")
-    //   Sockets.serve(server)(client => serve(io, client))
-    // } finally io.perform(io.ops.close(server))
+    Stream.resource(tcp.bind(address))
+      .flatMap: server =>
+        server.accepts.parEvalMap(4)(client => serve(client))
+      .runDrain
   }
 
   def run(address: StreamAddress)(using io: Io[UnixStreams & IpStreams], async: Async.Spawn, support: StreamApp.IoSupport): Unit = {
