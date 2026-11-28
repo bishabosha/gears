@@ -11,6 +11,7 @@ import java.nio.ByteBuffer
 import gears.async.Async
 import gears.async.Future
 import gears.async.SyncChannel
+import gears.async.withTimeoutOption
 import gears.async.CompletionGroup
 import gears.async.streams.Chunk.Bytes
 import gears.async.streams.Chunk
@@ -24,6 +25,9 @@ trait Connection:
 
 object Connection:
 
+  /** How long a connection's release waits for what was handed to its writer to be written. */
+  private val WriteLinger = scala.concurrent.duration.FiniteDuration(2, "s")
+
   def resource(using io: Io[StreamSockets])(server: StreamServer, socket: Resource[io.ops.Connection]): Resource[Connection] =
     for
       sock <- socket
@@ -31,7 +35,8 @@ object Connection:
       // Released before `spawn` is: the writer is let finish what it was handed, rather than cancelled under it.
       opened <- Resource.bracket(open(using io, spawn)(server, sock)): opened =>
         opened.writes.close()
-        opened.writer.awaitResult
+        // A peer that takes nothing must not hold the release up: past the linger, the writer is cancelled with `spawn`.
+        withTimeoutOption(WriteLinger)(opened.writer.awaitResult)(using io)
     yield opened.connection
 
   private def open(using io: Io[StreamSockets], spawn: Async.Spawn)(
@@ -45,17 +50,25 @@ object Connection:
       val read = io.ops.read(sock, pool = server.pool, into = slot)
       val rdv = SyncChannel[Bytes]()
       val writer = Future {
-        var continue = true
-        while continue do
-          rdv.read() match
-            case Left(_) =>
-              continue = false
-            case Right(arr) =>
-              // TODO: Handle partial writes and errors properly
-              wbuf.clear()
-              wbuf.put(arr.toArray)
-              wbuf.flip()
-              io.perform(write)
+        // If a write fails, or the writer is cancelled, the channel is closed: a sender then fails rather than waits
+        // for ever for a writer that is gone.
+        try
+          var continue = true
+          while continue do
+            rdv.read() match
+              case Left(_) =>
+                continue = false
+              case Right(chunk) =>
+                val arr = chunk.toArray
+                var from = 0
+                while from < arr.length do // a chunk of any size, a buffer's worth at a time
+                  val n = math.min(arr.length - from, wbuf.capacity())
+                  wbuf.clear()
+                  wbuf.put(arr, from, n)
+                  wbuf.flip()
+                  while wbuf.hasRemaining() do io.perform(write) // a write may take only part of what remains
+                  from += n
+        finally rdv.close()
       }
       val connection = new Connection {
         val writes: SendableChannel[Bytes] & Closeable =
