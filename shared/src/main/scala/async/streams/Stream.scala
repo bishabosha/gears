@@ -65,9 +65,23 @@ sealed trait Stream[+A]:
       Stream.this.run(
         new SendableChannel[A] {
           def sendSource(x: A): Source[Either[Closed.type, Unit]] =
+            println("Running flatMap for element: " + x)
             val done = SyncChannel[Unit]()
             Future {
-              f(x).run(downstream)
+              val s = f(x)
+              println("Running flatMap on new stream: " + s)
+              val ch = s.runToChannel
+              var cont = true
+              while cont do
+                ch.read() match
+                  case Left(_) =>
+                    cont = false
+                  case Right(elem) =>
+                    downstream.sendSource(elem).awaitResult match
+                      case Left(_) =>
+                        cont = false
+                      case Right(_) =>
+                        // continue
               done.send(())
             }
             done.readSource
