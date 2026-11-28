@@ -79,7 +79,7 @@ object GearsServerSocket {
   def run(address: IpSocketAddress)(using io: Io[IpStreams], async: Async, support: StreamApp.IoSupport): Unit = {
     Stream.resource(tcp.bind(address))
       .flatMap: server =>
-        server.accepts.parEvalMap(4)(client => client.use(serve(_))) // released, so closed, when served
+        server.accepts.parEvalMap(4)(client => serve(client)) // each closed when it has been served
       .runDrain
   }
 
