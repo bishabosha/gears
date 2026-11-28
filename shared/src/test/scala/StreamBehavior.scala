@@ -110,6 +110,93 @@ class StreamBehavior extends munit.FunSuite {
       assert(cancelled)
   }
 
+  test("parEvalMap keeps what an element needs until it is done with it") {
+    Async.fromSync:
+      val open = AtomicInteger(0)
+      val closed = AtomicInteger(0)
+      val mostOpen = AtomicInteger(0)
+      def res(n: Int) = Resource.bracket { mostOpen.accumulateAndGet(open.incrementAndGet(), math.max); n } { _ =>
+        open.decrementAndGet()
+        closed.incrementAndGet()
+      }
+      var seenClosed = false
+      val out = of(1, 2, 3, 4)
+        .flatMap(n => Stream.resource(res(n)))
+        .parEvalMap(2) { n =>
+          val before = closed.get()
+          sleep(50)
+          // No resource was released while two were in use, so neither of them was.
+          if open.get() < 1 then seenClosed = true
+          (n, before)
+        }
+        .runToList
+      assertEquals(out.map(_._1).sorted, List(1, 2, 3, 4))
+      assert(!seenClosed)
+      // Two being worked on, and one acquired by the resource stream that waits for its turn: backpressure comes
+      // after the acquisition.
+      assertEquals(mostOpen.get(), 3)
+      assertEquals(closed.get(), 4)
+      assertEquals(open.get(), 0)
+  }
+
+  test("a resource is open for as long as the work on its value lasts, and no longer") {
+    Async.fromSync:
+      var log = Vector.empty[String]
+      def note(s: String) = synchronized { log :+= s }
+      val res = Resource.bracket { note("open"); 1 }(_ => note("close"))
+      Stream.resource(res).parEvalMap(1) { n => sleep(50); note("worked"); n }.map(n => note("taken")).runDrain
+      assertEquals(log, Vector("open", "worked", "taken", "close"))
+  }
+
+  test("parJoin runs the inner streams at once and emits serially") {
+    Async.fromSync:
+      val out = of(300, 100, 200).map(ms => Stream.withEmitter[Int] { sink => sleep(ms); sink.emit(ms); sink.emit(ms + 1) }).parJoin(3).runToList
+      assertEquals(out, List(100, 101, 200, 201, 300, 301))
+  }
+
+  test("parJoin keeps what a stream needs until the stream has ended") {
+    Async.fromSync:
+      var log = Vector.empty[String]
+      def note(s: String) = synchronized { log :+= s }
+      def res(n: Int) = Resource.bracket { note(s"open $n"); n }(_ => note(s"close $n"))
+      val out = of(1)
+        .flatMap(n => Stream.resource(res(n)))
+        .map(n => Stream.withEmitter[Int] { sink => sleep(50); note(s"emit $n"); sink.emit(n) })
+        .parJoin(2)
+        .runToList
+      assertEquals(out, List(1))
+      assertEquals(log, Vector("open 1", "emit 1", "close 1"))
+  }
+
+  test("a failure in parJoin releases what was acquired") {
+    Async.fromSync:
+      val closed = AtomicInteger(0)
+      val res = Resource.bracket(1)(_ => closed.incrementAndGet())
+      val failure = intercept[IllegalStateException]:
+        Stream.resource(res).map(_ => Stream.withEmitter[Int](_ => throw new IllegalStateException("boom"))).parJoin(2).runDrain
+      assertEquals(failure.getMessage, "boom")
+      assertEquals(closed.get(), 1)
+  }
+
+  test("after a failure parEvalMap begins no more work and emits nothing more") {
+    Async.fromSync:
+      val begun = AtomicInteger(0)
+      val taken = AtomicInteger(0)
+      // Upstream does not suspend between elements, so it is not stopped by cancellation alone.
+      val failure = intercept[IllegalStateException]:
+        of((1 to 1000)*)
+          .parEvalMap(1) { n =>
+            begun.incrementAndGet()
+            if n == 3 then throw new IllegalStateException("boom")
+            n
+          }
+          .map(_ => taken.incrementAndGet())
+          .runDrain
+      assertEquals(failure.getMessage, "boom")
+      assertEquals(begun.get(), 3)
+      assertEquals(taken.get(), 2)
+  }
+
   test("runToChannel closes its channel when the stream ends") {
     Async.fromSync:
       val ch = of(1, 2).runToChannel

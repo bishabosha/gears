@@ -14,10 +14,10 @@ import scala.concurrent.TimeoutException
 
 sealed trait StreamServer:
   def pool: BufferPool
-  /** The connections as they are accepted, each a resource: its user acquires it, and its release closes it. A
-    * connection is not tied to the stream, so that it can outlive the `emit` that hands it over (`parEvalMap`).
+  /** The connections as they are accepted. A connection is closed when what is downstream is done with it: a stage
+    * that works on it in a future of its own (`parEvalMap`, `parJoin`) keeps it open until that work ends.
     */
-  def accepts: Stream[Resource[Connection]]
+  def accepts: Stream[Connection]
 
 
 object StreamServer:
@@ -26,7 +26,7 @@ object StreamServer:
       val pool0 = pool
       new StreamServer:
         val pool: BufferPool = pool0
-        def accepts: Stream[Resource[Connection]] =
+        def accepts: Stream[Connection] =
           Stream.withEmitter[Resource[Connection]] { ch =>
             val accepted = gears.async.io.Slot[Array[io.ops.Connection]]()
             val accept = io.ops.acceptAll(l, accepted, max = 64)
@@ -39,7 +39,7 @@ object StreamServer:
               for conn <- conns do
                 ch.emit:
                   Connection.resource(this, Resource.of(conn)(closeGracefully(_, ByteBuffer.allocateDirect(8192))))
-          }
+          }.flatMap(Stream.resource)
 
 
   /** How long a graceful close waits for the peer's end, by default. */
