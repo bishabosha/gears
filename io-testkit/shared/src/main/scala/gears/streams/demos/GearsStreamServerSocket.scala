@@ -29,7 +29,7 @@ object GearsStreamServerSocket {
       .take(1)
       .map(_ => Response)
       .through(StreamFrames.encode)
-      .through(client.writePipe)
+      .through(client.writes)
       .handleErrorWith {
         // One misbehaving client must not take the server down; anything else is the server's own failure.
         case invalid: InvalidFrame =>

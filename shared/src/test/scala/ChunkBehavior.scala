@@ -1,11 +1,14 @@
+import gears.async.streams.Binary
+import gears.async.streams.ByteChunk
 import gears.async.streams.Chunk
-import gears.async.streams.Chunk.Bytes
+import gears.async.streams.Text
 
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 
 class ChunkBehavior extends munit.FunSuite {
 
-  private def bytes(xs: Int*): Chunk[Byte] = Bytes(xs.map(_.toByte).toArray)
+  private def bytes(xs: Int*): Chunk[Byte] = ByteChunk.wrap(xs.map(_.toByte).toArray)
 
   /** 0 until 10, joined from pieces cut unevenly, leaning left as a buffer that is appended to does. */
   private val joined: Chunk[Byte] = bytes(0, 1, 2) ++ bytes() ++ bytes(3) ++ bytes(4, 5, 6, 7) ++ bytes(8, 9)
@@ -53,7 +56,6 @@ class ChunkBehavior extends munit.FunSuite {
   test("map keeps bytes as bytes and makes anything else of them") {
     val doubled = joined.map(b => (b * 2).toByte)
     assertEquals(doubled.toArray.toList, (0 until 10).map(n => (n * 2).toByte).toList)
-    assert(doubled.isInstanceOf[Bytes])
     assertEquals(joined.take(3).map(_.toString).toArray.toList, List("0", "1", "2"))
     assertEquals(Chunk("a", "b").map(_.length).toArray.toList, List(1, 1))
   }
@@ -67,21 +69,51 @@ class ChunkBehavior extends munit.FunSuite {
     assertEquals(dest.toList, (0.toByte +: (0 until 10).map(_.toByte) :+ 0.toByte).toList)
   }
 
-  test("getInt reads big-endian across pieces, negative values too") {
+  test("Binary.decodeInt reads big-endian across pieces, negative values too") {
     val chunk = bytes(0xff, 0x00, 0x00) ++ bytes(0x01, 0x02) ++ bytes(0x80, 0x00, 0x00, 0x00)
-    assertEquals(chunk.getInt(1), 0x00000102)
-    assertEquals(chunk.getInt(5), Int.MinValue)
-    assertEquals(bytes(0xff, 0xff, 0xff, 0xfe).getInt(0), -2)
-    intercept[IndexOutOfBoundsException](chunk.getInt(6))
+    assertEquals(Binary.decodeInt(chunk, 1), 0x00000102)
+    assertEquals(Binary.decodeInt(chunk, 5), Int.MinValue)
+    assertEquals(Binary.decodeInt(bytes(0xff, 0xff, 0xff, 0xfe)), -2)
+    intercept[IndexOutOfBoundsException](Binary.decodeInt(chunk, 6))
   }
 
-  test("decodeString decodes a piece where it is, and text cut inside a character once joined") {
+  test("Text.decode decodes a piece where it is, and text cut inside a character once joined") {
     val text = "héllo wörld"
     val encoded = text.getBytes(StandardCharsets.UTF_8)
-    val whole: Chunk[Byte] = Bytes(encoded.clone())
-    assertEquals(whole.decodeString(StandardCharsets.UTF_8), text)
-    assertEquals(whole.drop(7).decodeString(StandardCharsets.UTF_8), "wörld")
+    val whole: Chunk[Byte] = ByteChunk.wrap(encoded.clone())
+    assertEquals(Text.decode(whole, StandardCharsets.UTF_8), text)
+    assertEquals(Text.decode(whole.drop(7), StandardCharsets.UTF_8), "wörld")
     val (a, b) = encoded.splitAt(2) // inside the two bytes of 'é'
-    assertEquals((Bytes(a) ++ Bytes(b)).decodeString(StandardCharsets.UTF_8), text)
+    assertEquals(Text.decode(ByteChunk.wrap(a) ++ ByteChunk.wrap(b), StandardCharsets.UTF_8), text)
+    assertEquals(Text.encode(text, StandardCharsets.UTF_8).toArray.toList, encoded.toList)
+  }
+
+  test("Binary.encodeInt is what decodeInt reads") {
+    for n <- List(0, 1, 258, -2, Int.MaxValue, Int.MinValue) do
+      assertEquals(Binary.encodeInt(n).size, 4)
+      assertEquals(Binary.decodeInt(Binary.encodeInt(n)), n)
+      assertEquals(ByteBuffer.wrap(Binary.encodeInt(n).toArray).getInt(0), n) // big-endian, as a ByteBuffer's is
+    assertEquals(Binary.decodeInt(bytes(7) ++ Binary.encodeInt(258), 1), 258)
+  }
+
+  test("ByteChunk.fromBuffer copies what remains, and copyToBuffer puts a joined and cut chunk back, into a direct buffer too") {
+    val source = ByteBuffer.wrap((0 until 10).map(_.toByte).toArray)
+    source.position(2).limit(8)
+    val chunk = ByteChunk.fromBuffer(source)
+    assertEquals(source.remaining(), 0)
+    assertEquals(chunk.toArray.toList, (2 until 8).map(_.toByte).toList)
+    source.put(2, 99.toByte) // the buffer is its owner's again: the chunk is as it was
+    assertEquals(chunk(0).toInt, 2)
+
+    for dest <- List(ByteBuffer.allocate(12), ByteBuffer.allocateDirect(12)) do
+      dest.put(42.toByte)
+      ByteChunk.copyToBuffer(joined.drop(1).take(8), dest) // 1 until 9, from four of the pieces
+      dest.flip()
+      val out = new Array[Byte](dest.remaining())
+      dest.get(out)
+      assertEquals(out.toList, (42 +: (1 until 9)).map(_.toByte).toList)
+    intercept[java.nio.BufferOverflowException](ByteChunk.copyToBuffer(joined, ByteBuffer.allocate(9)))
+    ByteChunk.copyToBuffer(Chunk.empty[Byte], ByteBuffer.allocate(0))
+    ByteChunk.copyToBuffer(Chunk(1.toByte, 2.toByte).map(b => (b + 1).toByte), ByteBuffer.allocate(2))
   }
 }

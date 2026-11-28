@@ -1,18 +1,19 @@
 package gears.streams.demos
 
 import gears.async.Async
+import gears.async.streams.Binary
 import gears.async.streams.Chunk
-import gears.async.streams.Chunk.Bytes
 import gears.async.streams.Pipe
 import gears.async.streams.Stream
+import gears.async.streams.Text
 import gears.io.demos.DemoIO.{InvalidFrame, StreamProtocol}
 
 import java.io.EOFException
-import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 
 /** The demos' framing (`DemoIO.StreamProtocol`: a four-byte length, then that many bytes of UTF-8) as stages of a
-  * stream, for a connection's `reads` and `writePipe`. Each is a loop: read what the next frame needs, emit it.
+  * stream, for a connection's `reads` and `writes`. Decoding is a loop: read what the next frame needs, emit it. Encoding is one chunk for each
+  * message.
   */
 object StreamFrames {
 
@@ -25,24 +26,19 @@ object StreamFrames {
       val bytes = new ByteReader(chunks)
       var header = bytes.readExactly(StreamProtocol.HeaderLength)
       while header.nonEmpty do
-        val length = header.getInt(0)
+        val length = Binary.decodeInt(header)
         if length < 0 || length > max then throw new InvalidFrame(length)
         val body = bytes.readExactly(length)
         if body.size < length then throw new EOFException("The stream ended between a frame's header and its body")
-        out.emit(body.decodeString(StandardCharsets.UTF_8))
+        out.emit(Text.decode(body, StandardCharsets.UTF_8))
         header = bytes.readExactly(StreamProtocol.HeaderLength)
     }
 
-  /** Each message as one chunk: its frame. */
+  /** Each message as one chunk: its frame, the length and then the text. */
   val encode: Pipe[String, Chunk[Byte]] =
-    _.transform { (messages, out) =>
-      var message = messages.read()
-      while message.isDefined do
-        val body = message.get.getBytes(StandardCharsets.UTF_8)
-        val frame = ByteBuffer.allocate(StreamProtocol.HeaderLength + body.length)
-        frame.putInt(body.length).put(body)
-        out.emit(Bytes(frame.array()))
-        message = messages.read()
+    _.map { message =>
+      val body = Text.encode(message, StandardCharsets.UTF_8)
+      Binary.encodeInt(body.size) ++ body
     }
 
   /** A stream of chunks read as bytes, however they were cut. What a chunk held beyond what was asked for is kept, as
@@ -57,9 +53,9 @@ object StreamFrames {
     def readExactly(n: Int)(using Async): Chunk[Byte] = {
       var ended = false
       while pending.size < n && !ended do
-        chunks.read() match
-          case Some(chunk) => pending ++= chunk
-          case None        => ended = true
+        val chunk = chunks.readOrNull()
+        if chunk != null then pending ++= chunk
+        else ended = true
       if pending.size < n && pending.nonEmpty then
         throw new EOFException(s"The stream ended with ${pending.size} of $n bytes")
       val (taken, rest) = pending.splitAt(n)
