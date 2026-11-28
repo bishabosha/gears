@@ -3,9 +3,9 @@ package gears.async.streams
 import gears.async.Async
 
 trait Resource[+A]:
-  class Handle[+R](private[Resource] val value: R)(private[Resource] val release: () => Async ?=> Unit)
+  class Handle[+R](private[streams] val value: R)(private[streams] val release: () => Async ?=> Unit)
 
-  protected def acquire()(using Async): Handle[A]
+  private[streams] def acquire()(using Async): Handle[A]
 
   def use[R](f: A => R)(using Async): R =
     val h = acquire()
@@ -14,13 +14,13 @@ trait Resource[+A]:
 
   final def map[B](f: A => B): Resource[B] =
     new Resource[B]:
-      protected def acquire()(using Async): Handle[B] =
+      private[streams] def acquire()(using Async): Handle[B] =
         val up = Resource.this.acquire()
         Handle(f(up.value))(() => up.release())
 
   final def flatMap[B](f: A => Resource[B]): Resource[B] =
     new Resource[B]:
-      protected def acquire()(using Async): Handle[B] =
+      private[streams] def acquire()(using Async): Handle[B] =
         val up = Resource.this.acquire()
         val down = f(up.value).acquire()
         Handle(down.value)(() => { down.release(); up.release() })
@@ -31,10 +31,10 @@ object Resource:
   def of[A](a: A)(close: A => Async ?=> Unit): Resource[A] =
     new Resource[A]:
       val elem = a
-      protected def acquire()(using Async): Handle[A] = Handle(elem)(() => close(elem))
+      private[streams] def acquire()(using Async): Handle[A] = Handle(elem)(() => close(elem))
 
   def bracket[A](make: Async ?=> A)(close: A => Async ?=> Unit): Resource[A] =
     new Resource[A]:
-      protected def acquire()(using Async): Handle[A] =
+      private[streams] def acquire()(using Async): Handle[A] =
         val a = make
         Handle(a)(() => close(a))

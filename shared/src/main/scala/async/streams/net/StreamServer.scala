@@ -8,6 +8,9 @@ import gears.async.io.StreamSockets
 import gears.async.streams.Resource
 import gears.async.io.Slot
 import gears.async.io.BufferPool
+import java.nio.ByteBuffer
+import java.io.IOException
+import scala.concurrent.TimeoutException
 
 sealed trait StreamServer:
   def pool: BufferPool
@@ -30,5 +33,35 @@ object StreamServer:
               val conns = accepted.clear()
               for conn <- conns do
                 ch.send:
-                  Connection.resource(this, Resource.of(conn)(c => io.perform(io.ops.close(c))))
+                  Connection.resource(this, Resource.of(conn)(closeGracefully(_, ByteBuffer.allocateDirect(8192))))
           }.flatMap(Stream.resource)
+
+
+  /** How long a graceful close waits for the peer's end, by default. */
+  private val Linger: scala.concurrent.duration.FiniteDuration = scala.concurrent.duration.FiniteDuration(2, "s")
+
+  private def shutdownOutput(using io: Io[StreamSockets])(handle: io.ops.Connection)(using Async): Unit =
+    io.perform(io.ops.shutdownOutput(handle))
+
+  private def closeGracefully(using
+      io: Io[StreamSockets]
+  )(handle: io.ops.Connection, scratch: ByteBuffer, timeout: scala.concurrent.duration.FiniteDuration = Linger)(using
+      Async
+  ): Unit =
+    try {
+      shutdownOutput(handle)
+      val read = io.ops.read(handle, scratch)
+      val deadline = System.nanoTime() + timeout.toNanos
+      var open = true
+      while open do {
+        val left = deadline - System.nanoTime()
+        if left <= 0 then open = false
+        else {
+          scratch.clear()
+          io.perform(read, scala.concurrent.duration.FiniteDuration(left, java.util.concurrent.TimeUnit.NANOSECONDS))
+          open = scratch.position() > 0 // a read that adds nothing is the peer's end
+        }
+      }
+    } catch {
+      case _: IOException | _: TimeoutException => () // reset, or never ended: closed on all the same
+    } finally io.perform(io.ops.close(handle))
