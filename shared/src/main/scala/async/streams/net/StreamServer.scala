@@ -54,7 +54,10 @@ object StreamServer:
       Async
   ): Unit =
     try {
-      shutdownOutput(handle)
+      // The connection's own `endOfOutput` may have done this already, which some backends report as a failure: the
+      // peer's end is waited for all the same.
+      try shutdownOutput(handle)
+      catch case _: IOException => ()
       val read = io.ops.read(handle, scratch)
       val deadline = System.nanoTime() + timeout.toNanos
       var open = true
