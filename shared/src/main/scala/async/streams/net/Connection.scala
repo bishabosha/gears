@@ -44,14 +44,14 @@ trait Connection:
   /** Writes a stream's chunks to the connection, in order, and emits nothing: `write` for a stream, which fails as a
     * write does. The output is not ended when the stream is.
     */
-  def writes: Pipe[Chunk[Byte], Nothing] = _.foreach(write)
+  def writes: Pipe[Chunk[Byte], Nothing] = _.sink(write)
 
 object Connection:
 
   def resource(using
       io: Io[StreamSockets]
   )(server: StreamServer, socket: Resource[io.ops.Connection]): Resource[Connection] =
-    socket.map(sock => open(server, sock))
+    socket.map(open(server, _))
 
   private def open(using io: Io[StreamSockets])(server: StreamServer, sock: io.ops.Connection): Connection =
       println("Acquiring connection resource for socket: " + sock)
