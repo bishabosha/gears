@@ -29,8 +29,10 @@ object StreamServer:
             val accept = io.ops.acceptAll(l, accepted, max = 64)
 
             while true do // cancel will just exit the loop
+              println("Waiting for connections...")
               io.perform(accept) // TODO: handle IOException?
               val conns = accepted.clear()
+              println(s"accepted ${conns.length} connections...")
               for conn <- conns do
                 ch.send:
                   Connection.resource(this, Resource.of(conn)(closeGracefully(_, ByteBuffer.allocateDirect(8192))))
