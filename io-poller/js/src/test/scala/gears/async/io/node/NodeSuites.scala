@@ -63,6 +63,11 @@ class NodeIpStreamSuite extends IpStreamContract with NodeSuite {
 
 }
 
+/** The streams' TCP server, over Node. */
+class NodeStreamServerSuite extends StreamServerContract with NodeSuite {
+  val backend: Backend { type Interface <: IpStreams } = NodeBackend
+}
+
 class NodeSimpleIOSocketSuite extends SimpleIOChecks with IpStreamFixture with NodeSuite {
   val backend: Backend { type Interface <: IpStreams } = NodeBackend
 }
