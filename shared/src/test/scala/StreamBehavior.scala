@@ -81,9 +81,9 @@ class StreamBehavior extends munit.FunSuite {
           running.decrementAndGet()
           n
         }
-        .map { n =>
+        .evalMap { n =>
           if emitting.incrementAndGet() > 1 then overlapped = true
-          Thread.sleep(2)
+          sleep(2) // long enough for another emit to overlap this one, were they not one at a time
           emitting.decrementAndGet()
           n
         }
