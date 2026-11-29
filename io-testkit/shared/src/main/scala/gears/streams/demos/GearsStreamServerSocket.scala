@@ -46,7 +46,7 @@ object GearsStreamServerSocket {
 
   def run(address: IpSocketAddress)(using io: Io[IpStreams], async: Async, support: StreamApp.IoSupport): Unit =
     Stream
-      .resource(tcp.bind(address))
-      .flatMap(server => server.accepts.map(serve).parJoin(4))
+      .resource(tcp.bind(address, connections = 4))
+      .flatMap(server => server.accepts.map(serve).parJoin(server.connections))
       .foreachDrop
 }
