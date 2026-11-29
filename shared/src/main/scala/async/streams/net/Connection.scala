@@ -17,8 +17,8 @@ import java.nio.ByteBuffer
 trait Connection:
 
   /** What the peer sent next, however much of it has arrived, or `null` at its end, and from then on. Waits until there
-    * is something. Fails with the `IOException` of a read that failed. Reads made at once from several futures each
-    * get a different part of what arrives.
+    * is something. Fails with the `IOException` of a read that failed. Reads made at once from several futures each get
+    * a different part of what arrives.
     *
     * This is the read the others are made of: it allocates nothing for a chunk but the chunk.
     */
@@ -36,8 +36,8 @@ trait Connection:
     */
   def write(bytes: Chunk[Byte])(using Async): Unit
 
-  /** Ends the output: the peer reads what was written and then the end of the stream, while `reads` goes on. Done
-    * once, however often it is asked for; the connection's close does it for one that did not.
+  /** Ends the output: the peer reads what was written and then the end of the stream, while `reads` goes on. Done once,
+    * however often it is asked for; the connection's close does it for one that did not.
     */
   def endOfOutput()(using Async): Unit
 
@@ -53,9 +53,8 @@ object Connection:
   )(server: StreamServer, socket: Resource[io.ops.Connection]): Resource[Connection] =
     Resource:
       val sock = socket.acquire()
-      println("Acquiring connection resource for socket: " + sock)
       val slot = Slot[Received]
-      val wbuf = ByteBuffer.allocateDirect(8192)
+      val wbuf = ByteBuffer.allocate(8192) // on the heap: a buffer for each connection is not worth a direct one
       val writeOp = io.ops.write(sock, wbuf)
       val readOp = io.ops.read(sock, pool = server.pool, into = slot)
       // The read op and its slot are one reader's at a time, as the write op and its buffer are one writer's.

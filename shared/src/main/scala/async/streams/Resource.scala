@@ -22,8 +22,8 @@ trait Resource[+A]:
   /** Acquires the resource: its value, and what releases it. */
   private[streams] def open()(using Async): Resource.Handle[A]
 
-  /** Acquires the resource for `f`, and releases it when `f` is done, however it ends. If `f` fails, its failure is
-    * the one thrown, with the release's in it if that failed too.
+  /** Acquires the resource for `f`, and releases it when `f` is done, however it ends. If `f` fails, its failure is the
+    * one thrown, with the release's in it if that failed too.
     */
   final def use[R](f: A => R)(using Async): R =
     val handle = open()
@@ -37,8 +37,8 @@ trait Resource[+A]:
     handle.release()
     result
 
-  /** Within a `Resource` block: acquires the resource for the block's own, which releases it when it is released,
-    * after everything the block acquired later.
+  /** Within a `Resource` block: acquires the resource for the block's own, which releases it when it is released, after
+    * everything the block acquired later.
     */
   final def acquire()(using owner: Resource.Owner, async: Async): A =
     val handle = open()
@@ -55,8 +55,8 @@ object Resource:
 
     private[streams] def add(release: () => Async ?=> Unit): Unit = releases = release :: releases
 
-    /** Releases all of it, the last acquired first, each whatever the others did: the first failure is thrown once
-      * all have been tried, with the others suppressed in it.
+    /** Releases all of it, the last acquired first, each whatever the others did: the first failure is thrown once all
+      * have been tried, with the others suppressed in it.
       */
     private[streams] def releaseAll()(using Async): Unit =
       var failure: Throwable | Null = null
@@ -69,8 +69,8 @@ object Resource:
             if failure == null then failure = e else failure.addSuppressed(e)
       if failure != null then throw failure
 
-  /** The resource `body` makes: what it returns, of what it acquired on the way (`acquire`, `onRelease`). `body` is
-    * run each time the resource is acquired.
+  /** The resource `body` makes: what it returns, of what it acquired on the way (`acquire`, `onRelease`). `body` is run
+    * each time the resource is acquired.
     */
   def apply[A](body: (Owner, Async) ?=> A): Resource[A] = new Resource[A]:
     private[streams] def open()(using Async): Handle[A] =
