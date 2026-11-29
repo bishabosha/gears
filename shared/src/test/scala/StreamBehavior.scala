@@ -62,20 +62,105 @@ class StreamBehavior extends munit.FunSuite {
       assertEquals(failure.getMessage, "boom 1")
   }
 
-  test("parEvalMap emits in completion order") {
+  test("parEvalMapUnordered emits in completion order") {
     Async.fromSync:
-      val out = of(300, 100, 200).parEvalMap(3) { ms => sleep(ms); ms }.runToList
+      val out = of(300, 100, 200).parEvalMapUnordered(3) { ms => sleep(ms); ms }.runToList
       assertEquals(out, List(100, 200, 300))
   }
 
-  test("parEvalMap runs no more than its parallelism at once, and emits serially") {
+  test("parEvalMap emits in the order of its elements, though they complete in another") {
+    Async.fromSync:
+      val running = AtomicInteger(0)
+      val most = AtomicInteger(0)
+      var completed = Vector.empty[Int]
+      val out = of(300, 100, 200)
+        .parEvalMap(3) { ms =>
+          most.accumulateAndGet(running.incrementAndGet(), math.max)
+          sleep(ms)
+          synchronized { completed :+= ms }
+          running.decrementAndGet()
+          ms
+        }
+        .runToList
+      assertEquals(out, List(300, 100, 200))
+      assertEquals(completed, Vector(100, 200, 300))
+      assertEquals(most.get(), 3) // all at once
+  }
+
+  test("parEvalMap runs no further ahead of downstream than its parallelism") {
+    Async.fromSync:
+      val begun = AtomicInteger(0)
+      var ahead = 0
+      val out = of((1 to 12)*)
+        .parEvalMap(3) { n => begun.incrementAndGet(); n }
+        .evalMap { n =>
+          sleep(20) // downstream is slow: what has begun and is not yet taken is waiting for it
+          ahead = math.max(ahead, begun.get() - n)
+          n
+        }
+        .runToList
+      assertEquals(out, (1 to 12).toList)
+      // Three under way, this one among them, and the one upstream has ready for the next permit.
+      assert(ahead <= 3, s"$ahead elements were begun ahead of the one being taken")
+  }
+
+  test("parEvalMap's failure fails the stream at once, and nothing of a later element is emitted") {
+    Async.fromSync:
+      val taken = AtomicInteger(0)
+      val result = withTimeoutOption(5.seconds):
+        intercept[IllegalStateException]:
+          of(1, 2, 3)
+            .parEvalMap(3) { n =>
+              if n == 1 then sleep(60_000) // the first is still under way when the second fails
+              if n == 2 then throw new IllegalStateException("boom")
+              n // the third is ready at once, and waits for the second
+            }
+            .map(_ => taken.incrementAndGet())
+            .foreachDrop
+      assertEquals(result.map(_.getMessage), Some("boom"))
+      assertEquals(taken.get(), 0)
+  }
+
+  test("parEvalMap keeps what an element needs until its result has been taken, however early it was ready") {
+    Async.fromSync:
+      var log = Vector.empty[String]
+      def note(s: String) = synchronized { log :+= s }
+      def res(n: Int) = Resource.bracket(n)(_ => note(s"close $n"))
+      of(1, 2)
+        .flatMap(n => Stream.resource(res(n)))
+        .parEvalMap(2) { n =>
+          if n == 1 then sleep(100) // the second is ready long before the first
+          note(s"worked $n")
+          n
+        }
+        .map(n => note(s"taken $n"))
+        .foreachDrop
+      // The first's release and the second's emit are not in any order: each release is after its own emit.
+      assertEquals(log.take(3), Vector("worked 2", "worked 1", "taken 1"))
+      assertEquals(log.filter(_.endsWith("2")), Vector("worked 2", "taken 2", "close 2"))
+      assertEquals(log.filter(_.endsWith("1")), Vector("worked 1", "taken 1", "close 1"))
+  }
+
+  test("take ends an endless parEvalMap with the first elements, in order") {
+    Async.fromSync:
+      val endless = Stream.withEmitter[Int] { sink =>
+        var n = 0
+        while true do
+          sink(n)
+          n += 1
+      }
+      val out = withTimeoutOption(5.seconds)(endless.parEvalMap(4) { n => sleep((4 - n % 4) * 5); n }.take(6).runToList)
+      assertEquals(out, Some(List(0, 1, 2, 3, 4, 5)))
+  }
+
+  test("parEvalMapUnordered runs no more than its parallelism at once, and emits serially") {
     Async.fromSync:
       val running = AtomicInteger(0)
       val most = AtomicInteger(0)
       val emitting = AtomicInteger(0)
       var overlapped = false
       val out = of((1 to 12)*)
-        .parEvalMap(3) { n =>
+        .parEvalMapUnordered(3) { n =>
           most.accumulateAndGet(running.incrementAndGet(), math.max)
           sleep(30)
           running.decrementAndGet()
@@ -93,7 +178,7 @@ class StreamBehavior extends munit.FunSuite {
       assert(!overlapped)
   }
 
-  test("parEvalMap's failure fails the stream at once, though upstream is waiting") {
+  test("parEvalMapUnordered's failure fails the stream at once, though upstream is waiting") {
     Async.fromSync:
       var cancelled = false
       val upstream = Stream.withEmitter[Int] { sink =>
@@ -106,12 +191,12 @@ class StreamBehavior extends munit.FunSuite {
       }
       val result = withTimeoutOption(5.seconds):
         intercept[IllegalStateException]:
-          upstream.parEvalMap(2)(_ => throw new IllegalStateException("boom")).foreachDrop
+          upstream.parEvalMapUnordered(2)(_ => throw new IllegalStateException("boom")).foreachDrop
       assertEquals(result.map(_.getMessage), Some("boom"))
       assert(cancelled)
   }
 
-  test("parEvalMap keeps what an element needs until it is done with it") {
+  test("parEvalMapUnordered keeps what an element needs until it is done with it") {
     Async.fromSync:
       val open = AtomicInteger(0)
       val closed = AtomicInteger(0)
@@ -123,7 +208,7 @@ class StreamBehavior extends munit.FunSuite {
       var seenClosed = false
       val out = of(1, 2, 3, 4)
         .flatMap(n => Stream.resource(res(n)))
-        .parEvalMap(2) { n =>
+        .parEvalMapUnordered(2) { n =>
           val before = closed.get()
           sleep(50)
           // No resource was released while two were in use, so neither of them was.
@@ -145,7 +230,11 @@ class StreamBehavior extends munit.FunSuite {
       var log = Vector.empty[String]
       def note(s: String) = synchronized { log :+= s }
       val res = Resource.bracket { note("open"); 1 }(_ => note("close"))
-      Stream.resource(res).parEvalMap(1) { n => sleep(50); note("worked"); n }.map(n => note("taken")).foreachDrop
+      Stream
+        .resource(res)
+        .parEvalMapUnordered(1) { n => sleep(50); note("worked"); n }
+        .map(n => note("taken"))
+        .foreachDrop
       assertEquals(log, Vector("open", "worked", "taken", "close"))
   }
 
@@ -186,14 +275,14 @@ class StreamBehavior extends munit.FunSuite {
       assertEquals(closed.get(), 1)
   }
 
-  test("after a failure parEvalMap begins no more work and emits nothing more") {
+  test("after a failure parEvalMapUnordered begins no more work and emits nothing more") {
     Async.fromSync:
       val begun = AtomicInteger(0)
       val taken = AtomicInteger(0)
       // Upstream does not suspend between elements, so it is not stopped by cancellation alone.
       val failure = intercept[IllegalStateException]:
         of((1 to 1000)*)
-          .parEvalMap(1) { n =>
+          .parEvalMapUnordered(1) { n =>
             begun.incrementAndGet()
             if n == 3 then throw new IllegalStateException("boom")
             n
@@ -252,7 +341,7 @@ class StreamBehavior extends munit.FunSuite {
       val endless = Stream.withEmitter[Int] { sink =>
         var n = 0; while true do { n += 1; sink(n) }
       }
-      val out = withTimeoutOption(5.seconds)(endless.parEvalMap(2)(n => n).take(4).runToList)
+      val out = withTimeoutOption(5.seconds)(endless.parEvalMapUnordered(2)(n => n).take(4).runToList)
       assertEquals(out.map(_.size), Some(4))
   }
 
@@ -330,7 +419,7 @@ class StreamBehavior extends munit.FunSuite {
       def note(s: String) = synchronized { log :+= s }
       val source = Stream.resource(Resource.bracket { note("open"); 1 }(_ => note("close")))
       val stage = Stream.withEmitter[Int] { emit => for x <- source do emit(x * 10) }
-      stage.parEvalMap(2) { x => sleep(100); note(s"used $x") }.foreachDrop
+      stage.parEvalMapUnordered(2) { x => sleep(100); note(s"used $x") }.foreachDrop
       assertEquals(log, Vector("open", "used 10", "close"))
   }
 
@@ -345,7 +434,7 @@ class StreamBehavior extends munit.FunSuite {
         }
         val waiting = Stream.resource(res)
         val stream =
-          if parallel then waiting.parEvalMap(2) { _ => using0.complete(Success(())); sleep(60000) }
+          if parallel then waiting.parEvalMapUnordered(2) { _ => using0.complete(Success(())); sleep(60000) }
           else waiting.map { x => using0.complete(Success(())); x }.evalSink(_ => sleep(60000))
         val running = Future(stream.foreachDrop)
         using0.asFuture.await
@@ -519,7 +608,10 @@ class StreamBehavior extends munit.FunSuite {
       val out = failing.handleErrorWith(e => of(-1, e.getMessage.length)).runToList
       assertEquals(out, List(1, -1, 4))
       val inPar =
-        of(1, 2).parEvalMap(2)(_ => throw new IllegalStateException("boom")).handleErrorWith(_ => of(0)).runToList
+        of(1, 2)
+          .parEvalMapUnordered(2)(_ => throw new IllegalStateException("boom"))
+          .handleErrorWith(_ => of(0))
+          .runToList
       assertEquals(inPar, List(0))
   }
 

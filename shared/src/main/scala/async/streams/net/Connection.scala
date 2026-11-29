@@ -13,6 +13,9 @@ import gears.async.streams.Stream
 
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicBoolean
+import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.TimeoutException
 
 trait Connection:
@@ -32,8 +35,12 @@ trait Connection:
   def reads: Stream[Chunk[Byte]] = Stream.untilNull(readOrNull())
 
   /** Writes all of `bytes`, and returns once the connection has taken them: a peer that is slow to read holds the
-    * caller here. Fails with the `IOException` of a write that failed, and after `endOfOutput`. Writes made at once
-    * from several futures go out one whole chunk after another, in the order they got their turn.
+    * caller here. Fails with the `IOException` of a write that failed, and after `endOfOutput`.
+    *
+    * Writes made at once from several futures go out one whole chunk after another, in the order they were made, and
+    * those that wait while another is being written go out together, in as few writes as they fit in: many small chunks
+    * cost one write, not one each. A write that fails, or is cancelled before all of it has gone, leaves the output cut
+    * short, perhaps within another's chunk: every write after it fails with an `IOException`.
     */
   def write(bytes: Chunk[Byte])(using Async): Unit
 
@@ -48,6 +55,17 @@ trait Connection:
   def writes: Pipe[Chunk[Byte], Nothing] = _.evalSink(write)
 
 object Connection:
+
+  /** A write that is waiting for its turn, or being written. */
+  private final class Pending(val bytes: Chunk[Byte]):
+    private val claimed = AtomicBoolean(false) // by whoever writes it, or by its caller giving it up
+    @volatile var done = false // all of it has gone
+
+    /** Whether it is the caller's to write: not if it was given up while it waited. */
+    def take(): Boolean = claimed.compareAndSet(false, true)
+
+    /** Gives it up, unless its writing has begun. */
+    def withdraw(): Unit = { claimed.compareAndSet(false, true); () }
 
   /** A connection over `socket`, which is acquired with it and released with it, reading into and writing from two of
     * `buffers`, held for as long as it is open.
@@ -67,27 +85,75 @@ object Connection:
       // The read op and its buffer are one reader's at a time, as the write op and its buffer are one writer's.
       val reading = Semaphore(1)
       var atEnd = false // under `reading`
-      // The write op and its buffer are one writer's at a time: whoever holds the turn.
+      // The write op and its buffer are one writer's at a time: whoever holds the turn. A write is queued before its
+      // turn is waited for, and whoever has the turn writes what is queued along with its own, a buffer's worth at a
+      // time: writes that waited on one go out together.
       val writing = Semaphore(1)
+      val queued = ConcurrentLinkedQueue[Pending]()
+      val filled = ArrayBuffer[Pending]() // under `writing`: the writes that end in the buffer being written
+      var head: Pending | Null = null // under `writing`: the write cut by the buffer's end, if one was
+      var rest: Chunk[Byte] = Chunk.empty // under `writing`: what of `head` is still to go
+      var broken: IOException | Null = null // under `writing`: a write did not finish, so the bytes after it cannot go
       var ended = false // under `writing`
+
+      // Writes one buffer of what is queued, in the order it was queued: as many writes as fit, and of the last as
+      // much as fits. Under `writing`.
+      def writeQueued()(using Async): Unit =
+        try
+          wbuf.clear()
+          filled.clear()
+          var room = true
+          while room do
+            if head == null then
+              var next = queued.poll()
+              while next != null && !next.take() do next = queued.poll() // not those given up while they waited
+              if next != null then
+                head = next
+                rest = next.bytes
+            val current = head
+            if current == null then room = false
+            else
+              val (now, later) = rest.splitAt(wbuf.remaining())
+              ByteChunk.copyToBuffer(now, wbuf)
+              rest = later
+              if later.isEmpty then
+                filled += current
+                head = null
+              else room = false // the buffer is full
+          wbuf.flip()
+          while wbuf.hasRemaining() do io.perform(writeOp) // a write may take only part of what remains
+          filled.foreach(_.done = true)
+        catch
+          case e: Throwable =>
+            // Some of what was queued may have gone and some not, and not only the caller's: nothing can follow it.
+            broken = e match
+              case io: IOException => io
+              case other           => new IOException("An earlier write to the connection did not finish", other)
+            throw e
+
       new Connection {
         def write(bytes: Chunk[Byte])(using Async): Unit =
-          val turn = writing.acquire()
+          val mine = Pending(bytes)
+          queued.add(mine)
+          val turn =
+            try writing.acquire()
+            catch
+              case e: Throwable =>
+                mine.withdraw() // not written by whoever has the turn, unless it has begun to
+                throw e
           try
-            var rest = bytes
-            while rest.nonEmpty do // a chunk of any size, a buffer's worth at a time
-              val (now, later) = rest.splitAt(wbuf.capacity())
-              wbuf.clear()
-              ByteChunk.copyToBuffer(now, wbuf)
-              wbuf.flip()
-              while wbuf.hasRemaining() do io.perform(writeOp) // a write may take only part of what remains
-              rest = later
+            // Whoever had the turn may have written it already.
+            while !mine.done do
+              val failed = broken
+              if failed != null then throw failed
+              writeQueued()
           finally turn.release()
 
         def endOfOutput()(using Async): Unit =
           val turn = writing.acquire() // after a write that is under way
           try
             if !ended then
+              while head != null && broken == null do writeQueued() // the whole of a write that has begun
               ended = true
               io.perform(io.ops.shutdownOutput(sock))
           finally turn.release()

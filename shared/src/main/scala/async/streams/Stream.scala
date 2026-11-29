@@ -14,6 +14,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import scala.util.Failure
 import scala.util.Success
+import scala.util.Try
 import scala.util.control.NonFatal
 
 /** Where a stream's stage puts its elements: applying it to an element (`sink(x)`) emits the element. An emit is
@@ -74,13 +75,42 @@ sealed trait Stream[+A]:
   protected def run(downstream: Sink[A])(using Async, Scope): Unit
 
   /** Applies `f` to up to `parallelism` elements at once, each in its own future, and emits the results one at a time,
-    * in the order in which they complete. Upstream waits while `parallelism` elements are under way. What was acquired
-    * for an element is kept until `f` is done with it and its result has been taken.
+    * in the order of the elements they are of: a result that is ready before an earlier element's waits for it.
+    * Upstream waits while `parallelism` elements are under way, each until its result has been taken, so that it runs
+    * no more than that far ahead of downstream. What was acquired for an element is kept until then.
     *
     * The first failure, of `f` or of downstream, fails the stream at once: upstream and what is still under way are
-    * cancelled, and the failure is thrown to the stream's runner.
+    * cancelled, and the failure is thrown to the stream's runner. No result of a later element than the one that failed
+    * is emitted.
     */
   def parEvalMap(parallelism: Int)[B](f: A => Async ?=> B): Stream[B] =
+    Stream
+      .withEmitter[Stream.Ordered[A]] { emit =>
+        // Each element with the turn of the one before it, and its own to hand on: given out here, where the elements
+        // come one at a time.
+        var before: Future[Unit] = Future.now(Stream.Done)
+        for x <- this do
+          val turn = Future.Promise[Unit]()
+          emit(Stream.Ordered(x, before, turn))
+          before = turn.asFuture
+      }
+      .parRun(parallelism) { (element, emit) =>
+        val done =
+          try
+            val y = f(element.value)
+            element.before.await // fails as an earlier element did
+            emit(y)
+            Stream.Done
+          catch case e: Throwable => Failure(e)
+        element.turn.complete(done) // the next goes on, or fails the same
+        done.get
+      }
+
+  /** `parEvalMap`, with the results in the order in which they complete: one that is ready is emitted, whatever is
+    * still under way. Upstream waits while `parallelism` elements are under way. What was acquired for an element is
+    * kept until `f` is done with it and its result has been taken. Fails as `parEvalMap` does.
+    */
+  def parEvalMapUnordered(parallelism: Int)[B](f: A => Async ?=> B): Stream[B] =
     parRun(parallelism)((x, emit) => emit(f(x)))
 
   /** Performs `f` on up to `parallelism` elements at once, each in its own future, and emits nothing: `sink`, in
@@ -351,6 +381,13 @@ sealed trait Stream[+A]:
     buf.result()
 
 object Stream:
+
+  private val Done: Try[Unit] = Success(())
+
+  /** An element with its place among the others: `before` is done when the one before it has been emitted, and `turn`
+    * is this one's to complete.
+    */
+  private final class Ordered[+A](val value: A, val before: Future[Unit], val turn: Future.Promise[Unit])
 
   /** Thrown through upstream by the stage that has taken all it wants (`take`), and caught by that stage alone. It is
     * an ordinary exception, since it crosses futures (`parEvalMap`'s), and a future completes with nothing else; so a
