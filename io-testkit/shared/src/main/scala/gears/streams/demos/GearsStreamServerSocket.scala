@@ -23,24 +23,28 @@ object GearsStreamServerSocket {
   /** Replies to the first request with a framed response: whatever the client sent after its frame stays unread. A
     * connection that ends without sending anything is not replied to.
     */
-  private def serve(client: Connection): Stream[Nothing] =
+  private def serve(client: Connection)(using support: StreamApp.IoSupport): Stream[Nothing] =
+    import support.console.printLine
+    // A stream that says something and emits nothing: what a failure's handler goes on with, since printing waits
+    // and a handler only chooses the stream to go on with.
+    def report(message: String): Stream[Nothing] = Stream.evalSink(printLine(message))
     client.reads
       .through(StreamFrames.decode())
       .take(1)
-      .map(_ => Response)
+      .evalMap { request =>
+        printLine(s"Client socket $client sent: `$request`")
+        Response
+      }
       .through(StreamFrames.encode)
       .through(client.writes)
       .handleErrorWith {
         // One misbehaving client must not take the server down; anything else is the server's own failure.
         case invalid: InvalidFrame =>
-          println(s"Invalid message size from client socket $client: ${invalid.length}")
-          Stream.empty
+          report(s"Invalid message size from client socket $client: ${invalid.length}")
         case _: EOFException =>
-          println(s"Unexpected EOF from client socket $client.")
-          Stream.empty
+          report(s"Unexpected EOF from client socket $client.")
         case e: IOException =>
-          println(s"Client socket $client failed: ${e.getMessage}")
-          Stream.empty
+          report(s"Client socket $client failed: ${e.getMessage}")
         case e => throw e
       }
 

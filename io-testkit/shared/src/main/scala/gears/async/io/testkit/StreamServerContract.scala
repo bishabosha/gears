@@ -33,7 +33,7 @@ trait StreamServerContract extends ContractSuite {
 
   private given StreamApp.IoSupport:
     object console extends Console:
-      def println(msg: String)(using Async): Unit = ()
+      def printLine(msg: String)(using Async): Unit = ()
     // The server's buffers are an arena of its own, freed when the server is released.
     def buffers: Resource[Int => ByteBuffer] = Resource:
       val arena = BufferArena.open()

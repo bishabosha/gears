@@ -1,6 +1,5 @@
 package gears.async.streams
 
-import gears.async.Async
 import gears.async.Semaphore
 
 import java.nio.ByteBuffer

@@ -24,7 +24,7 @@ object tcp:
       val slot = Slot[io.ops.Listener]
       io.perform(io.ops.listen(address, slot))
       val listener = slot.clear()
-      support.console.println(s"Socket $listener is now listening for connections.")
+      support.console.printLine(s"Socket $listener is now listening for connections.")
       listener
     }(listener => io.perform(io.ops.close(listener)))
     StreamServer.resource(buffers, listening)
