@@ -22,7 +22,7 @@ object StreamApp:
 
     trait Console:
       self: console.type =>
-      def println(msg: String)(using Async): Unit
+      def printLine(msg: String)(using Async): Unit
 
   trait Simple[I <: System](using val b: BackendInterface { type Interface = I }):
     type Interface = b.Interface
