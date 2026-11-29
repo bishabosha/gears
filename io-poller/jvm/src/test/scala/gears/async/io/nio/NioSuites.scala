@@ -39,6 +39,10 @@ class NioIpStreamSuite extends IpStreamContract {
   val backend: Backend { type Interface <: IpStreams } = NioBackend
 }
 
+class NioStreamServerSuite extends StreamServerContract {
+  val backend: Backend { type Interface <: IpStreams } = NioBackend
+}
+
 class NioIpDatagramSuite extends IpDatagramContract {
   val backend: Backend { type Interface <: IpDatagrams } = NioBackend
 }

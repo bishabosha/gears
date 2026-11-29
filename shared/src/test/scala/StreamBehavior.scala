@@ -7,6 +7,7 @@ import gears.async.streams.Stream
 import gears.async.withTimeoutOption
 
 import java.util.concurrent.atomic.AtomicInteger
+import scala.util.Success
 
 import concurrent.duration.DurationInt
 
@@ -322,6 +323,26 @@ class StreamBehavior extends munit.FunSuite {
       val stage = Stream.withEmitter[Int] { emit => for x <- source do emit(x * 10) }
       stage.parEvalMap(2) { x => sleep(100); note(s"used $x") }.runDrain
       assertEquals(log, Vector("open", "used 10", "close"))
+  }
+
+  test("a resource's release runs to its end when the stream is cancelled, in a parallel stage's work too") {
+    Async.fromSync:
+      for parallel <- List(false, true) do
+        val using0 = Future.Promise[Unit]()
+        var released = false
+        val res = Resource.bracket(1) { _ =>
+          sleep(50) // what a release does that waits: a graceful close
+          released = true
+        }
+        val waiting = Stream.resource(res)
+        val stream =
+          if parallel then waiting.parEvalMap(2) { _ => using0.complete(Success(())); sleep(60000) }
+          else waiting.map { x => using0.complete(Success(())); x }.sink(_ => sleep(60000))
+        val running = Future(stream.runDrain)
+        using0.asFuture.await
+        running.cancel()
+        running.awaitResult
+        assert(released, s"released (parallel: $parallel)")
   }
 
   test("untilNull asks for each element until there is none, anew for each run") {

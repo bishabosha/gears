@@ -51,9 +51,8 @@ object Connection:
   def resource(using
       io: Io[StreamSockets]
   )(server: StreamServer, socket: Resource[io.ops.Connection]): Resource[Connection] =
-    socket.map(open(server, _))
-
-  private def open(using io: Io[StreamSockets])(server: StreamServer, sock: io.ops.Connection): Connection =
+    Resource:
+      val sock = socket.acquire()
       println("Acquiring connection resource for socket: " + sock)
       val slot = Slot[Received]
       val wbuf = ByteBuffer.allocateDirect(8192)
