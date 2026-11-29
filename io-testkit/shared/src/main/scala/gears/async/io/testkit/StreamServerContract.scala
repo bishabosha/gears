@@ -252,6 +252,27 @@ trait StreamServerContract extends ContractSuite {
     }
   }
 
+  test("writes made at once to a connection each go out whole, whatever their size") {
+    running { io ?=>
+      // Small ones, which wait together and go out together, and some of more than a buffer, which are cut by it.
+      val messages = (0 until 40).map(i => s"message $i " + "x" * (if i % 10 == 9 then 20000 else i))
+      def burst(client: Connection): Stream[Nothing] =
+        Stream(messages*)
+          .parEvalSink(16) { message =>
+            val body = gears.async.streams.Text.encode(message, StandardCharsets.UTF_8)
+            client.write(gears.async.streams.Binary.encodeInt(body.size) ++ body)
+          }
+      serving(io)(burst) { (address, _) =>
+        val client = connect(io, address)
+        try
+          val got = List.fill(messages.size)(readFrame(io, client))
+          assertEquals(got.sorted, messages.toList.sorted)
+          assertEquals(next(io, client), "end")
+        finally close(io, client)
+      }
+    }
+  }
+
   test("a client that is a stream too exchanges frames with the server, and closes when it is released") {
     running { io ?=>
       val closed = Future.Promise[Unit]()
