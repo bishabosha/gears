@@ -4,6 +4,7 @@ import gears.async.io.Io
 import gears.async.io.IpSocketAddress
 import gears.async.io.IpStreams
 import gears.async.io.Slot
+import gears.async.streams.Buffers
 import gears.async.streams.Resource
 import gears.async.streams.StreamApp
 
