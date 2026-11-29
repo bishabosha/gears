@@ -3,16 +3,12 @@ package gears.async.streams.net
 import gears.async.Async
 import gears.async.Semaphore
 import gears.async.io.Io
-import gears.async.io.Received
-import gears.async.io.Slot
 import gears.async.io.StreamSockets
 import gears.async.streams.ByteChunk
 import gears.async.streams.Chunk
 import gears.async.streams.Pipe
 import gears.async.streams.Resource
 import gears.async.streams.Stream
-
-import java.nio.ByteBuffer
 
 trait Connection:
 
@@ -44,7 +40,7 @@ trait Connection:
   /** Writes a stream's chunks to the connection, in order, and emits nothing: `write` for a stream, which fails as a
     * write does. The output is not ended when the stream is.
     */
-  def writes: Pipe[Chunk[Byte], Nothing] = _.sink(write)
+  def writes: Pipe[Chunk[Byte], Nothing] = _.evalSink(write)
 
 object Connection:
 
@@ -52,12 +48,15 @@ object Connection:
       io: Io[StreamSockets]
   )(server: StreamServer, socket: Resource[io.ops.Connection]): Resource[Connection] =
     Resource:
+      // The socket first, so that it is closed whatever becomes of the rest, and after the buffers are given back.
       val sock = socket.acquire()
-      val slot = Slot[Received]
-      val wbuf = ByteBuffer.allocate(8192) // on the heap: a buffer for each connection is not worth a direct one
+      // Two of the server's buffers for as long as the connection is open, one for each direction: an op is of one
+      // buffer, and each direction has one op.
+      val rbuf = server.buffers.borrowed.acquire()
+      val wbuf = server.buffers.borrowed.acquire()
+      val readOp = io.ops.read(sock, rbuf)
       val writeOp = io.ops.write(sock, wbuf)
-      val readOp = io.ops.read(sock, pool = server.pool, into = slot)
-      // The read op and its slot are one reader's at a time, as the write op and its buffer are one writer's.
+      // The read op and its buffer are one reader's at a time, as the write op and its buffer are one writer's.
       val reading = Semaphore(1)
       var atEnd = false // under `reading`
       // The write op and its buffer are one writer's at a time: whoever holds the turn.
@@ -90,13 +89,12 @@ object Connection:
           try
             if atEnd then null
             else
+              rbuf.clear()
               io.perform(readOp)
-              val received = slot.clear()
-              try
-                if received.buffer.hasRemaining then ByteChunk.fromBuffer(received.buffer) // copied
-                else // a read that adds nothing is the peer's end
-                  atEnd = true
-                  null
-              finally received.release() // the buffer goes back to its pool
+              rbuf.flip()
+              if rbuf.hasRemaining then ByteChunk.fromBuffer(rbuf) // copied: the buffer is for the next read
+              else // a read that adds nothing is the peer's end
+                atEnd = true
+                null
           finally turn.release()
       }

@@ -1,7 +1,6 @@
 package gears.async.streams.net
 
 import gears.async.Async
-import gears.async.io.BufferPool
 import gears.async.io.Io
 import gears.async.io.IpSocketAddress
 import gears.async.io.Slot
@@ -17,7 +16,15 @@ import java.util.concurrent.CancellationException
 import scala.concurrent.TimeoutException
 
 sealed trait StreamServer:
-  def pool: BufferPool
+
+  /** The buffers its connections read into and write from. */
+  def buffers: Buffers
+
+  /** How many connections it has buffers for, and so how many can be open at once: what a stage that serves them in
+    * parallel (`parJoin`, `parEvalMap`) is given, so that neither waits on the other. With less, buffers are made that
+    * are never used; with more, the stage's futures beyond this many have nothing to serve.
+    */
+  final def connections: Int = buffers.count / 2 // one buffer for each direction
 
   /** Where the server listens: with the port it got, if it asked for port 0. */
   def address: IpSocketAddress | UnixAddress
@@ -31,14 +38,14 @@ object StreamServer:
   def resource(using
       io: Io[StreamSockets]
   )(
-      pool: Resource[BufferPool],
+      buffers: Resource[Buffers],
       listener: Resource[io.ops.Listener]
   ): Resource[StreamServer] = Resource:
-    // Acquired first, so released last: once the listener is closed and no connection holds a buffer of it.
-    val p = pool.acquire()
+    // Acquired first, so released last: once the listener is closed and no connection holds a buffer of them.
+    val b = buffers.acquire()
     val l = listener.acquire()
     new StreamServer:
-      val pool: BufferPool = p
+      val buffers: Buffers = b
       def address: IpSocketAddress | UnixAddress = io.ops.localAddress(l)
       def accepts: Stream[Connection] =
         Stream

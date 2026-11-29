@@ -3,6 +3,7 @@ package testkit
 
 import gears.async.Async
 import gears.async.Future
+import gears.async.streams.Resource
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.net.Connection
@@ -33,6 +34,11 @@ trait StreamServerContract extends ContractSuite {
   private given StreamApp.IoSupport:
     object console extends Console:
       def println(msg: String)(using Async): Unit = ()
+    // The server's buffers are an arena of its own, freed when the server is released.
+    def buffers: Resource[Int => ByteBuffer] = Resource:
+      val arena = BufferArena.open()
+      Resource.onRelease(arena.close())
+      arena.allocate
 
   /** Replies to each frame with the same frame, until the client ends or misbehaves: then the connection is closed. */
   private def echo(client: Connection): Stream[Nothing] =
@@ -48,14 +54,19 @@ trait StreamServerContract extends ContractSuite {
   /** Runs a server of `handler`, `parallelism` connections at once, for `body`, which is given its address and the
     * future it runs in. It accepts nothing until `gate` is done.
     */
-  private def serving[T](io: Io[backend.Interface], parallelism: Int = 4, gate: Future[Unit] | Null = null)(
+  private def serving[T](
+      io: Io[backend.Interface],
+      parallelism: Int = 4,
+      gate: Future[Unit] | Null = null,
+      connections: Int = 32
+  )(
       handler: Connection => Stream[Nothing]
   )(body: (IpSocketAddress, Future[Unit]) => T)(using Async.Spawn): T = {
     val bound = Future.Promise[IpSocketAddress]()
     val server = Future {
       try
         Stream
-          .resource(tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))(using io))
+          .resource(tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), connections)(using io))
           .flatMap { server =>
             bound.complete(Success(server.address.asInstanceOf[IpSocketAddress]))
             Stream
@@ -218,6 +229,24 @@ trait StreamServerContract extends ContractSuite {
           close(io, client)
         }
         assertEquals(served, 7)
+      }
+    }
+  }
+
+  test("a server with buffers for fewer connections than come serves the rest as the others close") {
+    running { io ?=>
+      serving(io, connections = 2)(echo) { (address, _) =>
+        val clients = List.fill(5)(connect(io, address))
+        for (client, i) <- clients.zipWithIndex do writeAll(io, client, frames(s"client $i"))
+        // Two have their buffers and are replied to. The accept loop holds the third, waiting for buffers.
+        assertEquals(clients.take(2).map(readFrame(io, _)), List("client 0", "client 1"))
+        assertEquals(next(io, clients(2), 200.millis), "open")
+        for (client, i) <- clients.zipWithIndex do {
+          if i >= 2 then assertEquals(readFrame(io, client), s"client $i")
+          io.perform(io.ops.shutdownOutput(client)) // it closes, and its buffers go to the next
+          assertEquals(next(io, client), "end")
+          close(io, client)
+        }
       }
     }
   }
