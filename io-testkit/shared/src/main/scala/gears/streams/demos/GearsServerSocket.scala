@@ -7,12 +7,15 @@ import gears.async.io.IpStreams
 import gears.async.io.UnixAddress
 import gears.async.io.UnixStreams
 import gears.async.streams.Binary
+import gears.async.streams.Resource
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.Text
 import gears.async.streams.net.Connection
+import gears.async.streams.net.StreamServer
 import gears.async.streams.net.tcp
-import gears.io.demos.{DemoIO, StreamAddress}
+import gears.async.streams.net.unix
+import gears.io.demos.DemoIO
 
 import java.io.EOFException
 import java.io.IOException
@@ -58,21 +61,18 @@ object GearsServerSocket {
     }
   }
 
-  def run(address: IpSocketAddress)(using io: Io[IpStreams], async: Async, support: StreamApp.IoSupport): Unit = {
+  /** Serves on an IP address. */
+  def run(address: IpSocketAddress)(using io: Io[IpStreams], async: Async, support: StreamApp.IoSupport): Unit =
+    run(tcp.bind(address, connections = 4))
+
+  /** Serves on a Unix socket path: the same server, bound another way. */
+  def run(address: UnixAddress)(using io: Io[UnixStreams], async: Async, support: StreamApp.IoSupport): Unit =
+    run(unix.bind(address, connections = 4))
+
+  private def run(binding: Resource[StreamServer])(using Async, StreamApp.IoSupport): Unit =
     Stream
-      .resource(tcp.bind(address, connections = 4))
+      .resource(binding)
       .flatMap: server =>
         server.accepts.parEvalSink(server.connections)(serve) // each closed when it has been served
       .foreachDrop
-  }
-
-  def run(
-      address: StreamAddress
-  )(using io: Io[UnixStreams & IpStreams], async: Async, support: StreamApp.IoSupport): Unit = {
-    address match
-      case addr: IpSocketAddress =>
-        run(addr)
-      case addr: UnixAddress =>
-        sys.error("Unix domain sockets are not supported yet.")
-  }
 }

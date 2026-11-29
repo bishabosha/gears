@@ -9,12 +9,11 @@ import gears.async.io.UnixAddress
 import gears.async.streams.Buffers
 import gears.async.streams.Resource
 import gears.async.streams.Stream
+import gears.async.streams.StreamApp
 import gears.async.uninterruptible
 
 import java.io.IOException
-import java.nio.ByteBuffer
 import java.util.concurrent.CancellationException
-import scala.concurrent.TimeoutException
 
 sealed trait StreamServer:
 
@@ -36,6 +35,28 @@ sealed trait StreamServer:
   def accepts: Stream[Connection]
 
 object StreamServer:
+
+  /** A server on the listener the op `listen` makes, given the slot the listener is put in, which is what differs
+    * between one kind of stream socket and another: with buffers of its own for `connections` connections at once.
+    */
+  private[net] def listening(using
+      io: Io[StreamSockets],
+      support: StreamApp.IoSupport
+  )(
+      connections: Int,
+      bufferSize: Int
+  )(listen: Slot[io.ops.Listener] => io.Op): Resource[StreamServer] =
+    val buffers = Resource:
+      Buffers(bufferSize, 2 * connections)(support.buffers.acquire()) // a connection holds one for each direction
+    val listener = Resource.bracket {
+      val slot = Slot[io.ops.Listener]
+      io.perform(listen(slot))
+      val listener = slot.clear()
+      support.console.printLine(s"Socket $listener is now listening for connections.")
+      listener
+    }(listener => io.perform(io.ops.close(listener)))
+    resource(buffers, listener)
+
   def resource(using
       io: Io[StreamSockets]
   )(
@@ -77,8 +98,7 @@ object StreamServer:
                 while next < length do
                   val conn = conns(next)
                   next += 1
-                  val sock = Resource.of(conn)(closeGracefully(_))
-                  emit(Connection.resource(this, sock))
+                  emit(Connection.resource(buffers, Connection.closing(conn)))
               finally
                 while next < length do
                   val conn = conns(next)
@@ -94,37 +114,3 @@ object StreamServer:
   private inline val AcceptRetries = 10
   private inline val AcceptPauseMillis = 10L
   private inline val MaxAcceptPauseMillis = 1000L
-
-  /** How long a graceful close waits for the peer's end, by default. */
-  private val Linger: scala.concurrent.duration.FiniteDuration = scala.concurrent.duration.FiniteDuration(2, "s")
-
-  private def shutdownOutput(using io: Io[StreamSockets])(handle: io.ops.Connection)(using Async): Unit =
-    io.perform(io.ops.shutdownOutput(handle))
-
-  private def closeGracefully(using
-      io: Io[StreamSockets]
-  )(handle: io.ops.Connection, timeout: scala.concurrent.duration.FiniteDuration = Linger)(using
-      Async
-  ): Unit =
-    try {
-      // The connection's own `endOfOutput` may have done this already, which some backends report as a failure: the
-      // peer's end is waited for all the same.
-      try shutdownOutput(handle)
-      catch case _: IOException => ()
-        // What the peer still sends is read and dropped. Allocated only now, and on the heap: most peers have ended.
-      val scratch = ByteBuffer.allocate(1024)
-      val read = io.ops.read(handle, scratch)
-      val deadline = System.nanoTime() + timeout.toNanos
-      var open = true
-      while open do {
-        val left = deadline - System.nanoTime()
-        if left <= 0 then open = false
-        else {
-          scratch.clear()
-          io.perform(read, scala.concurrent.duration.FiniteDuration(left, java.util.concurrent.TimeUnit.NANOSECONDS))
-          open = scratch.position() > 0 // a read that adds nothing is the peer's end
-        }
-      }
-    } catch {
-      case _: IOException | _: TimeoutException => () // reset, or never ended: closed on all the same
-    } finally io.perform(io.ops.close(handle))

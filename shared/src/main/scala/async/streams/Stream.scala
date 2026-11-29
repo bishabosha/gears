@@ -233,6 +233,33 @@ sealed trait Stream[+A]:
       Stream.this.run(Sink.emitter(x => f(x)))
   }
 
+  /** This stream, with `that` run beside it, in a future of its own, for what it does: what `that` emits is dropped.
+    * The stream ends when this one does, and `that`, if it has not ended, is stopped there; `that` ending first changes
+    * nothing. If `that` fails the stream fails at once, wherever this one is, and this one is stopped.
+    *
+    * This is for a stream that only makes sense while another runs: the requests written to a connection as its replies
+    * are read.
+    */
+  def concurrently[B](that: Stream[B]): Stream[A] = new Stream[A] {
+    protected def run(downstream: Sink[A])(using async: Async, scope: Scope): Unit = Async.group { spawn ?=>
+      // Completed only by `that`'s failure, so that the runner need not wait for this stream to notice it.
+      val failed = Future.Promise[Unit]()
+      Future {
+        try that.run(Sink.emitter(_ => ()))(using summon[Async], scope)
+        catch
+          case e: CancellationException => throw e // stopped, as this stream ended
+          case e: Throwable             => failed.complete(Failure(e))
+      }
+      // Run this stream in a future too, so it can be raced for failure with `that`.
+      val foreground = Future(Stream.this.run(downstream)(using summon[Async], scope))
+
+      // either exit will complete the group, cancelling the other stream if needed
+      Async.race(foreground, failed.asFuture).awaitResult match
+        case Failure(e) => throw e
+        case Success(_) => ()
+    }
+  }
+
   /** This stream, and if it fails, the stream `handler` makes of the failure after it. Only this stream's own failures
     * are handled: one thrown by downstream as it takes an element is downstream's, and neither a cancellation nor a
     * fatal error is handled.
