@@ -324,7 +324,7 @@ object Stream:
     */
   def resource[A](r: Resource[A]): Stream[A] = new Stream[A] {
     protected def run(downstream: Sink[A])(using async: Async, parent: Scope): Unit =
-      val handle = r.acquire()
+      val handle = r.open()
       val scope = Scope(parent, handle.release)
       try downstream(handle.value)(using async, scope)
       finally scope.close()
