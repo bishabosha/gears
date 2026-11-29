@@ -2,8 +2,8 @@ import gears.async.Async
 import gears.async.AsyncOperations.sleep
 import gears.async.Future
 import gears.async.default.given
+import gears.async.streams.Buffers
 import gears.async.streams.Resource
-import gears.async.streams.net.Buffers
 
 import java.nio.ByteBuffer
 import scala.util.Success
