@@ -396,6 +396,11 @@ object Stream:
       emitter(downstream)
   }
 
+  def evalSink(op: Async ?=> Unit): Stream[Nothing] = new Stream[Nothing] {
+    protected def run(downstream: Sink[Nothing])(using Async, Scope): Unit =
+      op
+  }
+
   /** The stream of what is read from `ch`, until it is closed. */
   def fromChannel[A](ch: Channel[A]): Stream[A] = reading:
     ch.read() match

@@ -17,7 +17,7 @@ object NioStreamNativeDemo extends StreamApp.Simple {
   override def run(using async: Async, io: Io[Interface]): Unit =
     given StreamApp.IoSupport:
       object console extends Console:
-        def println(msg: String)(using Async): Unit = io.perform(io.ops.blocking(() => Predef.println(msg)))
+        def printLine(msg: String)(using Async): Unit = io.perform(io.ops.blocking(() => Predef.println(msg)))
       def buffers: Resource[Int => ByteBuffer] = Resource:
         val arena = BufferArena.open()
         Resource.onRelease(arena.close())
