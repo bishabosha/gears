@@ -3,6 +3,7 @@ package testkit
 
 import gears.async.Async
 import gears.async.Future
+import gears.async.streams.Chunk
 import gears.async.streams.Resource
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -246,6 +247,81 @@ trait StreamServerContract extends ContractSuite {
           io.perform(io.ops.shutdownOutput(client)) // it closes, and its buffers go to the next
           assertEquals(next(io, client), "end")
           close(io, client)
+        }
+      }
+    }
+  }
+
+  test("a client that is a stream too exchanges frames with the server, and closes when it is released") {
+    running { io ?=>
+      val closed = Future.Promise[Unit]()
+      // The echo, which says when its client has ended: its stream is over.
+      def watched(client: Connection): Stream[Nothing] =
+        Stream.withEmitter[Nothing] { _ =>
+          echo(client).foreachDrop
+          closed.complete(Success(()))
+        }
+      serving(io)(watched) { (address, _) =>
+        val replies = Stream
+          .resource(tcp.connect(address)(using io))
+          .flatMap { server =>
+            val requests = Stream("one", "", "x" * 20000).through(StreamFrames.encode).through(server.writes)
+            val replies = server.reads.through(StreamFrames.decode()).take(3)
+            replies.concurrently(requests)
+          }
+          .runToList
+        assertEquals(replies, List("one", "", "x" * 20000))
+        // The connection was released when its stream ended: the server saw its end.
+        closed.asFuture.await
+        // And directly, with no stream: a write, then reads to the reply.
+        val reply = tcp.connect(address)(using io).use { server =>
+          server.write(
+            Chunk.empty ++ gears.async.streams.Binary.encodeInt(2) ++ gears.async.streams.Text
+              .encode("hi", StandardCharsets.UTF_8)
+          )
+          var got: Chunk[Byte] = Chunk.empty
+          while got.size < 6 do got ++= server.read().getOrElse(throw new EOFException("the server ended"))
+          gears.async.streams.Text.decode(got.drop(4), StandardCharsets.UTF_8)
+        }
+        assertEquals(reply, "hi")
+      }
+    }
+  }
+
+  test("a client's connections share its buffers: as many at once as it has them for, the next when one is released") {
+    running { io ?=>
+      serving(io)(echo) { (address, _) =>
+        def exchange(server: Connection, message: String)(using Async): String = {
+          val body = gears.async.streams.Text.encode(message, StandardCharsets.UTF_8)
+          server.write(gears.async.streams.Binary.encodeInt(body.size) ++ body)
+          var got: Chunk[Byte] = Chunk.empty
+          while got.size < 4 + body.size do got ++= server.read().getOrElse(throw new EOFException("the server ended"))
+          gears.async.streams.Text.decode(got.drop(4), StandardCharsets.UTF_8)
+        }
+        tcp.client(connections = 2)(using io).use { client =>
+          assertEquals(client.connections, 2)
+          val release = Future.Promise[Unit]()
+          val first = Future(client.connect(address).use { server =>
+            val reply = exchange(server, "first")
+            release.asFuture.await
+            reply
+          })
+          val second = Future(client.connect(address).use(exchange(_, "second")))
+          assertEquals(second.await, "second") // two at once
+          // With the first still open, two more: one has the second's buffers, the other waits for the first's.
+          val third = Future(client.connect(address).use { server =>
+            val reply = exchange(server, "third")
+            release.asFuture.await
+            reply
+          })
+          settle(io)
+          val fourth = Future(client.connect(address).use(exchange(_, "fourth")))
+          settle(io)
+          assert(fourth.poll().isEmpty, "a third connection of two was open at once")
+          release.complete(Success(()))
+          assertEquals(List(first, third, fourth).map(_.await), List("first", "third", "fourth"))
+          // One after another, the same buffers again: nothing was lost with the connections that were closed.
+          for i <- 1 to 5 do assertEquals(client.connect(address).use(exchange(_, s"again $i")), s"again $i")
         }
       }
     }

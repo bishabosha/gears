@@ -77,6 +77,11 @@ class PoolIpDatagramSuite extends IpDatagramContract with FailsOnStarvation {
   val backend: Backend { type Interface <: IpDatagrams } = PollerPlatform.backend
 }
 
+/** The streams' server and client at Unix socket paths, over the pool. */
+class PoolUnixStreamServerSuite extends UnixStreamServerContract with FailsOnStarvation {
+  val backend: Backend { type Interface <: UnixStreams } = PollerPlatform.backend
+}
+
 class PoolUnixStreamSuite extends UnixStreamContract with FailsOnStarvation {
   val backend: Backend { type Interface <: UnixStreams } = PollerPlatform.backend
 }
