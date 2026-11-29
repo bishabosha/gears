@@ -21,8 +21,8 @@ import scala.util.Failure
 import scala.util.Success
 
 /** The streams' TCP server (`gears.async.streams.net`) over a backend with IP stream sockets: a server on the loopback,
-  * whose connections are streams, and clients that are the backend's own ops, so that what a peer sees of the server
-  * is checked from outside it.
+  * whose connections are streams, and clients that are the backend's own ops, so that what a peer sees of the server is
+  * checked from outside it.
   */
 trait StreamServerContract extends ContractSuite {
   val backend: Backend { type Interface <: IpStreams }
@@ -65,7 +65,7 @@ trait StreamServerContract extends ContractSuite {
               }
               .parJoin(parallelism)
           }
-          .runDrain
+          .foreachDrop
       catch
         case e: Throwable =>
           bound.complete(Failure(e)) // if it never bound; ignored if it had

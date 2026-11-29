@@ -34,10 +34,10 @@ class StreamBehavior extends munit.FunSuite {
     Async.fromSync:
       var closed = 0
       val res = Resource.bracket(1)(_ => closed += 1)
-      Stream.resource(res).runDrain
+      Stream.resource(res).foreachDrop
       assertEquals(closed, 1)
       val failure = intercept[IllegalStateException]:
-        Stream.resource(res).map(_ => throw new IllegalStateException("boom")).runDrain
+        Stream.resource(res).map(_ => throw new IllegalStateException("boom")).foreachDrop
       assertEquals(failure.getMessage, "boom")
       assertEquals(closed, 2)
   }
@@ -58,7 +58,7 @@ class StreamBehavior extends munit.FunSuite {
   test("flatMap's inner failure is the runner's") {
     Async.fromSync:
       val failure = intercept[IllegalStateException]:
-        of(1, 2).flatMap(n => of(n).map(_ => throw new IllegalStateException(s"boom $n"))).runDrain
+        of(1, 2).flatMap(n => of(n).map(_ => throw new IllegalStateException(s"boom $n"))).foreachDrop
       assertEquals(failure.getMessage, "boom 1")
   }
 
@@ -106,7 +106,7 @@ class StreamBehavior extends munit.FunSuite {
       }
       val result = withTimeoutOption(5.seconds):
         intercept[IllegalStateException]:
-          upstream.parEvalMap(2)(_ => throw new IllegalStateException("boom")).runDrain
+          upstream.parEvalMap(2)(_ => throw new IllegalStateException("boom")).foreachDrop
       assertEquals(result.map(_.getMessage), Some("boom"))
       assert(cancelled)
   }
@@ -145,13 +145,16 @@ class StreamBehavior extends munit.FunSuite {
       var log = Vector.empty[String]
       def note(s: String) = synchronized { log :+= s }
       val res = Resource.bracket { note("open"); 1 }(_ => note("close"))
-      Stream.resource(res).parEvalMap(1) { n => sleep(50); note("worked"); n }.map(n => note("taken")).runDrain
+      Stream.resource(res).parEvalMap(1) { n => sleep(50); note("worked"); n }.map(n => note("taken")).foreachDrop
       assertEquals(log, Vector("open", "worked", "taken", "close"))
   }
 
   test("parJoin runs the inner streams at once and emits serially") {
     Async.fromSync:
-      val out = of(300, 100, 200).map(ms => Stream.withEmitter[Int] { sink => sleep(ms); sink(ms); sink(ms + 1) }).parJoin(3).runToList
+      val out = of(300, 100, 200)
+        .map(ms => Stream.withEmitter[Int] { sink => sleep(ms); sink(ms); sink(ms + 1) })
+        .parJoin(3)
+        .runToList
       assertEquals(out, List(100, 101, 200, 201, 300, 301))
   }
 
@@ -174,7 +177,11 @@ class StreamBehavior extends munit.FunSuite {
       val closed = AtomicInteger(0)
       val res = Resource.bracket(1)(_ => closed.incrementAndGet())
       val failure = intercept[IllegalStateException]:
-        Stream.resource(res).map(_ => Stream.withEmitter[Int](_ => throw new IllegalStateException("boom"))).parJoin(2).runDrain
+        Stream
+          .resource(res)
+          .map(_ => Stream.withEmitter[Int](_ => throw new IllegalStateException("boom")))
+          .parJoin(2)
+          .foreachDrop
       assertEquals(failure.getMessage, "boom")
       assertEquals(closed.get(), 1)
   }
@@ -192,7 +199,7 @@ class StreamBehavior extends munit.FunSuite {
             n
           }
           .map(_ => taken.incrementAndGet())
-          .runDrain
+          .foreachDrop
       assertEquals(failure.getMessage, "boom")
       assertEquals(begun.get(), 3)
       assertEquals(taken.get(), 2)
@@ -242,7 +249,9 @@ class StreamBehavior extends munit.FunSuite {
 
   test("take stops a parallel upstream") {
     Async.fromSync:
-      val endless = Stream.withEmitter[Int] { sink => var n = 0; while true do { n += 1; sink(n) } }
+      val endless = Stream.withEmitter[Int] { sink =>
+        var n = 0; while true do { n += 1; sink(n) }
+      }
       val out = withTimeoutOption(5.seconds)(endless.parEvalMap(2)(n => n).take(4).runToList)
       assertEquals(out.map(_.size), Some(4))
   }
@@ -283,7 +292,7 @@ class StreamBehavior extends munit.FunSuite {
           log :+= s"up $piece"
           sink(piece)
       }
-      words(source).sink { w => threads += Thread.currentThread(); log :+= s"down $w" }.runDrain
+      words(source).sink { w => threads += Thread.currentThread(); log :+= s"down $w" }.foreachDrop
       assertEquals(log, List("up a b", "down a", "up  c", "down b", "down c"))
       assertEquals(threads.size, 1)
   }
@@ -306,12 +315,12 @@ class StreamBehavior extends munit.FunSuite {
       val failing = Stream.withEmitter[String] { sink => sink("a b"); throw new IllegalStateException("up") }
       var seen = List.empty[String]
       val up = intercept[IllegalStateException]:
-        words(failing, () => ended += 1).sink(w => seen :+= w).runDrain
+        words(failing, () => ended += 1).sink(w => seen :+= w).foreachDrop
       assertEquals(up.getMessage, "up")
       assertEquals(seen, List("a"))
       assertEquals(ended, 0)
       val end = intercept[IllegalStateException]:
-        words(of("a b"), () => throw new IllegalStateException("end")).runDrain
+        words(of("a b"), () => throw new IllegalStateException("end")).foreachDrop
       assertEquals(end.getMessage, "end")
   }
 
@@ -321,7 +330,7 @@ class StreamBehavior extends munit.FunSuite {
       def note(s: String) = synchronized { log :+= s }
       val source = Stream.resource(Resource.bracket { note("open"); 1 }(_ => note("close")))
       val stage = Stream.withEmitter[Int] { emit => for x <- source do emit(x * 10) }
-      stage.parEvalMap(2) { x => sleep(100); note(s"used $x") }.runDrain
+      stage.parEvalMap(2) { x => sleep(100); note(s"used $x") }.foreachDrop
       assertEquals(log, Vector("open", "used 10", "close"))
   }
 
@@ -338,11 +347,41 @@ class StreamBehavior extends munit.FunSuite {
         val stream =
           if parallel then waiting.parEvalMap(2) { _ => using0.complete(Success(())); sleep(60000) }
           else waiting.map { x => using0.complete(Success(())); x }.sink(_ => sleep(60000))
-        val running = Future(stream.runDrain)
+        val running = Future(stream.foreachDrop)
         using0.asFuture.await
         running.cancel()
         running.awaitResult
         assert(released, s"released (parallel: $parallel)")
+  }
+
+  test("filter keeps the elements it holds of, in a for with an if too") {
+    Async.fromSync:
+      assertEquals(of(1, 2, 3, 4, 5).filter(_ % 2 == 1).runToList, List(1, 3, 5))
+      val tens = for x <- of(1, 2, 3, 4) if x % 2 == 0 yield x * 10
+      assertEquals(tens.runToList, List(20, 40))
+      val stage = Stream.withEmitter[Int] { emit => for x <- of(1, 2, 3, 4) if x > 2 do emit(x) }
+      assertEquals(stage.runToList, List(3, 4))
+  }
+
+  test("runToChannel hands a stream's failure over after its last element, then closes") {
+    Async.fromSync:
+      val ended = of(1, 2).runToChannel
+      assertEquals(List(ended.read(), ended.read()), List(Right(1), Right(2)))
+      assert(ended.read().isLeft)
+      var closed = 0
+      val failing = Stream
+        .resource(Resource.bracket(1)(_ => closed += 1))
+        .flatMap(n => Stream.withEmitter[Int] { emit => emit(n); throw new IllegalStateException("boom") })
+        .runToChannel
+      assertEquals(failing.read(), Right(1))
+      assertEquals(closed, 0) // the reader has the element still
+      failing.read() match
+        case Right(failed: Stream.Failed) => assertEquals(failed.cause.getMessage, "boom")
+        case other                        => fail(s"read $other")
+      sleep(50) // the reader has come back: the stream's future lets the element go
+      assertEquals(closed, 1)
+      assert(failing.read().isLeft)
+      assert(failing.read().isLeft)
   }
 
   test("untilNull asks for each element until there is none, anew for each run") {
@@ -370,7 +409,8 @@ class StreamBehavior extends munit.FunSuite {
       val failing = Stream.withEmitter[Int] { sink => sink(1); throw new IllegalStateException("boom") }
       val out = failing.handleErrorWith(e => of(-1, e.getMessage.length)).runToList
       assertEquals(out, List(1, -1, 4))
-      val inPar = of(1, 2).parEvalMap(2)(_ => throw new IllegalStateException("boom")).handleErrorWith(_ => of(0)).runToList
+      val inPar =
+        of(1, 2).parEvalMap(2)(_ => throw new IllegalStateException("boom")).handleErrorWith(_ => of(0)).runToList
       assertEquals(inPar, List(0))
   }
 
@@ -378,7 +418,10 @@ class StreamBehavior extends munit.FunSuite {
     Async.fromSync:
       var handled = false
       val failure = intercept[IllegalStateException]:
-        of(1, 2).handleErrorWith { _ => handled = true; of(0) }.map(_ => throw new IllegalStateException("down")).runDrain
+        of(1, 2)
+          .handleErrorWith { _ => handled = true; of(0) }
+          .map(_ => throw new IllegalStateException("down"))
+          .foreachDrop
       assertEquals(failure.getMessage, "down")
       val out = of(1, 2, 3).handleErrorWith { _ => handled = true; of(0) }.take(1).runToList
       assertEquals(out, List(1))

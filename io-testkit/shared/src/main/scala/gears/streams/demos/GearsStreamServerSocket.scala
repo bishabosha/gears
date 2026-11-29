@@ -13,9 +13,9 @@ import gears.io.demos.DemoIO.InvalidFrame
 import java.io.EOFException
 import java.io.IOException
 
-/** `GearsServerSocket`'s echo server with each connection a stream too: its bytes in, through the framing, to its
-  * bytes out. Nothing here reads, writes, spawns or closes: the connections are joined, and each is closed when its
-  * stream has ended.
+/** `GearsServerSocket`'s echo server with each connection a stream too: its bytes in, through the framing, to its bytes
+  * out. Nothing here reads, writes, spawns or closes: the connections are joined, and each is closed when its stream
+  * has ended.
   */
 object GearsStreamServerSocket {
   private val Response = "Just pinging back!\n"
@@ -48,5 +48,5 @@ object GearsStreamServerSocket {
     Stream
       .resource(tcp.bind(address))
       .flatMap(server => server.accepts.map(serve).parJoin(4))
-      .runDrain
+      .foreachDrop
 }

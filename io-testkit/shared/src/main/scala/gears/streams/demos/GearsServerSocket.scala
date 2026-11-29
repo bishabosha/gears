@@ -1,31 +1,29 @@
 package gears.streams.demos
 
-import gears.async.streams.Stream
-import gears.async.streams.net.tcp
-
 import gears.async.Async
 import gears.async.Future
+import gears.async.GearsCancellationException
 import gears.async.io.Io
+import gears.async.io.IpSocketAddress
 import gears.async.io.IpStreams
 import gears.async.io.StreamSockets
 import gears.async.io.UnixAddress
 import gears.async.io.UnixStreams
 import gears.async.io.testkit.BufferArena
+import gears.async.streams.ByteChunk
+import gears.async.streams.Chunk
+import gears.async.streams.Stream
+import gears.async.streams.StreamApp
+import gears.async.streams.net.Connection
+import gears.async.streams.net.tcp
+import gears.io.demos.{DemoIO, Sockets, StreamAddress}
 import gears.io.testkit.SimpleIO
 
 import java.io.EOFException
 import java.io.IOException
-
-import gears.io.demos.{DemoIO, StreamAddress, Sockets}
+import java.nio.ByteBuffer
 
 import DemoIO.{FrameParser, StreamProtocol}
-import java.nio.ByteBuffer
-import gears.async.io.IpSocketAddress
-import gears.async.streams.StreamApp
-import gears.async.streams.net.Connection
-import gears.async.GearsCancellationException
-import gears.async.streams.Chunk
-import gears.async.streams.ByteChunk
 
 /** An echo server. The acceptor is a loop, and each connection is its own future whose state machine is now plain
   * sequential code.
@@ -64,22 +62,24 @@ object GearsServerSocket {
       client.write(ByteChunk.fromBuffer(buf)) // returns once it is written, or fails as the write did
     } catch {
       case invalid: IllegalArgumentException => println(s"Client socket $client: ${invalid.getMessage}")
-      case _: EOFException       => println(s"Unexpected EOF from client socket $client.")
-      case e: IOException        =>
+      case _: EOFException                   => println(s"Unexpected EOF from client socket $client.")
+      case e: IOException                    =>
         // One misbehaving client must not take the server down.
         println(s"Client socket $client failed: ${e.getMessage}")
-    } finally
-      arena.close()
+    } finally arena.close()
   }
 
   def run(address: IpSocketAddress)(using io: Io[IpStreams], async: Async, support: StreamApp.IoSupport): Unit = {
-    Stream.resource(tcp.bind(address))
+    Stream
+      .resource(tcp.bind(address))
       .flatMap: server =>
         server.accepts.parEvalMap(4)(client => serve(client)) // each closed when it has been served
-      .runDrain
+      .foreachDrop
   }
 
-  def run(address: StreamAddress)(using io: Io[UnixStreams & IpStreams], async: Async, support: StreamApp.IoSupport): Unit = {
+  def run(
+      address: StreamAddress
+  )(using io: Io[UnixStreams & IpStreams], async: Async, support: StreamApp.IoSupport): Unit = {
     address match
       case addr: IpSocketAddress =>
         run(addr)
