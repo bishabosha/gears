@@ -4,11 +4,16 @@ import gears.async.Async
 import gears.async.Semaphore
 import gears.async.io.Io
 import gears.async.io.StreamSockets
+import gears.async.streams.Buffers
 import gears.async.streams.ByteChunk
 import gears.async.streams.Chunk
 import gears.async.streams.Pipe
 import gears.async.streams.Resource
 import gears.async.streams.Stream
+
+import java.io.IOException
+import java.nio.ByteBuffer
+import scala.concurrent.TimeoutException
 
 trait Connection:
 
@@ -44,16 +49,19 @@ trait Connection:
 
 object Connection:
 
+  /** A connection over `socket`, which is acquired with it and released with it, reading into and writing from two of
+    * `buffers`, held for as long as it is open.
+    */
   def resource(using
       io: Io[StreamSockets]
-  )(server: StreamServer, socket: Resource[io.ops.Connection]): Resource[Connection] =
+  )(buffers: Buffers, socket: Resource[io.ops.Connection]): Resource[Connection] =
     Resource:
       // The socket first, so that it is closed whatever becomes of the rest, and after the buffers are given back.
       val sock = socket.acquire()
-      // Two of the server's buffers for as long as the connection is open, one for each direction: an op is of one
-      // buffer, and each direction has one op.
-      val rbuf = server.buffers.borrowed.acquire()
-      val wbuf = server.buffers.borrowed.acquire()
+      // Two buffers for as long as the connection is open, one for each direction: an op is of one buffer, and each
+      // direction has one op.
+      val rbuf = buffers.borrowed.acquire()
+      val wbuf = buffers.borrowed.acquire()
       val readOp = io.ops.read(sock, rbuf)
       val writeOp = io.ops.write(sock, wbuf)
       // The read op and its buffer are one reader's at a time, as the write op and its buffer are one writer's.
@@ -98,3 +106,41 @@ object Connection:
                 null
           finally turn.release()
       }
+
+  /** `handle`, a socket that is open already, as a resource: closed gracefully when it is released. */
+  private[net] def closing(using io: Io[StreamSockets])(handle: io.ops.Connection): Resource[io.ops.Connection] =
+    Resource.of(handle)(closeGracefully(_))
+
+  /** How long a graceful close waits for the peer's end, by default. */
+  private val Linger: scala.concurrent.duration.FiniteDuration = scala.concurrent.duration.FiniteDuration(2, "s")
+
+  private def shutdownOutput(using io: Io[StreamSockets])(handle: io.ops.Connection)(using Async): Unit =
+    io.perform(io.ops.shutdownOutput(handle))
+
+  private[net] def closeGracefully(using
+      io: Io[StreamSockets]
+  )(handle: io.ops.Connection, timeout: scala.concurrent.duration.FiniteDuration = Linger)(using
+      Async
+  ): Unit =
+    try {
+      // The connection's own `endOfOutput` may have done this already, which some backends report as a failure: the
+      // peer's end is waited for all the same.
+      try shutdownOutput(handle)
+      catch case _: IOException => ()
+        // What the peer still sends is read and dropped. Allocated only now, and on the heap: most peers have ended.
+      val scratch = ByteBuffer.allocate(1024)
+      val read = io.ops.read(handle, scratch)
+      val deadline = System.nanoTime() + timeout.toNanos
+      var open = true
+      while open do {
+        val left = deadline - System.nanoTime()
+        if left <= 0 then open = false
+        else {
+          scratch.clear()
+          io.perform(read, scala.concurrent.duration.FiniteDuration(left, java.util.concurrent.TimeUnit.NANOSECONDS))
+          open = scratch.position() > 0 // a read that adds nothing is the peer's end
+        }
+      }
+    } catch {
+      case _: IOException | _: TimeoutException => () // reset, or never ended: closed on all the same
+    } finally io.perform(io.ops.close(handle))

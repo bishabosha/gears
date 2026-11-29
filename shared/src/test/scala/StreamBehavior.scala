@@ -452,6 +452,47 @@ class StreamBehavior extends munit.FunSuite {
       assertEquals(e.getMessage, "boom")
   }
 
+  test("concurrently runs another stream beside this one, drops what it emits, and stops it when this one ends") {
+    Async.fromSync:
+      val beside = AtomicInteger(0)
+      val ticking = Stream.withEmitter[Int] { emit => while true do { sleep(10); beside.incrementAndGet(); emit(0) } }
+      val out = of(1, 2, 3).evalMap { n => sleep(40); n }.concurrently(ticking).runToList
+      assertEquals(out, List(1, 2, 3))
+      val ticks = beside.get()
+      assert(ticks >= 3, s"ran beside it: $ticks")
+      sleep(60)
+      assertEquals(beside.get(), ticks) // stopped with it
+      // One that ends first changes nothing.
+      var done = false
+      val after = of(1, 2).evalMap { n => sleep(30); n }.concurrently(Stream.evalSink { done = true }).runToList
+      assertEquals(after, List(1, 2))
+      assert(done)
+  }
+
+  test("concurrently fails as the stream beside fails, at once, and a take stops both") {
+    Async.fromSync:
+      val failing = Stream.evalSink { sleep(30); throw new IllegalStateException("beside") }
+      val e = intercept[IllegalStateException]:
+        withTimeoutOption(5.seconds):
+          of(1).evalMap { n => sleep(60000); n }.concurrently(failing).foreachDrop
+      assertEquals(e.getMessage, "beside")
+      val own = intercept[IllegalStateException]:
+        of(1)
+          .evalMap[Int](_ => throw new IllegalStateException("own"))
+          .concurrently(Stream.evalSink(sleep(60000)))
+          .foreachDrop
+      assertEquals(own.getMessage, "own")
+      val beside = AtomicInteger(0)
+      val ticking = Stream.withEmitter[Int] { emit => while true do { sleep(10); beside.incrementAndGet(); emit(0) } }
+      val endless = Stream.withEmitter[Int] { emit =>
+        var n = 0; while true do { sleep(5); n += 1; emit(n) }
+      }
+      assertEquals(endless.concurrently(ticking).take(3).runToList, List(1, 2, 3))
+      val ticks = beside.get()
+      sleep(60)
+      assertEquals(beside.get(), ticks)
+  }
+
   test("untilNull asks for each element until there is none, anew for each run") {
     Async.fromSync:
       var asked = 0

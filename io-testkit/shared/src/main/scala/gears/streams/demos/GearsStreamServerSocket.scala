@@ -4,10 +4,15 @@ import gears.async.Async
 import gears.async.io.Io
 import gears.async.io.IpSocketAddress
 import gears.async.io.IpStreams
+import gears.async.io.UnixAddress
+import gears.async.io.UnixStreams
+import gears.async.streams.Resource
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.net.Connection
+import gears.async.streams.net.StreamServer
 import gears.async.streams.net.tcp
+import gears.async.streams.net.unix
 import gears.io.demos.DemoIO.InvalidFrame
 
 import java.io.EOFException
@@ -48,9 +53,17 @@ object GearsStreamServerSocket {
         case e => throw e
       }
 
+  /** Serves on an IP address. */
   def run(address: IpSocketAddress)(using io: Io[IpStreams], async: Async, support: StreamApp.IoSupport): Unit =
+    run(tcp.bind(address, connections = 4))
+
+  /** Serves on a Unix socket path: the same server, bound another way. */
+  def run(address: UnixAddress)(using io: Io[UnixStreams], async: Async, support: StreamApp.IoSupport): Unit =
+    run(unix.bind(address, connections = 4))
+
+  private def run(binding: Resource[StreamServer])(using Async, StreamApp.IoSupport): Unit =
     Stream
-      .resource(tcp.bind(address, connections = 4))
+      .resource(binding)
       .flatMap(server => server.accepts.map(serve).parJoin(server.connections))
       .foreachDrop
 }

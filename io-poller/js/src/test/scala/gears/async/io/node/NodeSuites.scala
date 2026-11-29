@@ -80,6 +80,11 @@ class NodeIpDatagramSuite extends IpDatagramContract with NodeSuite {
   val backend: Backend { type Interface <: IpDatagrams } = NodeBackend
 }
 
+/** The streams' server and client at Unix socket paths, over Node. */
+class NodeUnixStreamServerSuite extends UnixStreamServerContract with NodeSuite {
+  val backend: Backend { type Interface <: UnixStreams } = NodeBackend
+}
+
 class NodeUnixStreamSuite extends UnixStreamContract with NodeSuite {
   val backend: Backend { type Interface <: UnixStreams } = NodeBackend
 }
