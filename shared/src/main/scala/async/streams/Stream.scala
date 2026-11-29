@@ -1,12 +1,12 @@
 package gears.async.streams
 
 import gears.async.Async
-import gears.async.Future
 import gears.async.Channel
 import gears.async.Channel.Closed
+import gears.async.Future
 import gears.async.ReadableChannel
-import gears.async.SyncChannel
 import gears.async.Semaphore
+import gears.async.SyncChannel
 
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -16,14 +16,15 @@ import scala.util.Failure
 import scala.util.Success
 import scala.util.control.NonFatal
 
-/** Where a stream's stage puts its elements. `emit` is performed on its caller's `Async`: it suspends the caller until
-  * the element is taken (backpressure), and fails if downstream is gone or failed.
+/** Where a stream's stage puts its elements: applying it to an element (`sink(x)`) emits the element. An emit is
+  * performed on its caller's `Async`: it suspends the caller until the element is taken (backpressure), and fails if
+  * downstream is gone or failed.
   *
-  * A stage emits to its sink serially: no two `emit`s on one sink are under way at once.
+  * A stage emits to its sink serially: no two emits to one sink are under way at once.
   *
-  * An element comes with the `Scope` of what was acquired for it (`Stream.resource`), which lasts until its `emit`
-  * returns. A stage that keeps an element for longer, to work on it in a future of its own, leases the scope until
-  * it is done, so what the element needs is released only then, and nobody downstream sees any of it.
+  * An element comes with the `Scope` of what was acquired for it (`Stream.resource`), which lasts until its emit
+  * returns. A stage that keeps an element for longer, to work on it in a future of its own, leases the scope until it
+  * is done, so what the element needs is released only then, and nobody downstream sees any of it.
   */
 @FunctionalInterface
 trait Sink[-A]:
@@ -42,7 +43,7 @@ final class Scope private[streams] (parent: Scope | Null, release: (() => Async 
   private def drop()(using Async): Unit =
     if holders.decrementAndGet() == 0 && release != null then release()
 
-  /** Keeps this scope, and those it is within, from being released until `unlease`. Only taken during an `emit`, while
+  /** Keeps this scope, and those it is within, from being released until `unlease`. Only taken during an emit, while
     * the owner still holds the scope.
     */
   private[streams] def lease(): Unit =
@@ -66,8 +67,8 @@ type Pipe[-A, +B] = Stream[A] => Stream[B]
 
 sealed trait Stream[+A]:
 
-  /** Runs the stream into `downstream` on the caller's `Async`, to its end. A run keeps what it holds to itself: what
-    * a stage acquires, it acquires in its `run` and releases before that returns or throws, so a stream holds no state
+  /** Runs the stream into `downstream` on the caller's `Async`, to its end. A run keeps what it holds to itself: what a
+    * stage acquires, it acquires in its `run` and releases before that returns or throws, so a stream holds no state
     * between runs and may be run more than once, and by several runners at once.
     */
   protected def run(downstream: Sink[A])(using Async, Scope): Unit
@@ -129,7 +130,7 @@ sealed trait Stream[+A]:
                   case e: Throwable =>
                     permit.release()
                     throw e
-                scope.lease() // the element outlives this `emit`: what it needs is kept until its work is done
+                scope.lease() // the element outlives this emit: what it needs is kept until its work is done
                 Future { worker ?=>
                   try
                     try
@@ -162,8 +163,17 @@ sealed trait Stream[+A]:
       Stream.this.run(Sink.emitter(x => downstream(f(x))))
   }
 
+  /** The elements `p` holds of. */
+  def filter(p: A => Boolean): Stream[A] = new Stream[A] {
+    protected def run(downstream: Sink[A])(using Async, Scope): Unit =
+      Stream.this.run(Sink.emitter(x => if p(x) then downstream(x)))
+  }
+
+  /** `filter`, for a `for` over a stream with an `if`. */
+  def withFilter(p: A => Boolean): Stream[A] = filter(p)
+
   /** Runs the stream `f` makes of each element into downstream, one at a time, on upstream's `Async`: the inner stream
-    * is run to its end, and what it acquired released, before upstream's `emit` returns, and its failure is upstream's.
+    * is run to its end, and what it acquired released, before upstream's emit returns, and its failure is upstream's.
     */
   def flatMap[B](f: A => Stream[B]): Stream[B] = new Stream[B] {
     protected def run(downstream: Sink[B])(using Async, Scope): Unit =
@@ -218,63 +228,68 @@ sealed trait Stream[+A]:
           handler(e).run(downstream)
   }
 
-  def runDrain(using Async): Unit =
-    run(Sink.emitter(_ => ()))(using summon[Async], Scope.root)
+  def foreachDrop(using Async): Unit =
+    run(new Sink[A] {
+      def apply(x: A)(using Async, Scope): Unit = ()
+    })(using summon[Async], Scope.root)
 
-  /** Runs the stream within a stage (`Stream.withEmitter`), performing `f` on each element, on upstream's `Async`:
-    * what a `for` over a stream does. `f` is performed with the element's scope, so what it emits downstream carries
-    * what was acquired for the element, and a stage that keeps it for longer keeps that too.
+  /** Runs the stream within a stage (`Stream.withEmitter`), performing `f` on each element, on upstream's `Async`: what
+    * a `for` over a stream does. `f` is performed with the element's scope, so what it emits downstream carries what
+    * was acquired for the element, and a stage that keeps it for longer keeps that too.
     */
   def foreach(f: A => (Async, Scope) ?=> Unit)(using Async, Scope): Unit =
     run(Sink.emitter(f))
 
-  /** Runs the stream in a future, into a channel that is closed when the stream ends or fails.
+  /** Runs the stream in a future, into a channel that is closed when the stream is over. If the stream failed, the last
+    * thing read before the channel is found closed is its failure, a `Stream.Failed`, so a reader knows how the stream
+    * ended from its reads alone.
     *
-    * What was acquired for an element is kept while the reader has the element: until it reads again, whether that
-    * read takes the next element or finds the channel closed, or until the future is cancelled, as it is when the
-    * `Async.Spawn` it was started in ends.
+    * What was acquired for an element is kept while the reader has the element: until it reads again, whether that read
+    * takes the next element, the failure, or finds the channel closed, or until the future is cancelled, as it is when
+    * the `Async.Spawn` it was started in ends: then the channel is closed with no failure in it.
     */
-  def runToChannel(using Async.Spawn): ReadableChannel[A] = pull._1
-
-  /** `runToChannel`'s channel, and the future that runs the stream into it, which ends as the stream does. */
-  private def pull(using Async.Spawn): (ReadableChannel[A], Future[Unit]) =
-    // The end of the stream is handed over as an element is, so that it is known when the reader has come back for
-    // more, and so is done with the last element.
-    val handover = SyncChannel[A | Stream.End.type]()
-    val running = Future {
+  def runToChannel(using Async.Spawn): ReadableChannel[A | Stream.Failed] =
+    // The end of the stream is handed over as an element is, and its failure, so that it is known when the reader has
+    // come back for more, and so is done with the last element.
+    val handover = SyncChannel[A | Stream.Failed | Stream.End.type]()
+    Future {
       var held: Scope | Null = null // the scope of the element the reader has
       def letGo()(using Async): Unit =
         val h = held
         held = null
         if h != null then h.unlease()
       try
-        try
-          run(
-            new Sink[A] {
-              def apply(x: A)(using async: Async, scope: Scope): Unit =
-                scope.lease()
-                try handover.send(x) // taken when the reader reads again: it is done with the element before
-                catch
-                  case e: Throwable =>
-                    scope.unlease()
-                    throw e
-                letGo()
-                held = scope
-            }
-          )(using summon[Async], Scope.root)
-        finally handover.send(Stream.End)
+        val ending: Stream.Failed | Stream.End.type =
+          try
+            run(
+              new Sink[A] {
+                def apply(x: A)(using async: Async, scope: Scope): Unit =
+                  scope.lease()
+                  try handover.send(x) // taken when the reader reads again: it is done with the element before
+                  catch
+                    case e: Throwable =>
+                      scope.unlease()
+                      throw e
+                  letGo()
+                  held = scope
+              }
+            )(using summon[Async], Scope.root)
+            Stream.End
+          catch
+            case e: CancellationException => throw e // no one is reading any longer
+            case NonFatal(e)              => Stream.Failed(e)
+        handover.send(ending)
       finally
         try letGo()
         finally handover.close()
     }
-    val elements = new ReadableChannel[A] {
-      val readSource: Async.Source[Either[Closed, A]] = handover.readSource.transformValuesWith {
+    new ReadableChannel[A | Stream.Failed] {
+      val readSource: Async.Source[Either[Closed, A | Stream.Failed]] = handover.readSource.transformValuesWith {
         case Right(Stream.End) => Left(Closed)
-        case Right(x)          => Right(x.asInstanceOf[A])
+        case Right(x)          => Right(x.asInstanceOf[A | Stream.Failed])
         case Left(closed)      => Left(closed)
       }
     }
-    (elements, running)
 
   def runToList(using Async): List[A] =
     val buf = List.newBuilder[A]
@@ -284,10 +299,15 @@ sealed trait Stream[+A]:
 object Stream:
 
   /** Thrown through upstream by the stage that has taken all it wants (`take`), and caught by that stage alone. It is
-    * an ordinary exception, since it crosses futures (`parEvalMap`'s), and a future completes with nothing else; so
-    * a handler of failures (`handleErrorWith`) leaves it alone by name.
+    * an ordinary exception, since it crosses futures (`parEvalMap`'s), and a future completes with nothing else; so a
+    * handler of failures (`handleErrorWith`) leaves it alone by name.
     */
   private[streams] final class Stop extends RuntimeException(null, null, false, false)
+
+  /** How a stream that failed ended, for the reader of the channel it was run into (`runToChannel`): read after its
+    * last element, and before the channel is found closed.
+    */
+  final class Failed(val cause: Throwable)
 
   /** A stream of what `read` gives each time an element is wanted, as its run emits it. */
   private def reading[A](read: Async ?=> A | End.type): Stream[A] = new Stream[A] {
@@ -298,8 +318,8 @@ object Stream:
         x = read
   }
 
-  /** The stream of what `next` gives, each time it is asked, until it gives `null`: of what is read from somewhere,
-    * a connection or a file, a read at a time. `next` is asked when downstream is done with the element before.
+  /** The stream of what `next` gives, each time it is asked, until it gives `null`: of what is read from somewhere, a
+    * connection or a file, a read at a time. `next` is asked when downstream is done with the element before.
     */
   def untilNull[A](next: Async ?=> A | Null): Stream[A] = reading:
     val x = next
@@ -319,7 +339,7 @@ object Stream:
   private[streams] object End
 
   /** A stream of the resource's one value: each run acquires the resource, and releases it once what is downstream is
-    * done with the value: when its `emit` has returned, or failed, and every stage that kept the value for longer
+    * done with the value: when its emit has returned, or failed, and every stage that kept the value for longer
     * (`parEvalMap`, `parJoin`) has finished with it.
     */
   def resource[A](r: Resource[A]): Stream[A] = new Stream[A] {
@@ -337,6 +357,13 @@ object Stream:
     def parJoin(parallelism: Int): Stream[A] =
       streams.parRun(parallelism)((inner, out) => inner.run(out))
 
+  /** The stream of what `emitter` emits, to the sink it is given, each time the stream is run: a stage written as a
+    * loop. What it declares is the run's own, kept from one element to the next; another stream is read within it with
+    * a `for` (`foreach`), and what follows the `for` is done once that stream has ended.
+    *
+    * An emit throws when downstream has failed, and also when it wants no more (`take`): what `emitter` catches it must
+    * throw again, so it catches the failures it means to, by their type, and never all of them.
+    */
   def withEmitter[A](emitter: Sink[A] => (Async, Scope) ?=> Unit): Stream[A] = new Stream[A] {
     protected def run(downstream: Sink[A])(using Async, Scope): Unit =
       emitter(downstream)

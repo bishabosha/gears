@@ -1,8 +1,8 @@
 package gears.async.streams
 
+import gears.async.Async
 import gears.async.io.Backend
 import gears.async.io.Io
-import gears.async.Async
 import gears.async.io.IpStreams
 
 object StreamApp:

@@ -96,7 +96,9 @@ class ChunkBehavior extends munit.FunSuite {
     assertEquals(Binary.decodeInt(bytes(7) ++ Binary.encodeInt(258), 1), 258)
   }
 
-  test("ByteChunk.fromBuffer copies what remains, and copyToBuffer puts a joined and cut chunk back, into a direct buffer too") {
+  test(
+    "ByteChunk.fromBuffer copies what remains, and copyToBuffer puts a joined and cut chunk back, into a direct buffer too"
+  ) {
     val source = ByteBuffer.wrap((0 until 10).map(_.toByte).toArray)
     source.position(2).limit(8)
     val chunk = ByteChunk.fromBuffer(source)

@@ -20,7 +20,7 @@ object ByteChunk:
   def copyToBuffer(bytes: Chunk[Byte], dest: ByteBuffer): Unit =
     bytes.foreachLeaf:
       case leaf: Chunk.Bytes => leaf.putTo(dest)
-      case leaf =>
+      case leaf              =>
         var i = 0
         while i < leaf.size do
           dest.put(leaf.at(i))

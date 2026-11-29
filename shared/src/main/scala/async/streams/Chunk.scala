@@ -42,8 +42,8 @@ sealed trait Chunk[+A]:
     result.asInstanceOf[A]
 
   /** This chunk's elements and then `that`'s. Nothing is copied, unless the chunk would be more than `Chunk.MaxDepth`
-    * joins deep: then all of it is, into one array, which happens once in that many joins of a chunk built up a
-    * piece at a time.
+    * joins deep: then all of it is, into one array, which happens once in that many joins of a chunk built up a piece
+    * at a time.
     */
   final def ++[B >: A](that: Chunk[B]): Chunk[B] =
     if that.isEmpty then this
@@ -52,8 +52,8 @@ sealed trait Chunk[+A]:
       val joined = Chunk.Conc[B](this, that)
       if joined.depth > Chunk.MaxDepth then joined.compact else joined
 
-  /** The same elements in one array: of the kind the chunk's arrays are, bytes as bytes and ints as ints, if they
-    * are all of one kind, and of references otherwise.
+  /** The same elements in one array: of the kind the chunk's arrays are, bytes as bytes and ints as ints, if they are
+    * all of one kind, and of references otherwise.
     */
   private[streams] final def compact: Chunk[A] =
     var kind: Class[?] | Null = null
@@ -159,8 +159,7 @@ object Chunk:
     /** A new array of that kind, of `length`. */
     private[streams] def newArray(length: Int): Array[?]
 
-  private[streams] final class Conc[A](val left: Chunk[A], val right: Chunk[A])
-      extends Chunk[A]:
+  private[streams] final class Conc[A](val left: Chunk[A], val right: Chunk[A]) extends Chunk[A]:
     val size: Int = left.size + right.size
     private[streams] val depth: Int = math.max(left.depth, right.depth) + 1
 
