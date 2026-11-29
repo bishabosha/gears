@@ -9,10 +9,16 @@ import gears.async.streams.StreamApp
 
 object tcp:
 
-  /** A server listening on `address`, with a pool of buffers for its connections' reads: both its own, closed with it.
+  /** A server listening on `address`, with buffers of its own for its connections, made as the platform makes them
+    * (`support.buffers`): `connections` of them open at once, each reading and writing up to `bufferSize` bytes at a
+    * time.
     */
-  def bind(address: IpSocketAddress)(using io: Io[IpStreams], support: StreamApp.IoSupport): Resource[StreamServer] =
-    val pool = Resource.bracket(io.backend.pool(8192, 64))(_.close())
+  def bind(address: IpSocketAddress, connections: Int = 32, bufferSize: Int = 8192)(using
+      io: Io[IpStreams],
+      support: StreamApp.IoSupport
+  ): Resource[StreamServer] =
+    val buffers = Resource:
+      Buffers(bufferSize, 2 * connections)(support.buffers.acquire()) // a connection holds one for each direction
     val listening = Resource.bracket {
       val slot = Slot[io.ops.Listener]
       io.perform(io.ops.listen(address, slot))
@@ -20,4 +26,4 @@ object tcp:
       support.console.println(s"Socket $listener is now listening for connections.")
       listener
     }(listener => io.perform(io.ops.close(listener)))
-    StreamServer.resource(pool, listening)
+    StreamServer.resource(buffers, listening)

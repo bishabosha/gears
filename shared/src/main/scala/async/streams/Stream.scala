@@ -83,6 +83,13 @@ sealed trait Stream[+A]:
   def parEvalMap(parallelism: Int)[B](f: A => Async ?=> B): Stream[B] =
     parRun(parallelism)((x, emit) => emit(f(x)))
 
+  /** Performs `f` on up to `parallelism` elements at once, each in its own future, and emits nothing: `sink`, in
+    * parallel. Upstream waits while `parallelism` elements are under way, and what was acquired for an element is kept
+    * until `f` is done with it. Fails as `parEvalMap` does.
+    */
+  def parEvalSink(parallelism: Int)(f: A => Async ?=> Unit): Stream[Nothing] =
+    parRun[Nothing](parallelism)((x, _) => f(x))
+
   /** Works on up to `parallelism` elements at once, each in its own future, with `out` to emit to: what the futures
     * emit goes downstream one element at a time. An element's scope is leased for as long as its work lasts.
     */
@@ -158,7 +165,16 @@ sealed trait Stream[+A]:
       }
     }
 
+  /** What `f` makes of each element: for an `f` that only computes. One that waits for something is `evalMap`'s. */
   def map[B](f: A => B): Stream[B] = new Stream[B] {
+    protected def run(downstream: Sink[B])(using Async, Scope): Unit =
+      Stream.this.run(Sink.emitter(x => downstream(f(x))))
+  }
+
+  /** What `f` makes of each element, for an `f` that may suspend, to read, write or wait: it is performed on upstream's
+    * `Async`, one element at a time, and upstream waits while it is. `parEvalMap` is this for several elements at once.
+    */
+  def evalMap[B](f: A => Async ?=> B): Stream[B] = new Stream[B] {
     protected def run(downstream: Sink[B])(using Async, Scope): Unit =
       Stream.this.run(Sink.emitter(x => downstream(f(x))))
   }
@@ -200,8 +216,19 @@ sealed trait Stream[+A]:
         catch case s: Stream.Stop if s eq stop => ()
   }
 
-  /** Performs `f` on each element, on upstream's `Async`, and emits nothing: a stream run for what it does. */
-  def sink(f: A => Async ?=> Unit): Stream[Nothing] = new Stream[Nothing] {
+  /** Performs `f` on each element and emits nothing, for an `f` that may suspend, to read, write or wait: it is
+    * performed on upstream's `Async`, one element at a time, and upstream waits while it is. `parEvalSink` is this for
+    * several elements at once.
+    */
+  def evalSink(f: A => Async ?=> Unit): Stream[Nothing] = new Stream[Nothing] {
+    protected def run(downstream: Sink[Nothing])(using Async, Scope): Unit =
+      Stream.this.run(Sink.emitter(x => f(x)))
+  }
+
+  /** Performs `f` on each element and emits nothing: a stream run for what it does, for an `f` that only computes. One
+    * that waits for something is `evalSink`'s.
+    */
+  def sink(f: A => Unit): Stream[Nothing] = new Stream[Nothing] {
     protected def run(downstream: Sink[Nothing])(using Async, Scope): Unit =
       Stream.this.run(Sink.emitter(x => f(x)))
   }

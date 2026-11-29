@@ -346,7 +346,7 @@ class StreamBehavior extends munit.FunSuite {
         val waiting = Stream.resource(res)
         val stream =
           if parallel then waiting.parEvalMap(2) { _ => using0.complete(Success(())); sleep(60000) }
-          else waiting.map { x => using0.complete(Success(())); x }.sink(_ => sleep(60000))
+          else waiting.map { x => using0.complete(Success(())); x }.evalSink(_ => sleep(60000))
         val running = Future(stream.foreachDrop)
         using0.asFuture.await
         running.cancel()
@@ -382,6 +382,74 @@ class StreamBehavior extends munit.FunSuite {
       assertEquals(closed, 1)
       assert(failing.read().isLeft)
       assert(failing.read().isLeft)
+  }
+
+  test("parEvalSink works on elements in parallel, emits nothing, and keeps what an element needs until it is done") {
+    Async.fromSync:
+      val open = AtomicInteger(0)
+      val mostAtWork = AtomicInteger(0)
+      val atWork = AtomicInteger(0)
+      val done = AtomicInteger(0)
+      def res(n: Int) = Resource.bracket { open.incrementAndGet(); n }(_ => open.decrementAndGet())
+      val out = of(1, 2, 3, 4, 5, 6)
+        .flatMap(n => Stream.resource(res(n)))
+        .parEvalSink(3) { n =>
+          mostAtWork.accumulateAndGet(atWork.incrementAndGet(), math.max)
+          sleep(50)
+          assert(open.get() >= 1, "released under its work")
+          atWork.decrementAndGet()
+          done.incrementAndGet()
+        }
+        .runToList
+      assertEquals(out, Nil)
+      assertEquals(done.get(), 6)
+      assertEquals(mostAtWork.get(), 3)
+      assertEquals(open.get(), 0)
+  }
+
+  test("parEvalSink fails as its work does, at once") {
+    Async.fromSync:
+      val started = AtomicInteger(0)
+      val e = intercept[IllegalStateException]:
+        withTimeoutOption(5.seconds):
+          of(1, 2, 3, 4)
+            .parEvalSink(2) { n =>
+              started.incrementAndGet()
+              if n == 1 then throw new IllegalStateException("boom") else sleep(60000)
+            }
+            .foreachDrop
+      assertEquals(e.getMessage, "boom")
+      assert(started.get() <= 3)
+  }
+
+  test("evalMap and evalSink perform what suspends within upstream: an element at a time, in order") {
+    Async.fromSync:
+      var log = Vector.empty[String]
+      val source = Stream.withEmitter[Int] { emit =>
+        for n <- List(30, 10, 20) do
+          log :+= s"up $n"
+          emit(n)
+      }
+      val out = source.evalMap { ms => sleep(ms); log :+= s"mapped $ms"; ms / 10 }.runToList
+      assertEquals(out, List(3, 1, 2)) // as they came, not as they would have finished
+      assertEquals(log, Vector("up 30", "mapped 30", "up 10", "mapped 10", "up 20", "mapped 20"))
+      log = Vector.empty
+      val none = source.evalSink { ms => sleep(ms); log :+= s"sunk $ms" }.runToList
+      assertEquals(none, Nil)
+      assertEquals(log, Vector("up 30", "sunk 30", "up 10", "sunk 10", "up 20", "sunk 20"))
+  }
+
+  test("evalMap fails as its function does, and keeps what an element needs while it works on it") {
+    Async.fromSync:
+      var log = Vector.empty[String]
+      def res(n: Int) = Resource.bracket { log :+= s"open $n"; n }(_ => log :+= s"close $n")
+      val out =
+        of(1, 2).flatMap(n => Stream.resource(res(n))).evalMap { n => sleep(10); log :+= s"use $n"; n }.runToList
+      assertEquals(out, List(1, 2))
+      assertEquals(log, Vector("open 1", "use 1", "close 1", "open 2", "use 2", "close 2"))
+      val e = intercept[IllegalStateException]:
+        of(1, 2, 3).evalMap(n => if n == 2 then throw new IllegalStateException("boom") else n).runToList
+      assertEquals(e.getMessage, "boom")
   }
 
   test("untilNull asks for each element until there is none, anew for each run") {
