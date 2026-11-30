@@ -32,7 +32,7 @@ object GearsKeyValue {
   /** Executes `SET key value`, `GET key`, and `INCR key` against an in-memory map shared by every session. Sessions run
     * on different threads, so access is synchronised.
     */
-  private final class Store {
+  final class Store {
     private val values = mutable.Map.empty[String, String]
 
     def execute(command: String): String = synchronized {

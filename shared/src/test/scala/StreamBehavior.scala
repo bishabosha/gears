@@ -2,10 +2,13 @@ import gears.async.Async
 import gears.async.AsyncOperations.sleep
 import gears.async.Future
 import gears.async.default.given
+import gears.async.streams.ByteChunk
 import gears.async.streams.Resource
 import gears.async.streams.Stream
+import gears.async.streams.Text
 import gears.async.withTimeoutOption
 
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicInteger
 import scala.util.Success
 
@@ -151,6 +154,140 @@ class StreamBehavior extends munit.FunSuite {
       }
       val out = withTimeoutOption(5.seconds)(endless.parEvalMap(4) { n => sleep((4 - n % 4) * 5); n }.take(6).runToList)
       assertEquals(out, Some(List(0, 1, 2, 3, 4, 5)))
+  }
+
+  test("raceJoin goes on with the first stream to emit, and cancels the others as it does") {
+    Async.fromSync:
+      var log = Vector.empty[String]
+      def note(s: String) = synchronized { log :+= s }
+      def racer(n: Int, wait: Int) =
+        Stream.resource(Resource.bracket { note(s"open $n"); n }(_ => note(s"close $n"))).evalMap { n =>
+          sleep(wait)
+          n
+        }
+      val out = of(racer(1, 60_000), racer(2, 50), racer(3, 60_000))
+        .raceJoin(3)
+        .flatMap(n => of(n, n * 10))
+        .evalMap { n =>
+          sleep(100) // the winner is still being used: the others have been let go by now
+          note(s"used $n")
+          n
+        }
+        .runToList
+      assertEquals(out, List(2, 20))
+      assertEquals(log.takeWhile(_.startsWith("open")).sorted, Vector("open 1", "open 2", "open 3"))
+      // The losers' resources are released before the winner's use is over, and the winner's after it.
+      val after = log.dropWhile(_.startsWith("open"))
+      assertEquals(after.take(2).sorted, Vector("close 1", "close 3"))
+      assertEquals(after.drop(2), Vector("used 2", "used 20", "close 2"))
+  }
+
+  test("raceJoin begins no stream once one has emitted, and no more at once than its parallelism") {
+    Async.fromSync:
+      val begun = AtomicInteger(0)
+      def racer(n: Int) = Stream.withEmitter[Int] { emit =>
+        begun.incrementAndGet()
+        sleep(if n == 2 then 50 else 60_000)
+        emit(n)
+      }
+      val out = withTimeoutOption(5.seconds)(of((1 to 10).map(racer)*).raceJoin(3).runToList)
+      assertEquals(out, Some(List(2)))
+      assertEquals(begun.get(), 3)
+  }
+
+  test("raceJoin is empty when every stream ends with nothing, each making room for the next") {
+    Async.fromSync:
+      val begun = AtomicInteger(0)
+      def nothing = Stream.withEmitter[Int] { _ => begun.incrementAndGet(); sleep(10) }
+      assertEquals(of(nothing, nothing, nothing, nothing).raceJoin(2).runToList, Nil)
+      assertEquals(begun.get(), 4)
+  }
+
+  test("raceJoin fails as a stream that fails before any has emitted, unless the stream handles it") {
+    Async.fromSync:
+      def failing = Stream.withEmitter[Int] { _ => sleep(20); throw new IllegalStateException("boom") }
+      def slow = Stream.withEmitter[Int] { emit => sleep(200); emit(7) }
+      val failure = withTimeoutOption(5.seconds):
+        intercept[IllegalStateException](of(failing, slow).raceJoin(2).runToList)
+      assertEquals(failure.map(_.getMessage), Some("boom"))
+      // Handled, it has only ended with nothing: the other goes on.
+      assertEquals(of(failing.handleErrorWith(_ => Stream.empty), slow).raceJoin(2).runToList, List(7))
+  }
+
+  test("raceJoin fails as its winner does, and ends where downstream wants no more") {
+    Async.fromSync:
+      def failing = Stream.withEmitter[Int] { emit => emit(1); throw new IllegalStateException("boom") }
+      def slow = Stream.withEmitter[Int] { emit => sleep(60_000); emit(7) }
+      var seen = Vector.empty[Int]
+      val failure = withTimeoutOption(5.seconds):
+        intercept[IllegalStateException](of(failing, slow).raceJoin(2).map(n => seen :+= n).foreachDrop)
+      assertEquals(failure.map(_.getMessage), Some("boom"))
+      assertEquals(seen, Vector(1))
+      val endless = Stream.withEmitter[Int] { emit =>
+        var n = 0
+        while true do
+          emit(n)
+          n += 1
+      }
+      assertEquals(withTimeoutOption(5.seconds)(of(endless, slow).raceJoin(2).take(3).runToList), Some(List(0, 1, 2)))
+  }
+
+  test("toChannel sends each element, waits for room, and then the end, which its reader ends at") {
+    Async.fromSync:
+      val ch = gears.async.BufferedChannel[Int | Stream.End.type](2)
+      val sent = AtomicInteger(0)
+      val out = Stream
+        .fromChannel[Int](ch)
+        .evalMap { n => sleep(20); (n, sent.get()) }
+        .concurrently(of((1 to 10)*).map { n => sent.incrementAndGet(); n }.through(Stream.toChannel(ch)))
+        .runToList
+      // All of them, in order, though the sender had ended long before the last was read.
+      assertEquals(out.map(_._1), (1 to 10).toList)
+      // Two in the channel, one being read, and one that waits for room.
+      assert(out.forall((n, sentBy) => sentBy - n <= 3), s"the sender ran ahead of the channel's room: $out")
+  }
+
+  test("toChannel closes the channel when its stream fails") {
+    Async.fromSync:
+      val ch = gears.async.BufferedChannel[Int | Stream.End.type](2)
+      val failing = Stream.withEmitter[Int] { emit => emit(1); throw new IllegalStateException("boom") }
+      val failure = intercept[IllegalStateException](failing.through(Stream.toChannel(ch)).foreachDrop)
+      assertEquals(failure.getMessage, "boom")
+      assert(ch.read().isLeft, "the channel was left open")
+      assertEquals(Stream.fromChannel[Int](ch).runToList, Nil) // closed is an end too
+  }
+
+  test("++ is one stream's elements and then the other's, which is not begun until the first has ended") {
+    Async.fromSync:
+      var log = Vector.empty[String]
+      val first = of(1, 2).map { n => log :+= s"first $n"; n }
+      val second = Stream.withEmitter[Int] { emit => log :+= "second begun"; emit(3) }
+      val out =
+        (Stream.evalSink { log :+= "before" } ++ first ++ second ++ Stream.evalSink { log :+= "after" }).runToList
+      assertEquals(out, List(1, 2, 3))
+      assertEquals(log, Vector("before", "first 1", "first 2", "second begun", "after"))
+  }
+
+  test("++ does not begin its second stream if the first fails, or if downstream wants no more") {
+    Async.fromSync:
+      var begun = false
+      val second = Stream.withEmitter[Int] { emit => begun = true; emit(9) }
+      val failing = Stream.withEmitter[Int] { emit => emit(1); throw new IllegalStateException("boom") }
+      val failure = intercept[IllegalStateException]((failing ++ second).runToList)
+      assertEquals(failure.getMessage, "boom")
+      assertEquals((of(1, 2, 3) ++ second).take(2).runToList, List(1, 2))
+      assert(!begun)
+  }
+
+  test("merge runs both streams at once, to the end of each, and fails as either does") {
+    Async.fromSync:
+      def paced(xs: Int*) = of(xs*).evalMap { n => sleep(n); n }
+      // Interleaved as they come, and the slower one is not cut short by the other's end.
+      assertEquals(paced(10, 110, 210).merge(paced(60, 160)).runToList, List(10, 60, 110, 160, 210))
+      val failing = Stream.withEmitter[Int] { _ => sleep(20); throw new IllegalStateException("boom") }
+      val endless = Stream.withEmitter[Int] { _ => sleep(60_000) }
+      val failure = withTimeoutOption(5.seconds)(intercept[IllegalStateException](endless.merge(failing).runToList))
+      assertEquals(failure.map(_.getMessage), Some("boom"))
   }
 
   test("parEvalMapUnordered runs no more than its parallelism at once, and emits serially") {
@@ -635,5 +772,32 @@ class StreamBehavior extends munit.FunSuite {
       assertEquals(ch.read(), Right(1))
       assertEquals(ch.read(), Right(2))
       assert(ch.read().isLeft)
+  }
+
+  test("Text.decoding keeps a character cut across chunks until the rest of it has come") {
+    Async.fromSync:
+      val text = "h\u00e9llo \u20ac \ud834\udd1e!" // characters of two, three and four bytes
+      val bytes = text.getBytes(StandardCharsets.UTF_8)
+      val aByteAtATime = of(bytes.map(b => ByteChunk.wrap(Array(b)))*)
+      val out = aByteAtATime.through(Text.decoding(StandardCharsets.UTF_8)).runToList
+      assertEquals(out.mkString, text)
+      assert(out.forall(_.nonEmpty), "something was emitted for a chunk that completed no character")
+      val whole = of(ByteChunk.wrap(bytes)).through(Text.decoding(StandardCharsets.UTF_8)).runToList
+      assertEquals(whole, List(text))
+  }
+
+  test("Text.decoding replaces a character the stream ends within") {
+    Async.fromSync:
+      val bytes = "ok\u20ac".getBytes(StandardCharsets.UTF_8).dropRight(1)
+      val out = of(ByteChunk.wrap(bytes)).through(Text.decoding(StandardCharsets.UTF_8)).runToList
+      assertEquals(out.mkString, "ok\ufffd")
+  }
+
+  test("Text.lines cuts text at its line endings, wherever the text itself was cut") {
+    Async.fromSync:
+      val out = of("a\r", "\nb", "c\n", "\nlast").through(Text.lines).runToList
+      assertEquals(out, List("a", "bc", "", "last"))
+      assertEquals(of("one\n").through(Text.lines).runToList, List("one"))
+      assertEquals(of[String]().through(Text.lines).runToList, Nil)
   }
 }

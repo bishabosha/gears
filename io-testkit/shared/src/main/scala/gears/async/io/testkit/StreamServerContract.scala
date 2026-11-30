@@ -70,12 +70,8 @@ trait StreamServerContract extends ContractSuite {
           .resource(tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), connections)(using io))
           .flatMap { server =>
             bound.complete(Success(server.address.asInstanceOf[IpSocketAddress]))
-            Stream
-              .withEmitter[Stream[Nothing]] { emit =>
-                if gate != null then gate.await
-                for client <- server.accepts do emit(handler(client))
-              }
-              .parJoin(parallelism)
+            val gated = Stream.evalSink(if gate != null then gate.await)
+            (gated ++ server.accepts.map(handler)).parJoin(parallelism)
           }
           .foreachDrop
       catch
@@ -254,7 +250,7 @@ trait StreamServerContract extends ContractSuite {
 
   test("writes made at once to a connection each go out whole, whatever their size") {
     running { io ?=>
-      // Small ones, which wait together and go out together, and some of more than a buffer, which are cut by it.
+      // Small ones, and some of more than a buffer, which are written a buffer at a time: none within another.
       val messages = (0 until 40).map(i => s"message $i " + "x" * (if i % 10 == 9 then 20000 else i))
       def burst(client: Connection): Stream[Nothing] =
         Stream(messages*)
@@ -278,10 +274,7 @@ trait StreamServerContract extends ContractSuite {
       val closed = Future.Promise[Unit]()
       // The echo, which says when its client has ended: its stream is over.
       def watched(client: Connection): Stream[Nothing] =
-        Stream.withEmitter[Nothing] { _ =>
-          echo(client).foreachDrop
-          closed.complete(Success(()))
-        }
+        echo(client) ++ Stream.evalSink(closed.complete(Success(())))
       serving(io)(watched) { (address, _) =>
         val replies = Stream
           .resource(tcp.connect(address)(using io))
@@ -348,10 +341,81 @@ trait StreamServerContract extends ContractSuite {
     }
   }
 
+  /** Sends `message` as a frame and reads the frame that comes back. */
+  private def exchangeFrame(server: Connection, message: String)(using Async): String = {
+    val body = gears.async.streams.Text.encode(message, StandardCharsets.UTF_8)
+    server.write(gears.async.streams.Binary.encodeInt(body.size) ++ body)
+    var got: Chunk[Byte] = Chunk.empty
+    while got.size < 4 + body.size do got ++= server.read().getOrElse(throw new EOFException("the server ended"))
+    gears.async.streams.Text.decode(got.drop(4), StandardCharsets.UTF_8)
+  }
+
+  /** An address on the loopback that nothing listens on: a server's, once the server is gone. */
+  private def unbound(io: Io[backend.Interface])(using Async): IpSocketAddress =
+    tcp
+      .bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), connections = 1)(using io)
+      .use(_.address.asInstanceOf[IpSocketAddress])
+
+  test("connectFirst goes on at once from an address that refuses, to the one that answers") {
+    running { io ?=>
+      serving(io)(echo) { (address, _) =>
+        val dead = List(unbound(io), unbound(io))
+        // Buffers for one connection only: the attempts take none. And a delay beyond the limit: a refusal does
+        // not wait for it.
+        val reply = gears.async.withTimeoutOption(Limit) {
+          tcp.client(connections = 1)(using io).use { client =>
+            val first = client.connectFirst(dead :+ address, attemptDelay = 1.minute).use(exchangeFrame(_, "first"))
+            // And again: the connection gave its buffers back, and the attempts left nothing behind.
+            first -> client.connectFirst(address :: dead, attemptDelay = 1.minute).use(exchangeFrame(_, "again"))
+          }
+        }
+        assertEquals(reply, Some("first" -> "again"))
+      }
+    }
+  }
+
+  test("connectFirst fails as its last attempt did when no address answers, the others' failures in it") {
+    running { io ?=>
+      val dead = List(unbound(io), unbound(io), unbound(io))
+      val outcome = gears.async.withTimeoutOption(Limit) {
+        tcp.client(connections = 1)(using io).use { client =>
+          try
+            client.connectFirst(dead, attemptDelay = 1.minute).use(_ => ())
+            None
+          catch case e: IOException => Some(e)
+        }
+      }
+      assert(outcome.isDefined, "the attempts waited for their delay")
+      val failure = outcome.get.getOrElse(fail("it connected to an address nothing listens on"))
+      assertEquals(failure.getSuppressed.length, 2)
+      val none = intercept[IllegalArgumentException] {
+        tcp.client(connections = 1)(using io).use(_.connectFirst(Nil).use(_ => ()))
+      }
+      assert(none.getMessage.contains("No address"))
+    }
+  }
+
+  test("a host is connected to by its name, at whichever of its addresses answers") {
+    running { io ?=>
+      assume(io.ops.isInstanceOf[Resolving], "the backend resolves no names")
+      val resolving = io.asInstanceOf[Io[IpStreams & Resolving]]
+      // The server is at the IPv4 loopback alone: if `localhost` has an IPv6 address too, that is tried first, and
+      // refused.
+      serving(io)(echo) { (address, _) =>
+        val reply = gears.async.withTimeoutOption(Limit) {
+          tcp.connect("localhost", address.port)(using resolving).use(exchangeFrame(_, "by name"))
+        }
+        assertEquals(reply, Some("by name"))
+        val literal = tcp.connect("127.0.0.1", address.port)(using resolving).use(exchangeFrame(_, "by address"))
+        assertEquals(literal, "by address")
+      }
+    }
+  }
+
   test("a connection whose output is ended is still read, and closed once") {
     running { io ?=>
       val received = Future.Promise[Int]()
-      def handler(client: Connection): Stream[Nothing] = Stream.withEmitter[Nothing] { _ =>
+      def handler(client: Connection): Stream[Nothing] = Stream.evalSink {
         client.write(gears.async.streams.Text.encode("bye", StandardCharsets.UTF_8))
         client.endOfOutput()
         client.endOfOutput() // asked for twice, done once
@@ -377,7 +441,7 @@ trait StreamServerContract extends ContractSuite {
     running { io ?=>
       val serving0 = AtomicInteger(0)
       def counted(client: Connection): Stream[Nothing] =
-        Stream.withEmitter[Nothing](_ => serving0.incrementAndGet()).flatMap(_ => Stream.empty)
+        Stream.evalSink { serving0.incrementAndGet(); () }
       var clients = List.empty[io.ops.Connection]
       var at: IpSocketAddress | Null = null
       serving(io)(echo) { (address, _) =>
@@ -400,7 +464,7 @@ trait StreamServerContract extends ContractSuite {
     running { io ?=>
       val held = Future.Promise[Unit]()
       // Holds the connection without reading it.
-      def idle(client: Connection): Stream[Nothing] = Stream.withEmitter[Nothing] { _ =>
+      def idle(client: Connection): Stream[Nothing] = Stream.evalSink {
         held.complete(Success(()))
         Future.Promise[Unit]().asFuture.await
       }

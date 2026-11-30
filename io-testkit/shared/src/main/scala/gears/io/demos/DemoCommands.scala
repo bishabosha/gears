@@ -18,6 +18,8 @@ import gears.async.io.testkit.BufferArena
 import gears.async.streams.Resource
 import gears.async.streams.StreamApp
 import gears.io.testkit.SimpleIO
+import gears.streams.demos.GearsHappyEyeballs
+import gears.streams.demos.GearsStreamKeyValue
 import gears.streams.demos.GearsStreamServerSocket
 import gears.streams.demos.GearsStreamSocket
 
@@ -152,6 +154,48 @@ class DemoCommands(backends: DemoBackends) {
       gears.streams.demos.GearsServerSocket.run(ipAddress(host, port, Protocol.IPv4))(using support = streamSupport)
     )
   }
+  @main(name = "stream-kv-serve", doc = "kv-serve with the streams: each session a stream of batches of replies")
+  def streamKvServe(@arg sock: String, choice: BackendChoice): Unit = {
+    streams(choice).run(GearsStreamKeyValue.serve(UnixAddress(sock))(using support = streamSupport))
+  }
+  @main(name = "stream-kv", doc = "kv with the streams: the client of stream-kv-serve, and of kv-serve")
+  def streamKv(@arg sock: String, @arg count: Int = 1000, choice: BackendChoice): Unit = {
+    streams(choice).run(GearsStreamKeyValue.run(UnixAddress(sock), count)(using support = streamSupport))
+  }
+  @main(name = "stream-kv4-serve", doc = "kv4-serve with the streams")
+  def streamKv4Serve(@arg host: String = "127.0.0.1", @arg port: Int = 9999, choice: BackendChoice): Unit = {
+    ipStreams(choice).run(
+      GearsStreamKeyValue.serve(ipAddress(host, port, Protocol.IPv4))(using support = streamSupport)
+    )
+  }
+  @main(name = "stream-kv4", doc = "kv4 with the streams: the client of stream-kv4-serve, and of kv4-serve")
+  def streamKv4(
+      @arg host: String = "127.0.0.1",
+      @arg port: Int = 9999,
+      @arg count: Int = 1000,
+      choice: BackendChoice
+  ): Unit = {
+    ipStreams(choice).run(
+      GearsStreamKeyValue.run(ipAddress(host, port, Protocol.IPv4), count)(using support = streamSupport)
+    )
+  }
+  @main(
+    name = "happy-eyeballs",
+    doc = "Connects to whichever address of the hosts answers first, attempts staggered as RFC 8305 has them"
+  )
+  def happyEyeballs(
+      @arg(doc = "a host to resolve, or an address; may be given several times") host: Seq[String],
+      @arg port: Int = 9999,
+      @arg(name = "delay-millis", doc = "how long an attempt has before the next is begun alongside it")
+      delayMillis: Int = GearsHappyEyeballs.AttemptDelay.toMillis.toInt,
+      choice: BackendChoice
+  ): Unit = {
+    ipStreams(choice).run(
+      GearsHappyEyeballs.run(if host.isEmpty then Seq("localhost") else host, port, delayMillis.millis)(using
+        support = streamSupport
+      )
+    )
+  }
   @main
   def kvServe(@arg sock: String, choice: BackendChoice): Unit = {
     streams(choice).run(GearsKeyValue.serve(UnixAddress(sock)))
@@ -234,6 +278,15 @@ class DemoCommands(backends: DemoBackends) {
     backends
       .needing(choice.backend, "IP stream sockets and name resolution") { case b: (IpStreams & Resolving) => b }
       .run(GearsWhois.run(host, port, query))
+  }
+  @main(name = "stream-whois", doc = "whois with the streams: connected by name, the reply read as lines")
+  def streamWhois(
+      @arg host: String = "whois.iana.org",
+      @arg port: Int = 43,
+      @arg query: String = "example.com",
+      choice: BackendChoice
+  ): Unit = {
+    ipStreams(choice).run(gears.streams.demos.GearsStreamWhois.run(host, port, query)(using support = streamSupport))
   }
   @main(doc = "Cancelling ops: reads, blocking ops and timers, and the futures left running when the program ends")
   def cancel(choice: BackendChoice): Unit = {
