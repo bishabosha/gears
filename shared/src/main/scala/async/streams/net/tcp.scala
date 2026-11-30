@@ -57,9 +57,15 @@ object tcp:
     * with an `IOException` if the name cannot be resolved.
     */
   def resolve(host: String, port: Int)(using io: Io[Resolving], async: Async): List[IpSocketAddress] =
+    resolve(host).map(IpSocketAddress(_, port))
+
+  /** The addresses of `host`, a name or an address, in the order they are to be tried (`candidates`). Fails with an
+    * `IOException` if the name cannot be resolved.
+    */
+  def resolve(host: String)(using io: Io[Resolving], async: Async): List[IpAddress] =
     val into = Slot[List[IpAddress]]()
     io.perform(io.ops.resolve(host, into))
-    candidates(into.clear()).map(IpSocketAddress(_, port))
+    candidates(into.clear())
 
   /** The addresses in the order they are tried (RFC 8305 §4): the families alternate, IPv6 first, each in the order it
     * was resolved in.
