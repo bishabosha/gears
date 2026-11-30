@@ -288,6 +288,25 @@ class DemoCommands(backends: DemoBackends) {
   ): Unit = {
     ipStreams(choice).run(gears.streams.demos.GearsStreamWhois.run(host, port, query)(using support = streamSupport))
   }
+  @main(name = "stream-timer", doc = "timer with the streams: a wait, and a clock ticking beside it")
+  def streamTimer(
+      @arg(name = "wait-millis") waitMillis: Int = 5000,
+      @arg(name = "tick-millis") tickMillis: Int = 1000,
+      choice: BackendChoice
+  ): Unit = {
+    backends
+      .named(choice.backend)
+      ._2
+      .run(
+        gears.streams.demos.GearsStreamTimer.run(waitMillis.millis, tickMillis.millis)(using support = streamSupport)
+      )
+  }
+  @main(name = "stream-resolve", doc = "resolve with the streams: one lookup, its addresses the elements")
+  def streamResolve(@arg host: String = "localhost", choice: BackendChoice): Unit = {
+    backends
+      .needing(choice.backend, "name resolution") { case b: Resolving => b }
+      .run(gears.streams.demos.GearsStreamWhois.resolve(host)(using support = streamSupport))
+  }
   @main(doc = "Cancelling ops: reads, blocking ops and timers, and the futures left running when the program ends")
   def cancel(choice: BackendChoice): Unit = {
     backends
