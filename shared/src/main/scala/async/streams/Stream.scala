@@ -4,15 +4,18 @@ import gears.async.Async
 import gears.async.Channel
 import gears.async.Channel.Closed
 import gears.async.Future
+import gears.async.GearsCancellationException
 import gears.async.ReadableChannel
 import gears.async.Semaphore
 import gears.async.SyncChannel
 
 import java.util.concurrent.CancellationException
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import scala.util.Failure
+import scala.util.NotGiven
 import scala.util.Success
 import scala.util.Try
 import scala.util.control.NonFatal
@@ -226,6 +229,22 @@ sealed trait Stream[+A]:
       Stream.this.run(Sink.emitter(x => f(x).run(downstream)))
   }
 
+  /** This stream's elements and then `that`'s: `that` is run once this one has ended, and not at all if it failed, or
+    * if downstream wanted no more. With a stream that emits nothing (`Stream.evalSink`) on either side, it is something
+    * done before a stream is begun, or after it has ended.
+    */
+  def ++[B >: A](that: Stream[B]): Stream[B] = new Stream[B] {
+    protected def run(downstream: Sink[B])(using Async, Scope): Unit =
+      Stream.this.run(downstream)
+      that.run(downstream)
+  }
+
+  /** This stream and `that`, run at once, each in a future of its own, with the elements of both as they come, one at a
+    * time. It ends when both have ended, and fails at once if either fails, the other being stopped: `parJoin`, of the
+    * two. For a stream that should end with this one, whatever `that` is doing, there is `concurrently`.
+    */
+  def merge[B >: A](that: Stream[B]): Stream[B] = Stream[Stream[B]](this, that).parJoin(2)
+
   /** This stream as `pipe` makes of it: `s.through(p)` is `p(s)`, written in the order the elements take. */
   def through[B](pipe: Stream[A] => Stream[B]): Stream[B] = pipe(this)
 
@@ -389,6 +408,13 @@ object Stream:
     */
   private final class Ordered[+A](val value: A, val before: Future[Unit], val turn: Future.Promise[Unit])
 
+  /** One of the streams `raceJoin` runs: its future, once it has been begun. */
+  private final class Racer:
+    @volatile var future: Future[Unit] | Null = null
+    def cancel(): Unit =
+      val f = future
+      if f != null then f.cancel()
+
   /** Thrown through upstream by the stage that has taken all it wants (`take`), and caught by that stage alone. It is
     * an ordinary exception, since it crosses futures (`parEvalMap`'s), and a future completes with nothing else; so a
     * handler of failures (`handleErrorWith`) leaves it alone by name.
@@ -421,13 +447,20 @@ object Stream:
     protected def run(downstream: Sink[Nothing])(using Async, Scope): Unit = ()
   }
 
+  /** The stream of this one element. */
+  def of[A](a: A): Stream[A] = new Stream[A] {
+    protected def run(downstream: Sink[A])(using Async, Scope): Unit = downstream(a)
+  }
+
   /** The stream of these elements. */
   def apply[A](xs: A*): Stream[A] = new Stream[A] {
     protected def run(downstream: Sink[A])(using Async, Scope): Unit = xs.foreach(downstream(_))
   }
 
-  /** The end of a stream, handed to a channel's reader as an element is (`runToChannel`). */
-  private[streams] object End
+  /** The end of a stream, handed to a channel's reader as an element is: what `toChannel` sends last, and what
+    * `fromChannel` ends at.
+    */
+  object End
 
   /** A stream of the resource's one value: each run acquires the resource, and releases it once what is downstream is
     * done with the value: when its emit has returned, or failed, and every stage that kept the value for longer
@@ -448,6 +481,86 @@ object Stream:
     def parJoin(parallelism: Int): Stream[A] =
       streams.parRun(parallelism)((inner, out) => inner.run(out))
 
+    /** Runs up to `parallelism` of the streams at once, each in its own future, and goes on with the first of them to
+      * emit: its elements are the stream's, and its end or its failure. When it emits, the others are cancelled, what
+      * was acquired for them is released, and no more are begun. A stream that ends having emitted nothing has only
+      * made room for the next; if they all do, the stream is empty.
+      *
+      * A stream that fails before any has emitted fails the stream at once, and the rest are cancelled: one that may
+      * fail while another may yet emit handles its failure (`handleErrorWith`).
+      */
+    def raceJoin(parallelism: Int): Stream[A] = new Stream[A] {
+      protected def run(downstream: Sink[A])(using Async, Scope): Unit = Async.group { spawn ?=>
+        val permits = Semaphore(parallelism)
+        val begun = ConcurrentLinkedQueue[Racer]()
+        val winner = AtomicReference[Racer | Null](null)
+        val upstream = AtomicReference[Future[Unit] | Null](null)
+        // How the stream ends: as the winner does, or as the first to fail before there is one, or with nothing
+        // when all have ended. Completed once: what comes later is of those being cancelled.
+        val outcome = Future.Promise[Unit]()
+
+        def win(racer: Racer): Boolean =
+          (winner.get() eq racer) || {
+            val won = winner.compareAndSet(null, racer)
+            if won then
+              val source = upstream.get()
+              if source != null then source.cancel()
+              begun.forEach(other => if other ne racer then other.cancel())
+            won
+          }
+
+        val source = Future {
+          try
+            streams.run(
+              new Sink[Stream[A]] {
+                def apply(inner: Stream[A])(using async: Async, scope: Scope): Unit =
+                  val permit = permits.acquire() // on upstream's own Async: this is the backpressure
+                  if winner.get() != null then
+                    permit.release()
+                    throw new GearsCancellationException("Another stream has emitted")
+                  scope.lease() // the stream outlives this emit: what it needs is kept until it has ended
+                  val racer = Racer()
+                  begun.add(racer)
+                  racer.future = Future { worker ?=>
+                    try
+                      try
+                        inner.run(
+                          new Sink[A] {
+                            def apply(x: A)(using Async, Scope): Unit =
+                              if win(racer) then downstream(x)
+                              else throw new GearsCancellationException("Another stream emitted first")
+                          }
+                        )(using worker, scope)
+                      finally scope.unlease()(using worker)
+                      if winner.get() eq racer then outcome.complete(Stream.Done)
+                    catch
+                      case e: Throwable =>
+                        val first = winner.get()
+                        if first == null || (first eq racer) then outcome.complete(Failure(e))
+                    finally
+                      begun.remove(racer)
+                      permit.release()
+                  }(using spawn)
+                  // It may have been begun as another emitted, and missed by that one's cancelling.
+                  val first = winner.get()
+                  if first != null && (first ne racer) then racer.cancel()
+              }
+            )
+            // Upstream has ended: every permit back means every stream begun has ended.
+            var held = 0
+            while held < parallelism do
+              permits.acquire()
+              held += 1
+            outcome.complete(Success(())) // with nothing, if none has emitted
+          catch case e: Throwable => if winner.get() == null then outcome.complete(Failure(e))
+        }
+        upstream.set(source)
+        if winner.get() != null then source.cancel()
+
+        outcome.asFuture.await // leaving the group cancels what is still under way
+      }
+    }
+
   /** The stream of what `emitter` emits, to the sink it is given, each time the stream is run: a stage written as a
     * loop. What it declares is the run's own, kept from one element to the next; another stream is read within it with
     * a `for` (`foreach`), and what follows the `for` is done once that stream has ended.
@@ -460,13 +573,34 @@ object Stream:
       emitter(downstream)
   }
 
-  def evalSink(op: Async ?=> Unit): Stream[Nothing] = new Stream[Nothing] {
+  /** A stream that does `op` each time it is run, and emits nothing: something done before a stream or after it (`++`),
+    * or beside one (`merge`, `concurrently`). `op` may wait, and may read another stream to its end with a `for`
+    * (`foreach`), keeping what it likes of it in its own variables.
+    */
+  def evalSink(op: (Async, Scope) ?=> Unit): Stream[Nothing] = new Stream[Nothing] {
     protected def run(downstream: Sink[Nothing])(using Async, Scope): Unit =
       op
   }
 
-  /** The stream of what is read from `ch`, until it is closed. */
-  def fromChannel[A](ch: Channel[A]): Stream[A] = reading:
+  /** Sends each element to `ch`, waiting while it has no room for one, and then `Stream.End`, which is how its reader
+    * (`fromChannel`) knows the stream has ended once it has read all of it; emits nothing. The end is sent, and the
+    * channel not closed, since a channel that is closed drops what it still holds. If the stream fails, or is stopped,
+    * the channel is closed, and what it holds is dropped.
+    *
+    * An element is its reader's once it is sent: what was acquired for it is released then, as after any emit.
+    */
+  def toChannel[A](ch: Channel[A | End.type]): Pipe[A, Nothing] = upstream =>
+    evalSink {
+      var ended = false
+      try
+        for x <- upstream do ch.send(x)
+        ch.send(End)
+        ended = true
+      finally if !ended then ch.close()
+    }
+
+  /** The stream of what is read from `ch`, until `Stream.End` is read from it (`toChannel`), or it is closed. */
+  def fromChannel[A](ch: ReadableChannel[A | End.type])(using NotGiven[End.type <:< A]): Stream[A] = reading:
     ch.read() match
       case Right(value) => value
       case Left(_)      => End

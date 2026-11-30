@@ -1,11 +1,22 @@
 package gears.async.streams.net
 
+import gears.async.Async
 import gears.async.io.Io
+import gears.async.io.IpSocketAddress
+import gears.async.io.Resolving
 import gears.async.io.Slot
 import gears.async.io.StreamSockets
 import gears.async.streams.Buffers
 import gears.async.streams.Resource
+import gears.async.streams.Stream
 import gears.async.streams.StreamApp
+import gears.async.uninterruptible
+
+import java.io.IOException
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import scala.concurrent.duration.*
 
 /** What an application makes its connections with (`tcp.client`, `unix.client`), to addresses of the kind it is a
   * client of: they share its buffers, as a server's connections share the server's.
@@ -25,7 +36,33 @@ sealed trait StreamClient[-Address]:
     */
   def connect(address: Address): Resource[Connection]
 
+  /** A connection to whichever of `addresses` answers first, as Happy Eyeballs has it (RFC 8305 §5): they are tried in
+    * the order given, each begun when the one before it has failed, or has gone `attemptDelay` without connecting,
+    * whichever is first, and when one connects the others are cancelled. Only the one that connects takes buffers, so
+    * the attempts need no room of the client's.
+    *
+    * Fails with the last attempt's `IOException` if none connects, the others' suppressed in it. An attempt that
+    * neither connects nor fails is waited on for as long as the system waits: a limit on the whole is the caller's.
+    */
+  def connectFirst(
+      addresses: Seq[Address],
+      attemptDelay: FiniteDuration = StreamClient.AttemptDelay
+  ): Resource[Connection]
+
 object StreamClient:
+
+  /** RFC 8305 §5, the Connection Attempt Delay: how long an attempt has before the next is begun alongside it. */
+  val AttemptDelay: FiniteDuration = 250.millis
+
+  extension (client: StreamClient[IpSocketAddress])
+    /** A connection to `port` at `host`, a name or an address: at whichever of its addresses answers first
+      * (`connectFirst`), tried in the order `tcp.resolve` gives them. The name is resolved each time the connection is
+      * acquired, and its failure to resolve is the connection's.
+      */
+    def connect(host: String, port: Int, attemptDelay: FiniteDuration = AttemptDelay)(using
+        Io[Resolving]
+    ): Resource[Connection] = Resource:
+      client.connectFirst(tcp.resolve(host, port), attemptDelay).acquire()
 
   /** A client whose connections are opened by the op `connect` makes of an address and the slot the socket is put in:
     * what differs between one kind of stream socket and another.
@@ -39,12 +76,63 @@ object StreamClient:
   )(open: (Address, Slot[io.ops.Connection]) => io.Op): Resource[StreamClient[Address]] = Resource:
     // A connection holds one buffer for each direction.
     val pool = Buffers(bufferSize, 2 * connections)(support.buffers.acquire())
+    def socket(address: Address)(using Async): io.ops.Connection =
+      val slot = Slot[io.ops.Connection]
+      io.perform(open(address, slot))
+      slot.clear()
+
+    /** The socket of the first of `addresses` to connect: the attempts are a stream of streams, each one socket or
+      * nothing, begun at the pace the rule gives, and raced.
+      */
+    def first(addresses: Seq[Address], delay: FiniteDuration)(using Async): io.ops.Connection =
+      if addresses.isEmpty then throw new IllegalArgumentException("No address to connect to")
+      val won = AtomicReference[Option[io.ops.Connection]](None)
+      val failures = ConcurrentLinkedQueue[IOException]()
+      // The pace is one timer with a deadline, set `delay` ahead as an attempt is begun and brought to now by its
+      // failure.
+      val pace = io.ops.deadlineTimer(System.nanoTime())
+      val latest = AtomicInteger(-1) // the attempt the pace is waiting on
+      val attempts = Stream.withEmitter[Stream[io.ops.Connection]] { emit =>
+        for (address, index) <- addresses.zipWithIndex do
+          // Before the attempt is begun, so that its failure, however soon, comes after.
+          latest.set(index)
+          pace.moveTo(System.nanoTime() + delay.toNanos)
+          emit(
+            Stream
+              // One that connected and still lost is just closed: nothing was said on it.
+              .resource(
+                Resource.bracket(socket(address))(s => if !won.get().contains(s) then io.perform(io.ops.close(s)))
+              )
+              .handleErrorWith {
+                case e: IOException =>
+                  Stream.evalSink {
+                    failures.add(e)
+                    if latest.get() == index then pace.moveTo(System.nanoTime()) // the next is begun at once
+                  }
+                case e => throw e
+              }
+          )
+          if index < addresses.length - 1 then io.perform(pace) // until `delay` has passed, or the attempt failed
+      }
+      try attempts.raceJoin(addresses.length).sink(s => won.compareAndSet(None, Some(s))).foreachDrop
+      catch
+        case e: Throwable =>
+          // Cancelled, perhaps, with the winner in hand and nobody yet to release it.
+          for s <- won.get() do
+            try uninterruptible(io.perform(io.ops.close(s)))
+            catch case closing: Throwable => if closing ne e then e.addSuppressed(closing)
+          throw e
+      won.get().getOrElse {
+        val all = failures.toArray(new Array[IOException](0))
+        if all.isEmpty then throw new IOException(s"None of ${addresses.mkString(", ")} connected")
+        val last = all.last
+        all.init.foreach(last.addSuppressed)
+        throw last
+      }
+
     new StreamClient[Address]:
       val buffers: Buffers = pool
       def connect(address: Address): Resource[Connection] =
-        val socket = Resource.bracket {
-          val slot = Slot[io.ops.Connection]
-          io.perform(open(address, slot))
-          slot.clear()
-        }(Connection.closeGracefully(_))
-        Connection.resource(buffers, socket)
+        Connection.resource(buffers, Resource.bracket(socket(address))(Connection.closeGracefully(_)))
+      def connectFirst(addresses: Seq[Address], attemptDelay: FiniteDuration): Resource[Connection] =
+        Connection.resource(buffers, Resource.bracket(first(addresses, attemptDelay))(Connection.closeGracefully(_)))

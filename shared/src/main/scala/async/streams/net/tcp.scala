@@ -1,8 +1,13 @@
 package gears.async.streams.net
 
+import gears.async.Async
 import gears.async.io.Io
+import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
 import gears.async.io.IpStreams
+import gears.async.io.Protocol
+import gears.async.io.Resolving
+import gears.async.io.Slot
 import gears.async.streams.Resource
 import gears.async.streams.StreamApp
 
@@ -37,3 +42,29 @@ object tcp:
       support: StreamApp.IoSupport
   ): Resource[Connection] = Resource:
     client(connections = 1, bufferSize).acquire().connect(address).acquire()
+
+  /** One connection to `port` at `host`, a name or an address, of a client of its own: at whichever of the host's
+    * addresses answers first (`StreamClient.connectFirst`). One that makes several, or sets the attempts' delay, makes
+    * a `client` and connects with that.
+    */
+  def connect(host: String, port: Int)(using
+      io: Io[IpStreams & Resolving],
+      support: StreamApp.IoSupport
+  ): Resource[Connection] = Resource:
+    client(connections = 1).acquire().connect(host, port).acquire()
+
+  /** The addresses of `host`, a name or an address, at `port`, in the order they are to be tried (`candidates`). Fails
+    * with an `IOException` if the name cannot be resolved.
+    */
+  def resolve(host: String, port: Int)(using io: Io[Resolving], async: Async): List[IpSocketAddress] =
+    val into = Slot[List[IpAddress]]()
+    io.perform(io.ops.resolve(host, into))
+    candidates(into.clear()).map(IpSocketAddress(_, port))
+
+  /** The addresses in the order they are tried (RFC 8305 §4): the families alternate, IPv6 first, each in the order it
+    * was resolved in.
+    */
+  def candidates(addresses: List[IpAddress]): List[IpAddress] =
+    val (v6, v4) = addresses.distinct.partition(_.protocol == Protocol.IPv6)
+    val paired = v6.zip(v4).flatMap((six, four) => List(six, four))
+    paired ++ v6.drop(v4.length) ++ v4.drop(v6.length)
