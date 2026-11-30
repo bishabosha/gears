@@ -800,4 +800,62 @@ class StreamBehavior extends munit.FunSuite {
       assertEquals(of("one\n").through(Text.lines).runToList, List("one"))
       assertEquals(of[String]().through(Text.lines).runToList, Nil)
   }
+
+  test("eval is a stream of what was done, done each time it is run") {
+    Async.fromSync:
+      var done = 0
+      val stream = Stream.eval { sleep(10); done += 1; done }
+      assertEquals(stream.runToList, List(1))
+      assertEquals((stream ++ stream).runToList, List(2, 3))
+  }
+
+  test("sleep emits nothing, and ends when its time has passed") {
+    Async.fromSync:
+      val start = System.nanoTime()
+      val out = (of(1) ++ Stream.sleep(100.millis) ++ of(2)).runToList
+      val took = (System.nanoTime() - start) / 1_000_000
+      assertEquals(out, List(1, 2))
+      assert(took >= 100, s"it ended after $took ms")
+  }
+
+  test("ticks are a period apart, on a clock that a slow downstream does not delay") {
+    Async.fromSync:
+      val start = System.nanoTime()
+      val at = Stream.ticks(50.millis).take(4).map(n => n -> (System.nanoTime() - start) / 1_000_000).runToList
+      assertEquals(at.map(_._1), List(1L, 2L, 3L, 4L))
+      for (n, ms) <- at do assert(ms >= n * 50, s"tick $n came after $ms ms")
+      // Each element takes more than a period and less than two: every other tick is passed over.
+      val slow = Stream.ticks(50.millis).evalMap { n => sleep(60); n }.take(3).runToList
+      assertEquals(slow, List(1L, 3L, 5L))
+  }
+
+  test("ticks beside a sleep are stopped when the sleep has ended") {
+    Async.fromSync:
+      val ticked = AtomicInteger(0)
+      val out = withTimeoutOption(5.seconds) {
+        Stream.sleep(220.millis).concurrently(Stream.ticks(50.millis).sink(_ => ticked.incrementAndGet())).runToList
+      }
+      assertEquals(out, Some(Nil))
+      val seen = ticked.get()
+      assert(seen >= 3 && seen <= 4, s"$seen ticks in 220 ms")
+      sleep(150)
+      assertEquals(ticked.get(), seen)
+  }
+
+  test("timeout fails a stream that has not ended in its time, and releases what it had acquired") {
+    Async.fromSync:
+      var log = Vector.empty[String]
+      val held = Stream.resource(Resource.bracket { log :+= "open"; 1 }(_ => log :+= "close"))
+      val failure =
+        try
+          held.evalMap { n => sleep(60_000); n }.timeout(100.millis).runToList
+          None
+        catch case e: java.util.concurrent.TimeoutException => Some(e)
+      assert(failure.isDefined, "it ended without failing")
+      assertEquals(log, Vector("open", "close"))
+      // In time, it is the stream it was; and its failure can be handled as any other.
+      assertEquals(of(1, 2, 3).timeout(5.seconds).take(2).runToList, List(1, 2))
+      val handled = Stream.sleep(60.seconds).timeout(50.millis).handleErrorWith(_ => of(0)).runToList
+      assertEquals(handled, List(0))
+  }
 }

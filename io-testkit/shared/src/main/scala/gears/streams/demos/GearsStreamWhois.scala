@@ -42,4 +42,19 @@ object GearsStreamWhois {
       }
       .foreachDrop
   }
+
+  /** Resolves a host and prints every address: one lookup (`eval`), and its addresses as the elements. */
+  def resolve(host: String)(using io: Io[Resolving], async: Async, support: StreamApp.IoSupport): Unit = {
+    import support.console.printLine
+    var count = 0
+    Stream
+      .eval(tcp.resolve(host)) // a failed lookup fails the stream
+      .flatMap(addresses => Stream(addresses*))
+      .evalSink { address =>
+        count += 1
+        printLine(s"${address.protocol} $address")
+      }
+      .foreachDrop
+    printLine(s"resolved $host to $count addresses")
+  }
 }

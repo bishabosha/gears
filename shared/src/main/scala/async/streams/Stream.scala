@@ -1,6 +1,7 @@
 package gears.async.streams
 
 import gears.async.Async
+import gears.async.AsyncOperations
 import gears.async.Channel
 import gears.async.Channel.Closed
 import gears.async.Future
@@ -8,12 +9,15 @@ import gears.async.GearsCancellationException
 import gears.async.ReadableChannel
 import gears.async.Semaphore
 import gears.async.SyncChannel
+import gears.async.withTimeout
 
 import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import scala.concurrent.duration.Duration
+import scala.concurrent.duration.FiniteDuration
 import scala.util.Failure
 import scala.util.NotGiven
 import scala.util.Success
@@ -309,6 +313,15 @@ sealed trait Stream[+A]:
     }
   }
 
+  /** This stream, given `limit` from when it is run to end in: if it has not, it is stopped there, what was acquired
+    * for it is released, and the stream fails with a `TimeoutException`. The time is the whole run's, downstream's
+    * taking of the elements with it.
+    */
+  def timeout(limit: FiniteDuration)(using ops: AsyncOperations): Stream[A] = new Stream[A] {
+    protected def run(downstream: Sink[A])(using async: Async, scope: Scope): Unit =
+      withTimeout(limit)(Stream.this.run(downstream)(using summon[Async], scope))
+  }
+
   /** This stream, and if it fails, the stream `handler` makes of the failure after it. Only this stream's own failures
     * are handled: one thrown by downstream as it takes an element is downstream's, and neither a cancellation nor a
     * fatal error is handled.
@@ -445,6 +458,35 @@ object Stream:
   /** The stream of no elements. */
   val empty: Stream[Nothing] = new Stream[Nothing] {
     protected def run(downstream: Sink[Nothing])(using Async, Scope): Unit = ()
+  }
+
+  /** The stream of what `op` gives, each time the stream is run: one element, of something done that may wait. */
+  def eval[A](op: Async ?=> A): Stream[A] = new Stream[A] {
+    protected def run(downstream: Sink[A])(using Async, Scope): Unit = downstream(op)
+  }
+
+  /** A stream of nothing that ends `duration` after it is run: a wait, before another stream (`++`), or for as long as
+    * another runs beside it (`concurrently`).
+    */
+  def sleep(duration: FiniteDuration)(using ops: AsyncOperations): Stream[Nothing] = new Stream[Nothing] {
+    protected def run(downstream: Sink[Nothing])(using Async, Scope): Unit = ops.sleep(duration.toMillis)
+  }
+
+  /** A stream that never ends, of the ticks of a clock that are `period` apart, counted from 1, the first a `period`
+    * after the stream is run. The clock keeps its time whatever downstream takes over an element: a tick that comes due
+    * while the one before is still being taken is emitted late, and those missed altogether are passed over, so the
+    * count may skip.
+    */
+  def ticks(period: FiniteDuration)(using ops: AsyncOperations): Stream[Long] = new Stream[Long] {
+    require(period > Duration.Zero, "a tick's period must be positive")
+    protected def run(downstream: Sink[Long])(using Async, Scope): Unit =
+      val start = System.nanoTime()
+      var tick = 0L
+      while true do
+        tick = (System.nanoTime() - start) / period.toNanos + 1 // the next that is not yet due
+        val wait = start + tick * period.toNanos - System.nanoTime()
+        ops.sleep(math.max(1L, (wait + 999_999) / 1_000_000)) // not before it is due
+        downstream(tick)
   }
 
   /** The stream of this one element. */
