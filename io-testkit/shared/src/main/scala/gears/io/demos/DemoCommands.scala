@@ -242,6 +242,44 @@ class DemoCommands(backends: DemoBackends) {
       .needing(choice.backend, "Unix datagram sockets") { case b: UnixDatagrams => b }
       .run(GearsDatagram.run(sock, localSock, message))
   }
+  @main(name = "stream-datagram-serve", doc = "datagram-serve with the streams: the packets a stream, sent back")
+  def streamDatagramServe(@arg sock: String, choice: BackendChoice): Unit = {
+    backends
+      .needing(choice.backend, "Unix datagram sockets") { case b: UnixDatagrams => b }
+      .run(gears.streams.demos.GearsStreamDatagram.serve(UnixAddress(sock))(using support = streamSupport))
+  }
+  @main(name = "stream-datagram", doc = "datagram with the streams: the client of stream-datagram-serve")
+  def streamDatagram(
+      @arg sock: String,
+      @arg localSock: String,
+      @arg(short = 'm') message: String = "Hello from the gears stream datagram demo!",
+      choice: BackendChoice
+  ): Unit = {
+    backends
+      .needing(choice.backend, "Unix datagram sockets") { case b: UnixDatagrams => b }
+      .run(gears.streams.demos.GearsStreamDatagram.run(sock, localSock, message)(using support = streamSupport))
+  }
+  @main(name = "stream-datagram4-serve", doc = "datagram4-serve with the streams")
+  def streamDatagram4Serve(@arg host: String = "127.0.0.1", @arg port: Int = 9999, choice: BackendChoice): Unit = {
+    ipDatagrams(choice).run(
+      gears.streams.demos.GearsStreamDatagram.serve(ipAddress(host, port, Protocol.IPv4))(using
+        support = streamSupport
+      )
+    )
+  }
+  @main(name = "stream-datagram4", doc = "datagram4 with the streams: the client of stream-datagram4-serve")
+  def streamDatagram4(
+      @arg host: String = "127.0.0.1",
+      @arg port: Int = 9999,
+      @arg(short = 'm') message: String = "Hello from the gears stream datagram demo!",
+      choice: BackendChoice
+  ): Unit = {
+    ipDatagrams(choice).run(
+      gears.streams.demos.GearsStreamDatagram.run(ipAddress(host, port, Protocol.IPv4), message)(using
+        support = streamSupport
+      )
+    )
+  }
   @main(name = "datagram4-serve")
   def datagram4Serve(@arg host: String = "127.0.0.1", @arg port: Int = 9999, choice: BackendChoice): Unit = {
     ipDatagrams(choice).run(GearsDatagram.serve(ipAddress(host, port, Protocol.IPv4)))
