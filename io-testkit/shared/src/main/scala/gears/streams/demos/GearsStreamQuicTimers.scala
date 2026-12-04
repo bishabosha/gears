@@ -135,16 +135,15 @@ object GearsStreamQuicTimers {
     socket.receives
       .groupBy(packet => id(packet.bytes), buffer = 2 * Window)
       .map { (id, packets) =>
-        // The state is the run's own: made when the connection's stream is run.
-        Stream.eval(new Connection(socket, id, counts)).flatMap { connection =>
-          val arriving = packets.map(packet => Event.Packet(number(packet.bytes), packet.remote))
-          val expiring = connection.alarm.expiries.map(_ => Event.Expired)
-          arriving
-            .merge(expiring)
-            .evalMap(connection.handle)
-            .takeWhile(open => open)
-            .sink(_ => ()) ++ Stream.of(id) // idle: closed
-        }
+        // A group is run once, so what is made for it here is that run's own.
+        val connection = new Connection(socket, id, counts)
+        val arriving = packets.map(packet => Event.Packet(number(packet.bytes), packet.remote))
+        val expiring = connection.alarm.expiries.map(_ => Event.Expired)
+        arriving
+          .merge(expiring)
+          .evalMap(connection.handle)
+          .takeWhile(open => open)
+          .sink(_ => ()) ++ Stream.of(id) // idle: closed
       }
       .parJoin(limit)
 
@@ -199,19 +198,18 @@ object GearsStreamQuicTimers {
       interval: FiniteDuration
   )(using io: Io[IpDatagrams]): Stream[Nothing] =
     Stream.resource(connecting).flatMap { socket =>
-      Stream.eval(new Client(socket, id, packets, interval)).flatMap { client =>
-        val hearing = socket.receives.map { ack =>
-          check(GearsStreamQuicTimers.id(ack) == id, "an acknowledgement for another connection")
-          Turn.Acknowledged(number(ack))
-        }
-        val sending = client.pace.expiries.map(_ => Turn.Send)
-        val silent = client.silence.expiries.map(_ => Turn.Silent)
-        Stream(hearing, sending, silent)
-          .parJoin(3)
-          .evalMap(client.handle)
-          .takeWhile(more => more)
-          .sink(_ => ())
+      val client = new Client(socket, id, packets, interval) // made for this socket: the run's own
+      val hearing = socket.receives.map { ack =>
+        check(GearsStreamQuicTimers.id(ack) == id, "an acknowledgement for another connection")
+        Turn.Acknowledged(number(ack))
       }
+      val sending = client.pace.expiries.map(_ => Turn.Send)
+      val silent = client.silence.expiries.map(_ => Turn.Silent)
+      Stream(hearing, sending, silent)
+        .parJoin(3)
+        .evalMap(client.handle)
+        .takeWhile(more => more)
+        .sink(_ => ())
     }
 
   private def check(ok: Boolean, what: => String): Unit =

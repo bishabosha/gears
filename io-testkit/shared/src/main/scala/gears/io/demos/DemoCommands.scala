@@ -61,6 +61,27 @@ class DemoCommands(backends: DemoBackends) {
   def fileWrite(@arg fifo: String, @arg(short = 'm') message: String, choice: BackendChoice): Unit = {
     backends.needing(choice.backend, "FIFOs") { case b: Fifos => b }.run(GearsFileWrite.run(fifo, message))
   }
+  @main(name = "stream-file-read", doc = "file-read with the streams: a FIFO's bytes a stream, run for each writer")
+  def streamFileRead(@arg fifo: String, choice: BackendChoice): Unit = {
+    backends
+      .needing(choice.backend, "FIFOs") { case b: Fifos => b }
+      .run(gears.streams.demos.GearsStreamFile.read(fifo)(using support = streamSupport))
+  }
+  @main(name = "stream-file-write", doc = "file-write with the streams: the message, repeated, into a FIFO")
+  def streamFileWrite(@arg fifo: String, @arg(short = 'm') message: String, choice: BackendChoice): Unit = {
+    backends
+      .needing(choice.backend, "FIFOs") { case b: Fifos => b }
+      .run(gears.streams.demos.GearsStreamFile.write(fifo, message)(using support = streamSupport))
+  }
+  @main(
+    name = "stream-file",
+    doc = "A regular file with the streams: written from a stream, read back as lines, and in blocks read at once"
+  )
+  def streamFile(@arg lines: Int = 10000, @arg parallelism: Int = 4, choice: BackendChoice): Unit = {
+    backends
+      .needing(choice.backend, "regular files") { case b: gears.async.io.RegularFiles => b }
+      .run(gears.streams.demos.GearsStreamFile.run(lines, parallelism)(using support = streamSupport))
+  }
   @main
   def timer(choice: BackendChoice): Unit = {
     backends.named(choice.backend)._2.run(GearsTimer.run())
@@ -172,6 +193,23 @@ class DemoCommands(backends: DemoBackends) {
       gears.streams.demos.GearsServerSocket.run(ipAddress(host, port, Protocol.IPv4))(using support = streamSupport)
     )
   }
+  @main(name = "stream6-serve", doc = "sock6-serve with the streams")
+  def stream6Serve(@arg host: String = "::1", @arg port: Int = 9999, choice: BackendChoice): Unit = {
+    ipStreams(choice).run(
+      GearsStreamServerSocket.run(ipAddress(host, port, Protocol.IPv6))(using support = streamSupport)
+    )
+  }
+  @main(name = "stream6", doc = "sock6 with the streams: the client of stream6-serve, and of sock6-serve")
+  def stream6(
+      @arg host: String = "::1",
+      @arg port: Int = 9999,
+      @arg(short = 'm') message: String = GearsStreamSocket.Request,
+      choice: BackendChoice
+  ): Unit = {
+    ipStreams(choice).run(
+      GearsStreamSocket.run(ipAddress(host, port, Protocol.IPv6), message)(using support = streamSupport)
+    )
+  }
   @main(name = "stream-kv-serve", doc = "kv-serve with the streams: each session a stream of batches of replies")
   def streamKvServe(@arg sock: String, choice: BackendChoice): Unit = {
     streams(choice).run(GearsStreamKeyValue.serve(UnixAddress(sock))(using support = streamSupport))
@@ -195,6 +233,23 @@ class DemoCommands(backends: DemoBackends) {
   ): Unit = {
     ipStreams(choice).run(
       GearsStreamKeyValue.run(ipAddress(host, port, Protocol.IPv4), count)(using support = streamSupport)
+    )
+  }
+  @main(name = "stream-kv6-serve", doc = "kv6-serve with the streams")
+  def streamKv6Serve(@arg host: String = "::1", @arg port: Int = 9999, choice: BackendChoice): Unit = {
+    ipStreams(choice).run(
+      GearsStreamKeyValue.serve(ipAddress(host, port, Protocol.IPv6))(using support = streamSupport)
+    )
+  }
+  @main(name = "stream-kv6", doc = "kv6 with the streams: the client of stream-kv6-serve, and of kv6-serve")
+  def streamKv6(
+      @arg host: String = "::1",
+      @arg port: Int = 9999,
+      @arg count: Int = 1000,
+      choice: BackendChoice
+  ): Unit = {
+    ipStreams(choice).run(
+      GearsStreamKeyValue.run(ipAddress(host, port, Protocol.IPv6), count)(using support = streamSupport)
     )
   }
   @main(
@@ -294,6 +349,27 @@ class DemoCommands(backends: DemoBackends) {
   ): Unit = {
     ipDatagrams(choice).run(
       gears.streams.demos.GearsStreamDatagram.run(ipAddress(host, port, Protocol.IPv4), message)(using
+        support = streamSupport
+      )
+    )
+  }
+  @main(name = "stream-datagram6-serve", doc = "datagram6-serve with the streams")
+  def streamDatagram6Serve(@arg host: String = "::1", @arg port: Int = 9999, choice: BackendChoice): Unit = {
+    ipDatagrams(choice).run(
+      gears.streams.demos.GearsStreamDatagram.serve(ipAddress(host, port, Protocol.IPv6))(using
+        support = streamSupport
+      )
+    )
+  }
+  @main(name = "stream-datagram6", doc = "datagram6 with the streams: the client of stream-datagram6-serve")
+  def streamDatagram6(
+      @arg host: String = "::1",
+      @arg port: Int = 9999,
+      @arg(short = 'm') message: String = "Hello from the gears stream datagram demo!",
+      choice: BackendChoice
+  ): Unit = {
+    ipDatagrams(choice).run(
+      gears.streams.demos.GearsStreamDatagram.run(ipAddress(host, port, Protocol.IPv6), message)(using
         support = streamSupport
       )
     )

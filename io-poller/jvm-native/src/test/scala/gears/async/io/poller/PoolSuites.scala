@@ -95,6 +95,11 @@ class PoolFileSuite extends FileContract with FailsOnStarvation {
   val backend: Backend { type Interface <: RegularFiles } = PollerPlatform.backend
 }
 
+/** The streams' regular files, over the pool. */
+class PoolStreamFileSuite extends StreamFileContract with FailsOnStarvation {
+  val backend: Backend { type Interface <: RegularFiles } = PollerPlatform.backend
+}
+
 class PoolResolveSuite extends ResolveContract with FailsOnStarvation {
   val backend: Backend { type Interface <: Resolving } = PollerPlatform.backend
   override protected def namedScopedAddresses: List[(String, IpAddress)] = ScopedNames.addresses

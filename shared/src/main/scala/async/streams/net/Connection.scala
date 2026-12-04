@@ -6,6 +6,8 @@ import gears.async.io.Io
 import gears.async.io.StreamSockets
 import gears.async.streams.Buffers
 import gears.async.streams.ByteChunk
+import gears.async.streams.ByteSink
+import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
 import gears.async.streams.Pipe
 import gears.async.streams.Resource
@@ -15,40 +17,15 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import scala.concurrent.TimeoutException
 
-trait Connection:
-
-  /** What the peer sent next, however much of it has arrived, or `null` at its end, and from then on. Waits until there
-    * is something. Fails with the `IOException` of a read that failed. Reads made at once from several futures each get
-    * a different part of what arrives.
-    *
-    * This is the read the others are made of: it allocates nothing for a chunk but the chunk.
-    */
-  def readOrNull()(using Async): Chunk[Byte] | Null
-
-  /** `readOrNull`, with `None` for the peer's end. */
-  final def read()(using Async): Option[Chunk[Byte]] = Option(readOrNull())
-
-  /** What the peer sends, as it arrives, until its end: `readOrNull` as a stream, which fails as a read does. */
-  def reads: Stream[Chunk[Byte]] = Stream.untilNull(readOrNull())
-
-  /** Writes all of `bytes`, and returns once the connection has taken them: a peer that is slow to read holds the
-    * caller here. Fails with the `IOException` of a write that failed, and after `endOfOutput`. Writes made at once
-    * from several futures go out one whole chunk after another, in the order they got their turn.
-    *
-    * A write that fails, or is cancelled before all of it has gone, leaves the output cut short within its chunk: every
-    * write after it fails with an `IOException`, since nothing can follow half a chunk.
-    */
-  def write(bytes: Chunk[Byte])(using Async): Unit
+/** A connected stream socket: what the peer sends is read from it (`ByteSource`), until the peer's end, and what is
+  * written to it goes to the peer (`ByteSink`), until its output is ended.
+  */
+trait Connection extends ByteSource with ByteSink:
 
   /** Ends the output: the peer reads what was written and then the end of the stream, while `reads` goes on. Done once,
-    * however often it is asked for; the connection's close does it for one that did not.
+    * however often it is asked for; the connection's close does it for one that did not. A write after it fails.
     */
   def endOfOutput()(using Async): Unit
-
-  /** Writes a stream's chunks to the connection, in order, and emits nothing: `write` for a stream, which fails as a
-    * write does. The output is not ended when the stream is.
-    */
-  def writes: Pipe[Chunk[Byte], Nothing] = _.evalSink(write)
 
 object Connection:
 
@@ -65,60 +42,12 @@ object Connection:
       // direction has one op.
       val rbuf = buffers.borrowed.acquire()
       val wbuf = buffers.borrowed.acquire()
-      val readOp = io.ops.read(sock, rbuf)
-      val writeOp = io.ops.write(sock, wbuf)
-      // The read op and its buffer are one reader's at a time, as the write op and its buffer are one writer's.
-      val reading = Semaphore(1)
-      var atEnd = false // under `reading`
-      // The write op and its buffer are one writer's at a time: whoever holds the turn.
-      val writing = Semaphore(1)
-      var broken: IOException | Null = null // under `writing`: a write did not finish, so nothing can follow it
-      var ended = false // under `writing`
+      val reader = ByteSource.reading(sock, rbuf, endsOnce = true)
+      val writer = ByteSink.writing(sock, wbuf)
       new Connection {
-        def write(bytes: Chunk[Byte])(using Async): Unit =
-          val turn = writing.acquire()
-          try
-            val failed = broken
-            if failed != null then throw failed
-            var rest = bytes
-            try
-              while rest.nonEmpty do // a chunk of any size, a buffer's worth at a time
-                val (now, later) = rest.splitAt(wbuf.capacity())
-                wbuf.clear()
-                ByteChunk.copyToBuffer(now, wbuf)
-                wbuf.flip()
-                while wbuf.hasRemaining() do io.perform(writeOp) // a write may take only part of what remains
-                rest = later
-            catch
-              case e: Throwable =>
-                // Some of the chunk may have gone and some not.
-                broken = e match
-                  case io: IOException => io
-                  case other           => new IOException("An earlier write to the connection did not finish", other)
-                throw e
-          finally turn.release()
-
-        def endOfOutput()(using Async): Unit =
-          val turn = writing.acquire() // after a write that is under way
-          try
-            if !ended then
-              ended = true
-              io.perform(io.ops.shutdownOutput(sock))
-          finally turn.release()
-
-        def readOrNull()(using Async): Chunk[Byte] | Null =
-          val turn = reading.acquire()
-          try
-            if atEnd then null
-            else
-              rbuf.clear()
-              io.perform(readOp)
-              rbuf.flip()
-              if rbuf.hasRemaining then ByteChunk.fromBuffer(rbuf) // copied: the buffer is for the next read
-              else // a read that adds nothing is the peer's end
-                atEnd = true
-                null
-          finally turn.release()
+        def readOrNull()(using Async): Chunk[Byte] | Null = reader.readOrNull()
+        def write(bytes: Chunk[Byte])(using Async): Unit = writer.write(bytes)
+        def endOfOutput()(using Async): Unit = writer.once(io.perform(io.ops.shutdownOutput(sock)))
       }
 
   /** `handle`, a socket that is open already, as a resource: closed gracefully when it is released. */
