@@ -4,7 +4,7 @@ import gears.async.Async
 import gears.async.default.given
 
 /** Contexts made of PEM text, where the platform's library takes that. */
-class PemContextSuite extends munit.FunSuite:
+class PemContextSuite extends munit.FunSuite with TlsTestSupport:
 
   test("a certificate and a key that are not of each other make no server, and nor does text that is not PEM") {
     Async.fromSync:

@@ -1,7 +1,9 @@
 package gears.async.tls
 
 import gears.async.Async
+import gears.async.streams.Buffers
 import gears.async.streams.Resource
+import gears.async.streams.StreamApp
 import gears.async.streams.net.Connection
 
 import java.io.IOException
@@ -57,9 +59,15 @@ object Tls:
     * protocols it speaks (ALPN), most preferred first, if any are given. A server's certificate is always checked,
     * against what the context trusts and against the name it was asked for by: there is no setting that leaves that
     * out.
+    *
+    * Its connections encrypt and decrypt in buffers that are the client's, made as the platform makes them for its
+    * backend (`support.buffers`) and freed when it is released: `connections` of them can be secured at once, and one
+    * secured beyond that waits for another to be released.
     */
-  def client(context: TlsContext = TlsContext.system, protocols: Seq[String] = Nil): Resource[TlsClient] = Resource:
-    val made = Platform.clientContext(protocols, context)
+  def client(context: TlsContext = TlsContext.system, protocols: Seq[String] = Nil, connections: Int = 32)(using
+      support: StreamApp.IoSupport
+  ): Resource[TlsClient] = Resource:
+    val made = Platform.clientContext(protocols, context, pool(connections))
     Resource.onRelease(made.free())
     new TlsClient:
       def secure(connection: Connection, serverName: String): Resource[SecureConnection] =
@@ -67,14 +75,27 @@ object Tls:
         made.secure(connection, serverName)
 
   /** A server set up with `context`, which says who it is, accepting `protocols` as application protocols (ALPN), most
-    * preferred first, if any are given: a client that offers some, and none of these, is refused.
+    * preferred first, if any are given: a client that offers some, and none of these, is refused. Its buffers are as a
+    * client's: `connections` of them can be secured at once.
     */
-  def server(context: TlsContext, protocols: Seq[String] = Nil): Resource[TlsServer] = Resource:
-    val made = Platform.serverContext(protocols, context)
+  def server(context: TlsContext, protocols: Seq[String] = Nil, connections: Int = 32)(using
+      support: StreamApp.IoSupport
+  ): Resource[TlsServer] = Resource:
+    val made = Platform.serverContext(protocols, context, pool(connections))
     Resource.onRelease(made.free())
     new TlsServer:
       def secure(connection: Connection): Resource[SecureConnection] =
         made.secure(connection, null)
+
+  /** The buffers of `connections` connections, as many each and as large as the platform's library wants: none where it
+    * keeps its own.
+    */
+  private def pool(
+      connections: Int
+  )(using support: StreamApp.IoSupport, owner: Resource.Owner, async: gears.async.Async): Buffers | Null =
+    require(connections > 0, s"A client or a server secures connections: $connections")
+    if Platform.BuffersEach == 0 then null
+    else new Buffers(Platform.BufferSize, connections * Platform.BuffersEach)(support.buffers.acquire())
 
   /** The TLS library in use, as it describes itself. */
   def library: String = Platform.library
