@@ -12,24 +12,6 @@ import java.nio.charset.StandardCharsets
   */
 final class TlsException(message: String) extends IOException(message)
 
-/** Which certificates a client checks its servers' against. */
-enum Trust:
-
-  /** Those the platform's TLS library trusts by default. On Scala Native that is OpenSSL's: the file and directory it
-    * was built to look in, or those `SSL_CERT_FILE` and `SSL_CERT_DIR` name. That is the system's own on a Linux
-    * distribution, and on macOS a file kept by whoever installed OpenSSL, not the keychains.
-    */
-  case Default
-
-  /** The certificates in PEM text, and no others: a bundle of authorities, or one server's own certificate. */
-  case Certificates(pem: String)
-
-/** Who a server is: its certificate, followed by the chain from it to a root, and the certificate's private key, each
-  * as PEM text.
-  */
-final case class Identity(certificateChain: String, privateKey: String):
-  override def toString: String = "Identity(...)" // the key is not for a log
-
 /** A connection secured with TLS: what is written to it reaches the peer encrypted, over the connection it was made of,
   * and what is read from it is what the peer wrote to its own. It ends as a connection does: the peer's end of output
   * is the end of `reads`, and `endOfOutput` ends its own, both as TLS ends them, which tells an end from a stream that
@@ -66,36 +48,39 @@ trait TlsServer:
     */
   def secure(connection: Connection): Resource[SecureConnection]
 
+/** TLS over the streams' connections. What a client or a server is set up with is a `TlsContext`, which each platform
+  * makes its own way, from what its TLS library takes: see `TlsContext` there. `TlsContext.system` is on every one.
+  */
 object Tls:
 
-  /** A client: its servers checked against `trust`, and offered `protocols` as the application protocols it speaks
-    * (ALPN), most preferred first, if any are given. A server's certificate is always checked, against the name it was
-    * asked for by: there is no setting that leaves that out.
+  /** A client set up with `context`, by default the platform's own, and offering `protocols` as the application
+    * protocols it speaks (ALPN), most preferred first, if any are given. A server's certificate is always checked,
+    * against what the context trusts and against the name it was asked for by: there is no setting that leaves that
+    * out.
     */
-  def client(protocols: Seq[String] = Nil, trust: Trust = Trust.Default): Resource[TlsClient] = Resource:
-    val context = Platform.clientContext(wire(protocols), trust)
-    Resource.onRelease(context.free())
+  def client(context: TlsContext = TlsContext.system, protocols: Seq[String] = Nil): Resource[TlsClient] = Resource:
+    val made = Platform.clientContext(protocols, context)
+    Resource.onRelease(made.free())
     new TlsClient:
       def secure(connection: Connection, serverName: String): Resource[SecureConnection] =
         require(serverName.nonEmpty, "A server has a name, or an address")
-        Secured.resource(context.engine(serverName), connection)
+        Secured.resource(made.engine(serverName), connection)
 
-  /** A server that is `identity`, accepting `protocols` as application protocols (ALPN), most preferred first, if any
-    * are given: a client that offers some, and none of these, is refused. Fails with a `TlsException` if the
-    * certificate and key are not ones of each other.
+  /** A server set up with `context`, which says who it is, accepting `protocols` as application protocols (ALPN), most
+    * preferred first, if any are given: a client that offers some, and none of these, is refused.
     */
-  def server(identity: Identity, protocols: Seq[String] = Nil): Resource[TlsServer] = Resource:
-    val context = Platform.serverContext(wire(protocols), identity)
-    Resource.onRelease(context.free())
+  def server(context: TlsContext, protocols: Seq[String] = Nil): Resource[TlsServer] = Resource:
+    val made = Platform.serverContext(protocols, context)
+    Resource.onRelease(made.free())
     new TlsServer:
       def secure(connection: Connection): Resource[SecureConnection] =
-        Secured.resource(context.engine(null), connection)
+        Secured.resource(made.engine(null), connection)
 
   /** The TLS library in use, as it describes itself. */
   def library: String = Platform.library
 
   /** Protocol names as ALPN writes them: each a byte of length, then the name. */
-  private def wire(protocols: Seq[String]): Array[Byte] =
+  private[tls] def wire(protocols: Seq[String]): Array[Byte] =
     protocols.toArray.flatMap { protocol =>
       val name = protocol.getBytes(StandardCharsets.US_ASCII)
       require(name.length > 0 && name.length <= 255, s"A protocol's name is of 1 to 255 bytes: `$protocol`")

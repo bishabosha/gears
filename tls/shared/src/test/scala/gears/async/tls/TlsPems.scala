@@ -1,10 +1,10 @@
 package gears.async.tls
 
 /** Certificates and a key made for the tests, and of no use elsewhere. */
-object TlsFixtures:
+object TlsPems:
 
   /** A certificate of `localhost`, signed by itself, and its key: made for these tests, and of no use elsewhere. */
-  val localhost = Identity(
+  val (localhostCertificate, localhostKey) = (
     """
       |-----BEGIN CERTIFICATE-----
       |MIIBnDCCAUGgAwIBAgIURHCMScqglXaH1D5ABlfwSRURgcAwCgYIKoZIzj0EAwIw
@@ -42,5 +42,3 @@ object TlsFixtures:
       |I97U+lf41QtnC4bXWQH4FFqIagAWaatB2wEYxg==
       |-----END CERTIFICATE-----
       |""".stripMargin
-
-  val trusting = Trust.Certificates(localhost.certificateChain)
