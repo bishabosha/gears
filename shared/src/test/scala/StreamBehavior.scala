@@ -933,4 +933,18 @@ class StreamBehavior extends munit.FunSuite {
       assertEquals(out, List(1, 10, 2, 20, 3))
       assertEquals(log, Vector("open 1", "close 1", "open 2", "close 2", "open 3", "close 3"))
   }
+
+  test("Stream.merge runs its streams at once, to the end of each, whatever their types") {
+    Async.fromSync:
+      def after(ms: Int, x: Int | String) = Stream.eval { sleep(ms); x }
+      val start = System.nanoTime()
+      val out: List[Int | String] = Stream.merge(after(150, 1), after(50, "two"), after(100, 3)).runToList
+      val took = (System.nanoTime() - start) / 1_000_000
+      assertEquals(out, List("two", 3, 1))
+      assert(took < 290, s"they ran one after another: $took ms")
+      assertEquals(Stream.merge[Int]().runToList, Nil)
+      val failure = intercept[IllegalStateException]:
+        Stream.merge(after(60_000, 1), Stream.eval(throw new IllegalStateException("boom"))).runToList
+      assertEquals(failure.getMessage, "boom")
+  }
 }
