@@ -153,6 +153,12 @@ object Async extends AsyncImpl:
       val group = CompletionGroup() // not linked to allocAsync's group because it would not unlink itself
       (allocAsync.withGroup(group), closeAsync ?=> cancelAndWaitGroup(group)(using closeAsync))
 
+  /** `spawning` as a streams' resource. */
+  val streamSpawning: streams.Resource[Spawn] = streams.Resource:
+    val group = CompletionGroup() // not linked to the acquirer's group because it would not unlink itself
+    streams.Resource.onRelease(cancelAndWaitGroup(group))
+    summon[Async].withGroup(group)
+
   /** An asynchronous data source. Sources can be persistent or ephemeral. A persistent source will always pass same
     * data to calls of [[Source!.poll]] and [[Source!.onComplete]]. An ephemeral source can pass new data in every call.
     *
@@ -193,7 +199,8 @@ object Async extends AsyncImpl:
       * from `onComplete` queues.
       *
       * This permits original, (i.e. non-derived) sources like futures or channels to drop the listener from their
-      * waiting sets.
+      * waiting sets. Removal is best effort: a source may leave the listener queued, so the listener must reject
+      * completion even if it is not removed.
       */
     def dropListener(k: Listener[T]): Unit
 
@@ -374,8 +381,10 @@ object Async extends AsyncImpl:
           def complete(item: U, src: Async.Source[U]) =
             found = true
             if lockIsOurs then lock.release()
-            sources.foreach(s => if s != src then s.dropListener(self))
+            // Complete first so that k releases its listener lock before cleanup.
+            // Otherwise cleanup can wait for a source whose thread is waiting for k.
             k.complete(map(item, src), selfSrc)
+            sources.foreach(s => if s != src then s.dropListener(self))
         } // end listener
 
         sources.foreach(_.onComplete(listener))

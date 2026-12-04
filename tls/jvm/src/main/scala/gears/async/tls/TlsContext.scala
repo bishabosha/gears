@@ -1,0 +1,18 @@
+package gears.async.tls
+
+import javax.net.ssl.SSLContext
+
+/** What a TLS client or server is set up with: which certificates it trusts, and who it is. On the JVM that is an
+  * `SSLContext`, made as the JDK makes them: from trust managers for a client, and key managers for a server.
+  */
+final class TlsContext private (private[tls] val ssl: SSLContext):
+  override def toString: String = s"TlsContext(${ssl.getProvider.getName})"
+
+object TlsContext:
+
+  /** The JDK's default: a client that trusts what the JDK does (`cacerts`, or what `javax.net.ssl.trustStore` names).
+    */
+  def system: TlsContext = new TlsContext(SSLContext.getDefault)
+
+  /** An `SSLContext` of the application's own, already initialised. */
+  def apply(ssl: SSLContext): TlsContext = new TlsContext(ssl)
