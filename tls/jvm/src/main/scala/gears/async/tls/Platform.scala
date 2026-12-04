@@ -23,7 +23,7 @@ private[tls] object Platform:
 
   private def context(server: Boolean, protocols: Seq[String], ssl: SSLContext): Context =
     Tls.wire(protocols) // which says if a name is not one
-    new Context:
+    new EngineContext:
       def engine(serverName: String | Null): Engine =
         // The name is what the server is asked for (SNI), unless it is an address, and what its certificate is checked
         // against: no port, as no session is kept to be found by it.

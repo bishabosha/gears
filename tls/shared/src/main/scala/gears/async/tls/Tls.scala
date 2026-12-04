@@ -64,7 +64,7 @@ object Tls:
     new TlsClient:
       def secure(connection: Connection, serverName: String): Resource[SecureConnection] =
         require(serverName.nonEmpty, "A server has a name, or an address")
-        Secured.resource(made.engine(serverName), connection)
+        made.secure(connection, serverName)
 
   /** A server set up with `context`, which says who it is, accepting `protocols` as application protocols (ALPN), most
     * preferred first, if any are given: a client that offers some, and none of these, is refused.
@@ -74,7 +74,7 @@ object Tls:
     Resource.onRelease(made.free())
     new TlsServer:
       def secure(connection: Connection): Resource[SecureConnection] =
-        Secured.resource(made.engine(null), connection)
+        made.secure(connection, null)
 
   /** The TLS library in use, as it describes itself. */
   def library: String = Platform.library

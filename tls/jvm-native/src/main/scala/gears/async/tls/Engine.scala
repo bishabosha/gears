@@ -1,6 +1,8 @@
 package gears.async.tls
 
 import gears.async.streams.Chunk
+import gears.async.streams.Resource
+import gears.async.streams.net.Connection
 
 /** One connection's TLS, as a platform's library does it: bytes in, bytes out, and no I/O of its own. What the peer
   * sent is given to it (`feed`), what it has for the peer is taken from it (`output`), and a call that can't go on
@@ -50,10 +52,11 @@ private[tls] object Engine:
     /** The peer has ended its output. */
     case Ended
 
-/** What the connections of one client, or of one server, share: its settings, as the platform's library holds them. */
-private[tls] trait Context:
+/** A context whose connections are each an engine's, driven by `Secured`. */
+private[tls] trait EngineContext extends Context:
 
   /** A connection's engine: a client's to the server `serverName`, a server's with none. */
   def engine(serverName: String | Null): Engine
 
-  def free(): Unit
+  final def secure(under: Connection, serverName: String | Null): Resource[SecureConnection] =
+    Secured.resource(engine(serverName), under)

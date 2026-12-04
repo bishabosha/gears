@@ -240,7 +240,7 @@ lazy val ioPollerDemos =
 
 // TLS for the streams' connections (`gears.async.tls`): a connection secured is a connection, over the one it was made
 // of, so it needs no backend. The TLS itself is a library's, bound per platform: on the JVM the JDK's own, through
-// `SSLEngine`, and on Scala Native OpenSSL 3, through C of its own (`gears_tls.c`) that is compiled against the headers installed where the program
+// `SSLEngine`, on Node.js its `node:tls`, over a stream of ours, and on Scala Native OpenSSL 3, through C of its own (`gears_tls.c`) that is compiled against the headers installed where the program
 // is linked. Where those are is the machine's: the compiler's own search path on a Linux distribution, and otherwise
 // under `OPENSSL_ROOT`, or where Homebrew keeps OpenSSL. `tlsNativeLinking` is the setting for that, for this project
 // and for any that links it into a program.
@@ -262,7 +262,7 @@ lazy val tlsNativeLinking = nativeConfig ~= { config =>
 }
 
 lazy val tls =
-  crossProject(JVMPlatform, NativePlatform)
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
     .crossType(CrossType.Full)
     .in(file("tls"))
     .settings(
@@ -271,6 +271,8 @@ lazy val tls =
       libraryDependencies += munit % Test,
       testFrameworks += MUnitFramework
     )
+    .jsSettings(jsWasmSettings)
+    .jsSettings(Test / parallelExecution := false) // one event loop runs every suite
     .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
     .nativeSettings(tlsNativeLinking)
     // Tested in memory, and over real sockets: a backend of the platform's, and the testkit's buffers.
