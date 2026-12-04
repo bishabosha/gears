@@ -2,8 +2,10 @@ package gears.async.streams
 
 import gears.async.Async
 import gears.async.AsyncOperations
+import gears.async.BufferedChannel
 import gears.async.Channel
 import gears.async.Channel.Closed
+import gears.async.ChannelClosedException
 import gears.async.Future
 import gears.async.GearsCancellationException
 import gears.async.ReadableChannel
@@ -269,6 +271,68 @@ sealed trait Stream[+A]:
         catch case s: Stream.Stop if s eq stop => ()
   }
 
+  /** The elements before the first that `p` does not hold of. That one is not emitted: upstream is stopped at it, where
+    * it is, and what it acquired is released.
+    */
+  def takeWhile(p: A => Boolean): Stream[A] = new Stream[A] {
+    protected def run(downstream: Sink[A])(using Async, Scope): Unit =
+      val stop = new Stream.Stop
+      try Stream.this.run(Sink.emitter(x => if p(x) then downstream(x) else throw stop))
+      catch case s: Stream.Stop if s eq stop => ()
+  }
+
+  /** The elements in groups, by what `key` makes of each: a stream of the groups, each its key and the stream of the
+    * elements with that key, in the order they came. A group is emitted when the first element of its key comes, and is
+    * for one runner, once, beside the others (`parJoin`): the elements of every key come from this one stream, so a
+    * group that is not being read holds the others back once `buffer` of its elements are waiting.
+    *
+    * A group lasts until this stream ends, when each group ends after its last element. One whose runner ends before
+    * that, wanting no more (`take`, `takeWhile`), is forgotten, with what it had not yet taken: the next element of its
+    * key begins a new group.
+    *
+    * An element is kept past its emit, so it is not one that needs what was acquired for it upstream.
+    */
+  def groupBy[K](key: A => K, buffer: Int = 16): Stream[(K, Stream[A])] = new Stream[(K, Stream[A])] {
+    require(buffer > 0, s"A group has room for an element: $buffer")
+    protected def run(downstream: Sink[(K, Stream[A])])(using Async, Scope): Unit =
+      val groups = new java.util.HashMap[K, Stream.Group[A]]() // under its own lock
+      var ended = false
+      try
+        Stream.this.run(Sink.emitter { x =>
+          val k = key(x)
+          var sent = false
+          while !sent do
+            var fresh = false
+            val group = groups.synchronized {
+              val known = groups.get(k)
+              if known != null then known
+              else
+                fresh = true
+                val made =
+                  Stream.Group[A](BufferedChannel(buffer), g => groups.synchronized { groups.remove(k, g); () })
+                groups.put(k, made)
+                made
+            }
+            try
+              group.channel.send(x) // waits while the group has `buffer` waiting
+              sent = true
+            catch case _: ChannelClosedException => () // it ended as this came: the element begins the next
+            if fresh && sent then downstream(k -> group.stream)
+        })
+        ended = true
+      finally
+        val all = groups.synchronized {
+          val left = groups.values().toArray(new Array[Stream.Group[A]](0))
+          groups.clear()
+          left
+        }
+        for group <- all do
+          if ended then
+            try group.channel.send(Stream.End)
+            catch case _: ChannelClosedException => ()
+          else group.channel.close() // failed or stopped: the groups' runners are being stopped too
+  }
+
   /** Performs `f` on each element and emits nothing, for an `f` that may suspend, to read, write or wait: it is
     * performed on upstream's `Async`, one element at a time, and upstream waits while it is. `parEvalSink` is this for
     * several elements at once.
@@ -422,6 +486,25 @@ object Stream:
   private final class Ordered[+A](val value: A, val before: Future[Unit], val turn: Future.Promise[Unit])
 
   /** One of the streams `raceJoin` runs: its future, once it has been begun. */
+  /** One of `groupBy`'s groups: the channel its elements wait in, and the stream that reads them, once, and says
+    * (`ended`) when its runner is done.
+    */
+  private final class Group[A](val channel: BufferedChannel[A | End.type], ended: Group[A] => Unit):
+    private val begun = AtomicBoolean(false)
+    val stream: Stream[A] = new Stream[A] {
+      protected def run(downstream: Sink[A])(using Async, Scope): Unit =
+        if !begun.compareAndSet(false, true) then throw new IllegalStateException("A group is run once")
+        try
+          var open = true
+          while open do
+            channel.read() match
+              case Right(x) if x != End => downstream(x.asInstanceOf[A])
+              case _                    => open = false
+        finally
+          ended(Group.this)
+          channel.close()
+    }
+
   private final class Racer:
     @volatile var future: Future[Unit] | Null = null
     def cancel(): Unit =
