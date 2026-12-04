@@ -91,9 +91,26 @@ object JsAsyncOperations extends AsyncOperations:
   */
 object JsAsyncScheduler extends Scheduler:
   def execute(body: Runnable) = js.async(body.run())
+  // The longest a timer of JavaScript's waits, in milliseconds: one set for longer fires at once.
+  private inline val LongestWait = 2147483647L
+
+  /** `body` run once `delay` has passed, and not before. A timer of JavaScript's counts whole milliseconds on a clock
+    * of its own and may fire a little before the time by this one, so the time is kept as a deadline, and a timer that
+    * fires before it is set again for what is left.
+    */
   def schedule(delay: scala.concurrent.duration.FiniteDuration, body: Runnable) =
     new Cancellable:
-      val handle = js.timers.setTimeout(delay)(body.run())
+      private val now = System.nanoTime()
+      private val deadline = if delay.toNanos > Long.MaxValue - now then Long.MaxValue else now + delay.toNanos
+      private var handle = arm()
+
+      private def arm(): js.timers.SetTimeoutHandle =
+        val left = math.max(0L, deadline - System.nanoTime())
+        // Whole milliseconds, rounded up: a part of one is not waited for less.
+        val millis = math.min(left / 1_000_000L + (if left % 1_000_000L == 0 then 0 else 1), LongestWait)
+        js.timers.setTimeout(millis.toDouble):
+          if System.nanoTime() < deadline then handle = arm() else body.run()
+
       def cancel() =
         js.timers.clearTimeout(handle)
 
