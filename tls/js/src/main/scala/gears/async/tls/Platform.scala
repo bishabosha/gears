@@ -45,6 +45,9 @@ private[tls] object Platform:
   inline val BuffersEach = 0
   inline val BufferSize = 0
 
+  /** What the pool's buffers are made with: `platform`'s, as its backend takes them best. */
+  def allocator(platform: => Int => ByteBuffer): Int => ByteBuffer = platform
+
   def library: String =
     val versions = js.Dynamic.global.process.versions
     s"Node.js ${versions.node}, with OpenSSL ${versions.openssl}"
