@@ -79,6 +79,24 @@ class DemoCommands(backends: DemoBackends) {
       .needing(choice.backend, "IP datagram sockets") { case b: IpDatagrams => b }
       .run(GearsQuicTimers.run(connections, packets, intervalMicros.micros))
   }
+  @main(
+    name = "stream-quic-timers",
+    doc = "quic-timers with the streams: connections grouped off one socket, each a stream of packets and expiries"
+  )
+  def streamQuicTimers(
+      @arg connections: Int = 8,
+      @arg packets: Int = 101,
+      @arg(name = "interval-micros") intervalMicros: Int = 2000,
+      choice: BackendChoice
+  ): Unit = {
+    backends
+      .needing(choice.backend, "IP datagram sockets") { case b: IpDatagrams => b }
+      .run(
+        gears.streams.demos.GearsStreamQuicTimers.run(connections, packets, intervalMicros.micros)(using
+          support = streamSupport
+        )
+      )
+  }
   @main
   def sockServe(@arg sock: String, choice: BackendChoice): Unit = {
     streams(choice).run(GearsServerSocket.run(sock))
