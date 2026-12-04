@@ -237,7 +237,8 @@ object GearsStreamQuicTimers {
     val start = System.nanoTime()
     val sent = AtomicLong(start)
     Stream
-      .resource(udp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), maxPacketSize = 64))
+      // A buffer to send from for each connection: their acknowledgements wait for the socket, not for a buffer.
+      .resource(udp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), maxPacketSize = 64, senders = connections))
       .flatMap { socket =>
         Stream.resource(udp.client(sockets = connections, maxPacketSize = 64)).flatMap { clients =>
           val all = (1 to connections).map(c => client(clients.connect(socket.address), c.toLong, packets)(interval))

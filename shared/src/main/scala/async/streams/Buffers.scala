@@ -1,5 +1,6 @@
 package gears.async.streams
 
+import gears.async.Async
 import gears.async.Semaphore
 
 import java.nio.ByteBuffer
@@ -20,6 +21,19 @@ final class Buffers(val bufferSize: Int, val count: Int)(allocate: Int => ByteBu
 
   private val free = ConcurrentLinkedQueue[ByteBuffer]()
   private val out = Semaphore(count) // a permit for each buffer that may be out
+
+  /** One of the buffers, cleared, for as long as `f` takes: what `borrowed` is, for a borrowing as short as one read or
+    * one write, with nothing made for it but the buffer the first time. Waits while all of them are out.
+    */
+  private[streams] inline def lend[A](inline f: ByteBuffer => A)(using Async): A =
+    val permit = out.acquire()
+    val pooled = free.poll()
+    val buffer = if pooled != null then pooled else allocate(bufferSize)
+    try f(buffer)
+    finally
+      buffer.clear()
+      free.add(buffer)
+      permit.release()
 
   /** One of the buffers, cleared, for as long as the resource is held. Acquiring it waits while all of them are out. */
   val borrowed: Resource[ByteBuffer] = Resource:
