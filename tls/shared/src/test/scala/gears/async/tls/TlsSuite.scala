@@ -163,7 +163,7 @@ class TlsSuite extends munit.FunSuite:
           val refused = intercept[TlsException](client.secure(near, "localhost").use(_ => ()))
           assert(refused.getMessage.contains("certificate"), refused.getMessage)
           near.endOfOutput()
-          // The server is told why, by the alert the client left it.
+          // The server is told: why, where the client's library leaves an alert, and else by the end.
           val told = serving.awaitResult
           assert(told.isFailure, told)
           assert(told.failed.get.isInstanceOf[TlsException], told)

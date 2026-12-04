@@ -1,0 +1,293 @@
+package gears.async.tls
+
+import gears.async.Async
+import gears.async.Semaphore
+import gears.async.streams.Chunk
+import gears.async.streams.Resource
+import gears.async.streams.net.Connection
+
+import java.io.IOException
+import scala.collection.mutable
+import scala.scalajs.js
+import scala.scalajs.js.annotation.JSImport
+import scala.scalajs.js.typedarray.Uint8Array
+import scala.scalajs.js.wasm.JSPI.allowOrphanJSAwait
+
+@js.native
+@JSImport("node:tls", JSImport.Namespace)
+private[tls] object NodeTls extends js.Object:
+  def connect(options: js.Object): js.Dynamic = js.native
+  def createSecureContext(options: js.Object): js.Object = js.native
+  val TLSSocket: js.Dynamic = js.native
+
+@js.native
+@JSImport("node:stream", JSImport.Namespace)
+private[tls] object NodeStreams extends js.Object:
+  val Duplex: js.Dynamic = js.native
+
+@js.native
+@JSImport("node:net", JSImport.Namespace)
+private[tls] object NodeNet extends js.Object:
+  def isIP(text: String): Int = js.native
+
+/** TLS on Node.js: its own (`node:tls`), which is OpenSSL within Node. A TLS socket of Node's is made over a stream of
+  * ours in place of a socket of its own, and what crosses that stream is read from and written to the connection
+  * underneath.
+  */
+private[tls] object Platform:
+
+  def library: String =
+    val versions = js.Dynamic.global.process.versions
+    s"Node.js ${versions.node}, with OpenSSL ${versions.openssl}"
+
+  /** An error of Node's, as text: its message, and its code where it has one. */
+  def describe(error: js.Dynamic): String =
+    val message =
+      if js.typeOf(error.message) == "string" then error.message.asInstanceOf[String].trim else error.toString
+    if js.typeOf(error.code) == "string" then s"$message (${error.code})" else message
+
+  private def options(protocols: Seq[String], context: TlsContext): js.Dynamic =
+    val options = js.Dynamic.literal()
+    context.secure.foreach(secure => options.secureContext = secure)
+    if protocols.nonEmpty then options.ALPNProtocols = js.Array(protocols*)
+    options
+
+  def clientContext(protocols: Seq[String], context: TlsContext): Context =
+    Tls.wire(protocols) // which says if a name is not one
+    new Context:
+      def secure(under: Connection, serverName: String | Null): Resource[SecureConnection] =
+        NodeSecured.resource(under, client = true) { stream =>
+          val connecting = options(protocols, context)
+          connecting.socket = stream
+          // The name is what the server's certificate is checked against, and what the server is asked for (SNI),
+          // unless it is an address, which is not to be asked for.
+          connecting.host = serverName.nn
+          if NodeNet.isIP(serverName.nn) == 0 then connecting.servername = serverName.nn
+          NodeTls.connect(connecting.asInstanceOf[js.Object])
+        }
+      def free(): Unit = ()
+
+  def serverContext(protocols: Seq[String], context: TlsContext): Context =
+    Tls.wire(protocols)
+    if context.secure.isEmpty then
+      throw new TlsException("A server needs a certificate and its key: the context has none")
+    new Context:
+      def secure(under: Connection, serverName: String | Null): Resource[SecureConnection] =
+        NodeSecured.resource(under, client = false) { stream =>
+          val accepting = options(protocols, context)
+          accepting.isServer = true
+          js.Dynamic.newInstance(NodeTls.TLSSocket)(stream, accepting)
+        }
+      def free(): Unit = ()
+
+/** A connection secured by a TLS socket of Node's, over another connection.
+  *
+  * Node's socket does its work in turns of the event loop, on a stream it reads what the peer sent from and writes what
+  * it has for the peer to. That stream is this class's: what Node writes to it is kept (`outbox`) until a future sends
+  * it underneath, and what a future read underneath is pushed into it. Nothing here runs of itself: as with the other
+  * platforms, everything that waits is done by whoever reads, writes or ends, who lets Node take its turns (`settle`),
+  * sends what Node then has (`flush`), and looks at what Node then says.
+  */
+private final class NodeSecured(under: Connection, client: Boolean, start: js.Dynamic => js.Dynamic)
+    extends SecureConnection:
+  private val receiving = Semaphore(1) // what is read from underneath is pushed in the order it came
+  private val writing = Semaphore(1) // a chunk goes out whole, after the one before
+  private val sending = Semaphore(1) // what Node has for the peer is sent in the order it was written
+
+  // What Node wrote for the peer, each with what tells Node it has gone.
+  private val outbox = mutable.Queue.empty[(Uint8Array, js.Function1[js.Any, Unit])]
+  // What the peer wrote, as Node gave it.
+  private val plain = mutable.Queue.empty[Chunk[Byte]]
+
+  private var secured = false // the handshake is done, and the peer accepted
+  private var ended = false // the peer ended its output, as TLS ends it
+  private var finished = false // our end of output has been written to the stream
+  private var failure: TlsException | Null = null
+  private var underEnded = false
+  private var outputEnded = false
+  private var released = false
+
+  private val stream: js.Dynamic = js.Dynamic.newInstance(NodeStreams.Duplex)(
+    js.Dynamic.literal(
+      "read" -> ((() => ()): js.Function0[Unit]),
+      "write" -> ((
+          (chunk: Uint8Array, _: js.Any, done: js.Function1[js.Any, Unit]) => outbox.enqueue((chunk, done))
+      ): js.Function3[Uint8Array, js.Any, js.Function1[js.Any, Unit], Unit]),
+      "final" -> (((done: js.Function1[js.Any, Unit]) => done(null)): js.Function1[js.Function1[js.Any, Unit], Unit])
+    )
+  )
+
+  private val socket: js.Dynamic =
+    try start(stream)
+    catch
+      case js.JavaScriptException(error) => throw new TlsException(Platform.describe(error.asInstanceOf[js.Dynamic]))
+
+  socket.on(
+    "error",
+    (
+        (error: js.Dynamic) =>
+          if failure == null then
+            failure = new TlsException(
+              if secured then s"TLS failed: ${Platform.describe(error)}"
+              else s"The handshake failed: ${Platform.describe(error)}"
+            )
+    ): js.Function1[js.Dynamic, Unit]
+  )
+  // A client's is the later of the two: it comes once the server's certificate has been accepted.
+  socket.on(if client then "secureConnect" else "secure", (() => secured = true): js.Function0[Unit])
+  socket.on("data", ((chunk: Uint8Array) => plain.enqueue(NodeBytes.chunk(chunk))): js.Function1[Uint8Array, Unit])
+  socket.on("end", (() => ended = true): js.Function0[Unit])
+  socket.on("finish", (() => finished = true): js.Function0[Unit])
+
+  private def usable(): Unit =
+    if released then throw new IOException("The connection has been released")
+    if failure != null then throw failure.nn
+
+  /** Lets Node take its turns, until it has taken in all that was pushed to its stream. */
+  private def settle(): Unit =
+    var more = true
+    while more do
+      js.await(
+        new js.Promise[Unit]((resolve, _) => js.Dynamic.global.setImmediate((() => resolve(())): js.Function0[Unit]))
+      )
+      more = stream.readableLength.asInstanceOf[Int] > 0
+
+  /** Sends what Node has for the peer: whether there was anything. */
+  private def flush()(using Async): Boolean =
+    val turn = sending.acquire()
+    try
+      var any = false
+      while outbox.nonEmpty do
+        val (bytes, done) = outbox.dequeue()
+        try under.write(NodeBytes.chunk(bytes))
+        catch
+          case failed: IOException =>
+            // Node is told, of this and of all it wrote since, or it would wait on them.
+            val error = new js.Error(String.valueOf(failed.getMessage))
+            done(error)
+            outbox.dequeueAll(_ => true).foreach(_._2(error))
+            throw failed
+        done(null)
+        any = true
+      any
+    finally turn.release()
+
+  /** Lets Node work and sends what comes of it, until it has nothing more to send. */
+  private def pump()(using Async): Unit =
+    while
+      settle()
+      flush()
+    do ()
+
+  private def pumpQuietly()(using Async): Unit =
+    try pump()
+    catch case _: IOException => ()
+
+  def handshake()(using Async): Unit =
+    try
+      while !secured do
+        pump()
+        if failure != null then throw failure.nn
+        if !secured then
+          val arrived = under.readOrNull()
+          if arrived == null then throw new TlsException("The peer closed the connection during the handshake")
+          stream.push(NodeBytes.buffer(arrived))
+      pump()
+    catch
+      case failed: TlsException =>
+        pumpQuietly()
+        throw failed
+
+  def readOrNull()(using Async): Chunk[Byte] | Null =
+    val turn = receiving.acquire()
+    try
+      var result: Chunk[Byte] | Null = null
+      var reading = true
+      while reading do
+        if released then throw new IOException("The connection has been released")
+        if plain.nonEmpty then
+          result = plain.dequeue()
+          reading = false
+        else if failure != null then throw failure.nn
+        else if ended then reading = false
+        else if underEnded then
+          // Node gives a stream that was cut as one that ended. It did not say the peer ended, having taken all the
+          // peer sent, so the peer did not.
+          throw new TlsException("The connection was closed without TLS's notice of the end: it may be cut short")
+        else
+          val arrived = under.readOrNull()
+          if arrived == null then underEnded = true else stream.push(NodeBytes.buffer(arrived))
+          pump()
+      result
+    catch
+      case failed: TlsException =>
+        pumpQuietly()
+        throw failed
+    finally turn.release()
+
+  def write(bytes: Chunk[Byte])(using Async): Unit =
+    if bytes.nonEmpty then
+      val turn = writing.acquire()
+      try
+        usable()
+        if outputEnded then throw new IOException("The connection's output has been ended")
+        var done = false
+        var error: js.Any = null
+        socket.write(
+          NodeBytes.buffer(bytes),
+          ((failed: js.Any) =>
+            done = true
+            error = failed
+          ): js.Function1[js.Any, Unit]
+        )
+        while !done && failure == null do pump()
+        if failure != null then throw failure.nn
+        if !js.isUndefined(error) && error != null then
+          throw new IOException(Platform.describe(error.asInstanceOf[js.Dynamic]))
+      finally turn.release()
+
+  /** Ends Node's output, and waits for the notice of it to have gone underneath. */
+  private def end()(using Async): Unit =
+    outputEnded = true
+    socket.end()
+    while !finished && failure == null do pump()
+
+  def endOfOutput()(using Async): Unit =
+    val turn = writing.acquire()
+    try
+      if released then throw new IOException("The connection has been released")
+      if !outputEnded then
+        if failure == null then end() else outputEnded = true
+        under.endOfOutput()
+    finally turn.release()
+
+  /** Ends the output, if that was not done, without waiting for the peer, and gives Node's socket back. */
+  def release()(using Async): Unit =
+    if !released then
+      try
+        // Its notice only: the connection underneath is its opener's to end.
+        if secured && !outputEnded && failure == null then
+          try end()
+          catch case _: IOException => () // a peer that has gone is not told
+      finally
+        released = true
+        socket.destroy()
+        stream.destroy()
+
+  def protocol: Option[String] =
+    val agreed = socket.alpnProtocol
+    if js.typeOf(agreed) == "string" && agreed.asInstanceOf[String].nonEmpty then Some(agreed.asInstanceOf[String])
+    else None
+
+  def version: String = String.valueOf(socket.getProtocol())
+
+  def cipher: String = String.valueOf(socket.getCipher().name)
+
+private object NodeSecured:
+
+  def resource(under: Connection, client: Boolean)(start: js.Dynamic => js.Dynamic): Resource[SecureConnection] =
+    Resource:
+      val secured = new NodeSecured(under, client, start)
+      Resource.onRelease(secured.release())
+      secured.handshake()
+      secured
