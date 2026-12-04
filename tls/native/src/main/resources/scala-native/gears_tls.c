@@ -8,10 +8,18 @@
 #include <openssl/opensslv.h>
 
 #if defined(LIBRESSL_VERSION_NUMBER) || defined(OPENSSL_IS_BORINGSSL) || defined(OPENSSL_IS_AWSLC)
-#error "gears-tls is built against OpenSSL itself, 3.0 or later: these headers are of another library's."
+#error "gears-tls is built against OpenSSL itself, 3 or 4: these headers are of another library's."
 #endif
 #if OPENSSL_VERSION_NUMBER < 0x30000000L
-#error "gears-tls is built against OpenSSL 3.0 or later: these headers are of an older one."
+#error "gears-tls is built against OpenSSL 3 or 4: these headers are of an older one."
+#endif
+// The two it is tested against. A later one may well do, and is to be tested before it is said to.
+#if OPENSSL_VERSION_MAJOR > 4
+#error "gears-tls is built against OpenSSL 3 or 4: these headers are of a later one, which it has not been tested with."
+#endif
+// A build that means one of the two says which (`tlsNativeOpenssl` in the build), and is not given the other.
+#if defined(GEARS_TLS_OPENSSL_MAJOR) && OPENSSL_VERSION_MAJOR != GEARS_TLS_OPENSSL_MAJOR
+#error "gears-tls was to be built against another major version of OpenSSL than these headers are of."
 #endif
 
 #include <openssl/err.h>
