@@ -23,6 +23,12 @@ private[tls] object Platform:
   /** Room for two of the largest packets the JDK makes, which is what one buffer of output wants at most. */
   inline val BufferSize = 36 * 1024
 
+  /** What the pool's buffers are made with: the JDK's own direct buffers, and not `platform`'s. Those may be memory of
+    * a shared arena, as a backend's often are, and before Java 22 the JDK's ciphers refuse to encrypt into such a
+    * buffer. A direct buffer is read into and written from by any backend with no copy all the same.
+    */
+  def allocator(platform: => Int => ByteBuffer): Int => ByteBuffer = ByteBuffer.allocateDirect
+
   def library: String =
     val provider = SSLContext.getDefault.getProvider
     s"${provider.getName} of Java ${Runtime.version}"
@@ -88,11 +94,19 @@ private[tls] object Platform:
 
     /** One wrap of `from` into what is being filled, which is made larger if it must be: how it went. */
     private def wrap(from: ByteBuffer) =
-      var result = engine.wrap(from, filling)
-      while result.getStatus == Status.BUFFER_OVERFLOW do
-        filling = larger(filling, filling.position + packet)
-        result = engine.wrap(from, filling)
-      result
+      val held = filling.position
+      try
+        var result = engine.wrap(from, filling)
+        while result.getStatus == Status.BUFFER_OVERFLOW do
+          filling = larger(filling, filling.position + packet)
+          result = engine.wrap(from, filling)
+        result
+      catch
+        case e: SSLException =>
+          // A wrap that fails part way leaves the buffer as it was working in it: back to what it held, so that the
+          // alert that follows is not behind bytes of nothing.
+          filling.limit(filling.capacity).position(held)
+          throw e
 
     /** What the engine has to say of its own, with no bytes of the application's: a handshake's messages, an alert. */
     private def wrapOwn(): Unit =

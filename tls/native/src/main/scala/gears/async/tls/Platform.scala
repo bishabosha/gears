@@ -71,6 +71,9 @@ private[tls] object Platform:
 
   private def failure(what: String): TlsException = new TlsException(s"$what: ${errors()}")
 
+  /** What the pool's buffers are made with: `platform`'s, as its backend takes them best. */
+  def allocator(platform: => Int => ByteBuffer): Int => ByteBuffer = platform
+
   def library: String = fromCString(gears_tls_library())
 
   /** The library the program runs with is the one the glue was compiled for, or a later one of the same series, which
