@@ -203,6 +203,7 @@ private final class NodeSecured(under: Connection, client: Boolean, start: js.Dy
         if !secured then
           if !under.readBuffer(pushing) then
             throw new TlsException("The peer closed the connection during the handshake")
+      settled()
       pump()
     catch
       case failed: TlsException =>
@@ -305,14 +306,23 @@ private final class NodeSecured(under: Connection, client: Boolean, start: js.Dy
         socket.destroy()
         stream.destroy()
 
-  def protocol: Option[String] =
+  // What the handshake settled, kept from then: Node's socket no longer says once it has closed, which it does of
+  // itself when both ends have ended.
+  private var agreedProtocol: Option[String] = None
+  private var agreedVersion = ""
+  private var agreedCipher = ""
+
+  private def settled(): Unit =
     val agreed = socket.alpnProtocol
-    if js.typeOf(agreed) == "string" && agreed.asInstanceOf[String].nonEmpty then Some(agreed.asInstanceOf[String])
-    else None
+    agreedProtocol =
+      if js.typeOf(agreed) == "string" && agreed.asInstanceOf[String].nonEmpty then Some(agreed.asInstanceOf[String])
+      else None
+    agreedVersion = String.valueOf(socket.getProtocol())
+    agreedCipher = String.valueOf(socket.getCipher().name)
 
-  def version: String = String.valueOf(socket.getProtocol())
-
-  def cipher: String = String.valueOf(socket.getCipher().name)
+  def protocol: Option[String] = agreedProtocol
+  def version: String = agreedVersion
+  def cipher: String = agreedCipher
 
 private object NodeSecured:
 

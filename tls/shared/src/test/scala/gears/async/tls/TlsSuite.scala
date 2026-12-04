@@ -123,6 +123,10 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
             connection.endOfOutput()
             assertEquals(new String(all(connection), StandardCharsets.UTF_8), "heard one two")
             assertEquals(connection.readOrNull(), null) // and again
+            // What the handshake settled is still said once both ends have ended.
+            assertEquals(connection.version, "TLSv1.3")
+            assert(connection.cipher.nonEmpty)
+            assertEquals(connection.protocol, None)
           }
           assertEquals(serving.await, "one two")
         }
