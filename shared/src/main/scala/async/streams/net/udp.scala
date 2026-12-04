@@ -9,16 +9,17 @@ import gears.async.streams.StreamApp
 /** Sockets of UDP: datagram sockets at IP addresses. */
 object udp:
 
-  /** A socket bound to `address`, port 0 for any, which receives from and sends to anyone: what a server is. Its two
+  /** A socket bound to `address`, port 0 for any, which receives from and sends to anyone: what a server is. Its
     * buffers are its own, made as the platform makes them (`support.buffers`), for packets of up to `maxPacketSize`
-    * bytes, and it is closed when it is released.
+    * bytes: one to receive into, and `senders` to send from, so that many futures can have a packet ready to go at
+    * once; one that sends beyond that waits for a buffer. It is closed when it is released.
     */
-  def bind(address: IpSocketAddress, maxPacketSize: Int = DatagramSocket.MaxPacketSize)(using
+  def bind(address: IpSocketAddress, maxPacketSize: Int = DatagramSocket.MaxPacketSize, senders: Int = 1)(using
       io: Io[IpDatagrams],
       support: StreamApp.IoSupport
   ): Resource[DatagramSocket[IpSocketAddress]] =
     Resource:
-      val own = DatagramSocket.pool(sockets = 1, maxPacketSize)
+      val own = DatagramSocket.pool(sockets = 1, maxPacketSize, senders)
       DatagramSocket
         .bound[IpSocketAddress, io.ops.BoundDatagram](own)(
           io.ops.bindDatagram(address, _),

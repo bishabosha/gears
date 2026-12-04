@@ -90,7 +90,7 @@ sealed trait DatagramClient[Address]:
   /** How many sockets it has buffers for, and so how many can be open at once: one made beyond that waits for another
     * to be released.
     */
-  final def sockets: Int = buffers.count / 2 // one buffer for each direction
+  final def sockets: Int = buffers.count / 2 // one to receive into, and one to send from
 
   /** A socket connected to `remote`, bound to `local` if given, else as the system chooses. It is closed when it is
     * released, and its buffers are another's to use.
@@ -103,11 +103,14 @@ private[net] object DatagramSocket:
   inline val MaxPacketSize = 65535
 
   /** A pool for `sockets` sockets at once, made as the platform makes buffers and freed with the resource the block is
-    * of: two buffers a socket, each a packet's size.
+    * of: for each socket a buffer to receive into, and `senders` to send from, each a packet's size.
     */
-  def pool(sockets: Int, maxPacketSize: Int)(using support: StreamApp.IoSupport)(using Resource.Owner, Async): Buffers =
+  def pool(sockets: Int, maxPacketSize: Int, senders: Int = 1)(using
+      support: StreamApp.IoSupport
+  )(using Resource.Owner, Async): Buffers =
     require(sockets > 0, s"A pool has room for a socket: $sockets")
-    Buffers(maxPacketSize, 2 * sockets)(support.buffers.acquire())
+    require(senders > 0, s"A socket has room for a sender: $senders")
+    Buffers(maxPacketSize, sockets * (1 + senders))(support.buffers.acquire())
 
   /** A client whose sockets are made by `connecting`: what differs between one kind of datagram socket and another. */
   def client[Address](sockets: Int, maxPacketSize: Int)(using
@@ -121,20 +124,23 @@ private[net] object DatagramSocket:
       def connect(remote: Address, local: Address | Null): Resource[ConnectedDatagramSocket[Address]] =
         connecting(shared, remote, local)
 
-  /** What both kinds of socket are made of: the socket, opened by `open` and closed by `close`, and two of a pool's
-    * buffers, one for each direction, held for as long as it is open.
+  /** What both kinds of socket are made of: the socket, opened by `open` and closed by `close`, and one of a pool's
+    * buffers, which packets are received into, held for as long as it is open. A packet is sent from another of the
+    * pool's, borrowed for that send alone: sends from several futures then take their turns in the backend, which
+    * queues a datagram socket's callers, and need none of the socket's own before that.
     */
-  private final class Parts[H](val socket: H, val incoming: ByteBuffer, val outgoing: ByteBuffer):
+  private final class Parts[H](val socket: H, val incoming: ByteBuffer, buffers: Buffers):
     val receiving = Semaphore(1) // `incoming` and the receive op are one receiver's at a time
-    val sending = Semaphore(1) // `outgoing` is one sender's at a time
 
-    /** `bytes` in `outgoing`, ready to send. */
-    def load(bytes: Chunk[Byte]): Unit =
-      if bytes.size > outgoing.capacity() then
-        throw new IllegalArgumentException(s"A packet of ${bytes.size} bytes is more than ${outgoing.capacity()}")
-      outgoing.clear()
-      ByteChunk.copyToBuffer(bytes, outgoing)
-      outgoing.flip()
+    /** Sends `bytes` as `send` sends a buffer: one of the pool's, holding them, for as long as that takes. */
+    inline def sending(bytes: Chunk[Byte])(inline send: ByteBuffer => Unit)(using Async): Unit =
+      if bytes.size > buffers.bufferSize then
+        throw new IllegalArgumentException(s"A packet of ${bytes.size} bytes is more than ${buffers.bufferSize}")
+      buffers.lend { outgoing =>
+        ByteChunk.copyToBuffer(bytes, outgoing)
+        outgoing.flip()
+        send(outgoing)
+      }
 
     /** What a receive left in `incoming`, copied: the buffer is for the next packet. */
     def received(): Chunk[Byte] = if incoming.hasRemaining() then ByteChunk.fromBuffer(incoming) else Chunk.empty
@@ -145,7 +151,7 @@ private[net] object DatagramSocket:
       open: Slot[H] => io.Op,
       close: H => io.Op
   )(using Resource.Owner, Async): Parts[H] =
-    // The socket first, so that it is closed after the buffers are given back, whatever becomes of the rest.
+    // The socket first, so that it is closed after the buffer is given back, whatever becomes of the rest.
     val socket = Resource
       .bracket {
         val slot = Slot[H]()
@@ -153,7 +159,7 @@ private[net] object DatagramSocket:
         slot.clear()
       }(h => io.perform(close(h)))
       .acquire()
-    Parts(socket, buffers.borrowed.acquire(), buffers.borrowed.acquire())
+    Parts(socket, buffers.borrowed.acquire(), buffers)
 
   /** A bound socket, of the ops that differ between one kind of datagram socket and another. */
   def bound[Address <: AnyRef, H <: AnyRef](using
@@ -178,11 +184,7 @@ private[net] object DatagramSocket:
           Datagram(sender.clear(), its.received())
         finally turn.release()
       def send(datagram: Datagram[Address])(using Async): Unit =
-        val turn = its.sending.acquire()
-        try
-          its.load(datagram.bytes)
-          io.perform(sendOp(its.socket, its.outgoing, datagram.remote)) // an op for each destination
-        finally turn.release()
+        its.sending(datagram.bytes)(buf => io.perform(sendOp(its.socket, buf, datagram.remote))) // an op each
 
   /** A connected socket, of the ops that differ between one kind of datagram socket and another. */
   def connected[Address, H <: AnyRef](using
@@ -197,7 +199,6 @@ private[net] object DatagramSocket:
   ): Resource[ConnectedDatagramSocket[Address]] = Resource:
     val its = parts(buffers)(open, close)
     val receiveNext = receiveOp(its.socket, its.incoming)
-    val sendNext = sendOp(its.socket, its.outgoing)
     new ConnectedDatagramSocket[Address]:
       val address: Address = local(its.socket)
       val peer: Address = remote(its.socket)
@@ -209,8 +210,4 @@ private[net] object DatagramSocket:
           its.received()
         finally turn.release()
       def send(bytes: Chunk[Byte])(using Async): Unit =
-        val turn = its.sending.acquire()
-        try
-          its.load(bytes)
-          io.perform(sendNext)
-        finally turn.release()
+        its.sending(bytes)(buf => io.perform(sendOp(its.socket, buf))) // an op for each packet
