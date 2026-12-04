@@ -36,12 +36,12 @@ object unix:
     client(connections = 1, bufferSize).acquire().connect(address).acquire()
 
   /** A datagram socket bound to the socket file at `address`, as `udp.bind` is to an IP address. */
-  def bindDatagram(address: UnixAddress, maxPacketSize: Int = DatagramSocket.MaxPacketSize)(using
+  def bindDatagram(address: UnixAddress, maxPacketSize: Int = DatagramSocket.MaxPacketSize, senders: Int = 1)(using
       io: Io[UnixDatagrams],
       support: StreamApp.IoSupport
   ): Resource[DatagramSocket[UnixAddress]] =
     Resource:
-      val own = DatagramSocket.pool(sockets = 1, maxPacketSize)
+      val own = DatagramSocket.pool(sockets = 1, maxPacketSize, senders)
       DatagramSocket
         .bound[UnixAddress, io.ops.UnixBoundDatagram](own)(
           io.ops.bindDatagram(address, _),
