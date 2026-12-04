@@ -117,6 +117,15 @@ private[async] object BufferBytes:
       source.get(values)
       values
 
+  /** Takes `count` bytes from `source` at its position, which they advance, into `into` at `at`. */
+  def get(source: ByteBuffer, into: Array[Byte], at: Int, count: Int): Unit =
+    if source.hasArrayBuffer() then
+      if count > source.remaining() then throw new java.nio.BufferUnderflowException
+      val position = source.position()
+      copyInto(source.arrayBuffer(), source.arrayBufferOffset() + position, count, into, at)
+      source.position(position + count)
+    else source.get(into, at, count): Unit
+
   /** Copies `size` bytes of `values`, from `offset`, into `chunk` at `at`. */
   def put(values: Array[Byte], offset: Int, size: Int, chunk: Uint8Array, at: Int): Unit =
     val end = offset + size
