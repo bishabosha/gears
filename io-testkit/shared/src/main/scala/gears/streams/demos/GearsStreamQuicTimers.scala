@@ -133,7 +133,8 @@ object GearsStreamQuicTimers {
       io: Io[IpDatagrams]
   ): Stream[Long] =
     socket.receives
-      .groupBy(packet => id(packet.bytes), buffer = 2 * Window)
+      // No more connections than can be run: a packet for one beyond that is dropped, as an endpoint refuses it.
+      .groupBy(packet => id(packet.bytes), buffer = 2 * Window, maxGroups = limit)
       .map { (id, packets) =>
         // A group is run once, so what is made for it here is that run's own.
         val connection = new Connection(socket, id, counts)
@@ -167,6 +168,7 @@ object GearsStreamQuicTimers {
   )(using io: Io[IpDatagrams]) {
     private var next = 0
     private var acknowledged = -1
+    private var waiting = false // the window is full: the next packet goes when an acknowledgement opens it
 
     /** When the next packet is to go: now, to begin with. */
     val pace: Alarm = Alarm(System.nanoTime())
@@ -179,15 +181,21 @@ object GearsStreamQuicTimers {
       case Turn.Acknowledged(largest) =>
         acknowledged = math.max(acknowledged, largest)
         silence.moveTo(System.nanoTime() + Silence.toNanos)
+        if waiting && next - acknowledged <= Window then { // the window has opened: send now
+          waiting = false
+          pace.moveTo(System.nanoTime())
+        }
         acknowledged < packets - 1
       case Turn.Send =>
-        if next < packets then {
-          if next - acknowledged <= Window then { // else the window is full: it is asked again in a while
-            socket.send(encode(id, next))
-            next += 1
-          }
+        if next < packets && next - acknowledged <= Window then {
+          socket.send(encode(id, next))
+          next += 1
           pace.moveTo(System.nanoTime() + interval.toNanos)
-        } else pace.moveTo(System.nanoTime() + 1.hour.toNanos) // all sent: nothing more to pace
+        } else {
+          // All sent, or the window is full: nothing to pace until an acknowledgement says otherwise.
+          waiting = next < packets
+          pace.moveTo(System.nanoTime() + 1.hour.toNanos)
+        }
         true
       case Turn.Silent =>
         throw new IllegalStateException(s"quic-timers: connection $id: no acknowledgement for $Silence")

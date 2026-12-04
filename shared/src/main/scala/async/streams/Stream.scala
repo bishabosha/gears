@@ -11,10 +11,10 @@ import gears.async.GearsCancellationException
 import gears.async.ReadableChannel
 import gears.async.Semaphore
 import gears.async.SyncChannel
-import gears.async.withTimeout
 
 import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -298,48 +298,58 @@ sealed trait Stream[+A]:
     * that, wanting no more (`take`, `takeWhile`), is forgotten, with what it had not yet taken: the next element of its
     * key begins a new group.
     *
+    * There are at most `maxGroups` groups at once: an element whose key would begin one beyond that is dropped, for a
+    * stream whose elements may be refused, as a packet is for a connection its endpoint has no room for. With the
+    * groups run `maxGroups` at once (`parJoin`), a new group is then never kept waiting for a runner, which would hold
+    * every group back.
+    *
     * An element is kept past its emit, so it is not one that needs what was acquired for it upstream.
     */
-  def groupBy[K](key: A => K, buffer: Int = 16): Stream[(K, Stream[A])] = new Stream[(K, Stream[A])] {
-    require(buffer > 0, s"A group has room for an element: $buffer")
-    protected def run(downstream: Sink[(K, Stream[A])])(using Async, Scope): Unit =
-      val groups = new java.util.HashMap[K, Stream.Group[A]]() // under its own lock
-      var ended = false
-      try
-        Stream.this.run(Sink.emitter { x =>
-          val k = key(x)
-          var sent = false
-          while !sent do
-            var fresh = false
-            val group = groups.synchronized {
-              val known = groups.get(k)
-              if known != null then known
+  def groupBy[K](key: A => K, buffer: Int = 16, maxGroups: Int = Int.MaxValue): Stream[(K, Stream[A])] =
+    new Stream[(K, Stream[A])] {
+      require(buffer > 0, s"A group has room for an element: $buffer")
+      require(maxGroups > 0, s"There is room for a group: $maxGroups")
+      protected def run(downstream: Sink[(K, Stream[A])])(using Async, Scope): Unit =
+        val groups = new java.util.HashMap[K, Stream.Group[A]]() // under its own lock
+        var ended = false
+        try
+          Stream.this.run(Sink.emitter { x =>
+            val k = key(x)
+            var sent = false
+            while !sent do
+              var fresh = false
+              val group = groups.synchronized {
+                val known = groups.get(k)
+                if known != null then known
+                else if groups.size() >= maxGroups then null // no room for another: the element is dropped
+                else
+                  fresh = true
+                  val made =
+                    Stream.Group[A](BufferedChannel(buffer), g => groups.synchronized { groups.remove(k, g); () })
+                  groups.put(k, made)
+                  made
+              }
+              if group == null then sent = true
               else
-                fresh = true
-                val made =
-                  Stream.Group[A](BufferedChannel(buffer), g => groups.synchronized { groups.remove(k, g); () })
-                groups.put(k, made)
-                made
-            }
-            try
-              group.channel.send(x) // waits while the group has `buffer` waiting
-              sent = true
-            catch case _: ChannelClosedException => () // it ended as this came: the element begins the next
-            if fresh && sent then downstream(k -> group.stream)
-        })
-        ended = true
-      finally
-        val all = groups.synchronized {
-          val left = groups.values().toArray(new Array[Stream.Group[A]](0))
-          groups.clear()
-          left
-        }
-        for group <- all do
-          if ended then
-            try group.channel.send(Stream.End)
-            catch case _: ChannelClosedException => ()
-          else group.channel.close() // failed or stopped: the groups' runners are being stopped too
-  }
+                try
+                  group.channel.send(x) // waits while the group has `buffer` waiting
+                  sent = true
+                catch case _: ChannelClosedException => () // it ended as this came: the element begins the next
+                if fresh && sent then downstream(k -> group.stream)
+          })
+          ended = true
+        finally
+          val all = groups.synchronized {
+            val left = groups.values().toArray(new Array[Stream.Group[A]](0))
+            groups.clear()
+            left
+          }
+          for group <- all do
+            if ended then
+              try group.channel.send(Stream.End)
+              catch case _: ChannelClosedException => ()
+            else group.channel.close() // failed or stopped: the groups' runners are being stopped too
+    }
 
   /** Performs `f` on each element and emits nothing, for an `f` that may suspend, to read, write or wait: it is
     * performed on upstream's `Async`, one element at a time, and upstream waits while it is. `parEvalSink` is this for
@@ -389,10 +399,11 @@ sealed trait Stream[+A]:
     * for it is released, and the stream fails with a `TimeoutException`. The time is the whole run's, downstream's
     * taking of the elements with it.
     */
-  def timeout(limit: FiniteDuration)(using ops: AsyncOperations): Stream[A] = new Stream[A] {
-    protected def run(downstream: Sink[A])(using async: Async, scope: Scope): Unit =
-      withTimeout(limit)(Stream.this.run(downstream)(using summon[Async], scope))
-  }
+  def timeout(limit: FiniteDuration)(using ops: AsyncOperations): Stream[A] =
+    // A wait beside the stream, whose end fails it, and which is stopped when the stream has ended.
+    concurrently(
+      Stream.sleep(limit) ++ Stream.evalSink(throw new TimeoutException(s"The stream took more than $limit"))
+    )
 
   /** This stream, and if it fails, the stream `handler` makes of the failure after it. Only this stream's own failures
     * are handled: one thrown by downstream as it takes an element is downstream's, and neither a cancellation nor a
