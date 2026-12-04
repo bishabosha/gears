@@ -61,8 +61,8 @@ object Tls:
     * out.
     *
     * Its connections encrypt and decrypt in buffers that are the client's, made as the platform makes them for its
-    * backend (`support.buffers`) and freed when it is released: `connections` of them can be secured at once, and one
-    * secured beyond that waits for another to be released.
+    * backend (`support.buffers`, or on the JVM its direct buffers) and freed when it is released: `connections` of them
+    * can be secured at once, and one secured beyond that waits for another to be released.
     */
   def client(context: TlsContext = TlsContext.system, protocols: Seq[String] = Nil, connections: Int = 32)(using
       support: StreamApp.IoSupport
@@ -95,7 +95,10 @@ object Tls:
   )(using support: StreamApp.IoSupport, owner: Resource.Owner, async: gears.async.Async): Buffers | Null =
     require(connections > 0, s"A client or a server secures connections: $connections")
     if Platform.BuffersEach == 0 then null
-    else new Buffers(Platform.BufferSize, connections * Platform.BuffersEach)(support.buffers.acquire())
+    else
+      new Buffers(Platform.BufferSize, connections * Platform.BuffersEach)(
+        Platform.allocator(support.buffers.acquire())
+      )
 
   /** The TLS library in use, as it describes itself. */
   def library: String = Platform.library
