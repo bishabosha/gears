@@ -238,6 +238,32 @@ lazy val ioPollerDemos =
     )
     .dependsOn(ioPoller, ioTestkit)
 
+// TLS written in shared code, over what each platform has of its own: so far the certificates it trusts
+// (`TrustStore.system`), and a reader of certificates. On macOS a native program that uses it links the Security
+// framework, which is where the system's certificates are asked for: `tlsNativeLinking` is the setting for that, for
+// this project and for any that links it into a program.
+lazy val tlsNativeLinking = nativeConfig ~= { config =>
+  val frameworks =
+    if (sys.props.getOrElse("os.name", "").startsWith("Mac"))
+      Seq("-framework", "Security", "-framework", "CoreFoundation")
+    else Nil
+  config.withMultithreading(true).withLinkingOptions(config.linkingOptions ++ frameworks)
+}
+
+lazy val tls =
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+    .crossType(CrossType.Full)
+    .in(file("tls"))
+    .settings(
+      name := "gears-tls",
+      publish / skip := true,
+      libraryDependencies += munit % Test,
+      testFrameworks += MUnitFramework
+    )
+    .jvmSettings(scalacOptions += "-release:21")
+    .nativeSettings(tlsNativeLinking)
+    .jsSettings(jsWasmSettings)
+
 // The bench: scenarios over every capability (`io-bench/shared`), run over this branch's backends, the JVM's
 // (`ioCapBenchJVM/run`) and the native one (`ioCapBenchNative/nativeLink`), and by `io-bench/compare` over another branch's too.
 // With `SCALA_NATIVE_NIGHTLY=1` the native one is linked with a Scala Native nightly (see project/plugins.sbt).
