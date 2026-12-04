@@ -9,10 +9,7 @@ object ByteChunk:
   def wrap(values: Array[Byte]): Chunk[Byte] = new Chunk.Bytes(values, 0, values.length)
 
   /** A chunk of the bytes between `source`'s position and its limit, copied, which leaves it at its limit. */
-  def fromBuffer(source: ByteBuffer): Chunk[Byte] =
-    val values = new Array[Byte](source.remaining())
-    source.get(values)
-    wrap(values)
+  def fromBuffer(source: ByteBuffer): Chunk[Byte] = wrap(BufferBytes.take(source))
 
   /** Puts `bytes` into `dest` at its position, which must have room for them (`remaining`): from whatever arrays the
     * chunk is made of, straight into the buffer.
