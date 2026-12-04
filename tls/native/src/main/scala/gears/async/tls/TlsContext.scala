@@ -1,0 +1,31 @@
+package gears.async.tls
+
+/** What a TLS client or server is set up with: which certificates it trusts, and who it is. On Scala Native that is PEM
+  * text, as OpenSSL reads it.
+  */
+final class TlsContext private (
+    private[tls] val trusted: Option[String],
+    private[tls] val identity: Option[(String, String)]
+):
+  // The key is not for a log.
+  override def toString: String =
+    s"TlsContext(${if trusted.isEmpty then "system" else "certificates"}${
+        if identity.isEmpty then "" else ", identity"
+      })"
+
+object TlsContext:
+
+  /** OpenSSL's default: a client that trusts the certificates in the file and directory OpenSSL was built to look in,
+    * or those `SSL_CERT_FILE` and `SSL_CERT_DIR` name. That is the system's own on a Linux distribution, and on macOS a
+    * file kept by whoever installed OpenSSL, not the keychains.
+    */
+  val system: TlsContext = new TlsContext(None, None)
+
+  /** A client that trusts the certificates in `pem`, and no others: a bundle of authorities, or one server's own. */
+  def trusting(pem: String): TlsContext = new TlsContext(Some(pem), None)
+
+  /** A server that is `certificateChain`, its certificate followed by the chain from it to a root, with the
+    * certificate's unencrypted private key, each as PEM text.
+    */
+  def identity(certificateChain: String, privateKey: String): TlsContext =
+    new TlsContext(None, Some((certificateChain, privateKey)))
