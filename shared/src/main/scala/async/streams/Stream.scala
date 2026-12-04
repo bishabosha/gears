@@ -14,7 +14,7 @@ import gears.async.SyncChannel
 import gears.async.withTimeout
 
 import java.util.concurrent.CancellationException
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -250,6 +250,14 @@ sealed trait Stream[+A]:
     * two. For a stream that should end with this one, whatever `that` is doing, there is `concurrently`.
     */
   def merge[B >: A](that: Stream[B]): Stream[B] = Stream[Stream[B]](this, that).parJoin(2)
+
+  /** This stream again and again, each time it ends, for ever: each time is a run of its own, which acquires and
+    * releases what the stream does. It ends only by failing, or by being stopped from downstream (`take`).
+    */
+  def repeat: Stream[A] = new Stream[A] {
+    protected def run(downstream: Sink[A])(using Async, Scope): Unit =
+      while true do Stream.this.run(downstream)
+  }
 
   /** This stream as `pipe` makes of it: `s.through(p)` is `p(s)`, written in the order the elements take. */
   def through[B](pipe: Stream[A] => Stream[B]): Stream[B] = pipe(this)
@@ -617,7 +625,9 @@ object Stream:
     def raceJoin(parallelism: Int): Stream[A] = new Stream[A] {
       protected def run(downstream: Sink[A])(using Async, Scope): Unit = Async.group { spawn ?=>
         val permits = Semaphore(parallelism)
-        val begun = ConcurrentLinkedQueue[Racer]()
+        // A map, as a set: racers that end at once each take themselves out, which a `ConcurrentLinkedQueue` does not
+        // stand on Scala Native, where two removes at once can spin for ever.
+        val begun = ConcurrentHashMap[Racer, Racer]()
         val winner = AtomicReference[Racer | Null](null)
         val upstream = AtomicReference[Future[Unit] | Null](null)
         // How the stream ends: as the winner does, or as the first to fail before there is one, or with nothing
@@ -630,7 +640,7 @@ object Stream:
             if won then
               val source = upstream.get()
               if source != null then source.cancel()
-              begun.forEach(other => if other ne racer then other.cancel())
+              begun.values().forEach(other => if other ne racer then other.cancel())
             won
           }
 
@@ -645,7 +655,7 @@ object Stream:
                     throw new GearsCancellationException("Another stream has emitted")
                   scope.lease() // the stream outlives this emit: what it needs is kept until it has ended
                   val racer = Racer()
-                  begun.add(racer)
+                  begun.put(racer, racer)
                   racer.future = Future { worker ?=>
                     try
                       try

@@ -923,4 +923,14 @@ class StreamBehavior extends munit.FunSuite {
       release.complete(Success(()))
       assertEquals(running.await, (1 to 20).toList)
   }
+
+  test("repeat runs a stream again each time it ends, acquiring and releasing what it does each time") {
+    Async.fromSync:
+      var log = Vector.empty[String]
+      var runs = 0
+      val held = Stream.resource(Resource.bracket { runs += 1; log :+= s"open $runs"; runs }(n => log :+= s"close $n"))
+      val out = held.flatMap(n => of(n, n * 10)).repeat.take(5).runToList
+      assertEquals(out, List(1, 10, 2, 20, 3))
+      assertEquals(log, Vector("open 1", "close 1", "open 2", "close 2", "open 3", "close 3"))
+  }
 }

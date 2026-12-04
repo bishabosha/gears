@@ -98,6 +98,11 @@ class NodeFileSuite extends FileContract with NodeSuite {
   val backend: Backend { type Interface <: RegularFiles } = NodeBackend
 }
 
+/** The streams' regular files, over Node. */
+class NodeStreamFileSuite extends StreamFileContract with NodeSuite {
+  val backend: Backend { type Interface <: RegularFiles } = NodeBackend
+}
+
 class NodeResolveSuite extends ResolveContract with NodeSuite {
   val backend: Backend { type Interface <: Resolving } = NodeBackend
 
@@ -127,6 +132,11 @@ class NodeSimpleIOResolveSuite extends SimpleIOResolveChecks with NodeSuite {
 class NodeFifoSuite extends FifoContract with NodeSuite {
   val backend: Backend { type Interface <: Fifos } = NodeBackend
 
+}
+
+/** The streams' FIFO ends, over Node. */
+class NodeStreamFifoSuite extends StreamFifoContract with NodeSuite {
+  val backend: Backend { type Interface <: Fifos } = NodeBackend
 }
 
 class NodeFifoFileSuite extends FifoFileContract with NodeSuite {
