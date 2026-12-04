@@ -240,20 +240,31 @@ lazy val ioPollerDemos =
     )
     .dependsOn(ioPoller, ioTestkit)
 
-// TLS written in shared code, over what each platform has of its own: so far the certificates it trusts
-// (`TrustStore.system`), and a reader of certificates. On macOS a native program that uses it links the Security
-// framework, which is where the system's certificates are asked for: `tlsNativeLinking` is the setting for that, for
-// this project and for any that links it into a program.
+// TLS for the streams' connections (`gears.async.tls`): a connection secured is a connection, over the one it was made
+// of, so it needs no backend. The TLS itself is a library's, bound per platform: on Scala Native, the only platform so
+// far, OpenSSL 3, through C of its own (`gears_tls.c`) that is compiled against the headers installed where the program
+// is linked. Where those are is the machine's: the compiler's own search path on a Linux distribution, and otherwise
+// under `OPENSSL_ROOT`, or where Homebrew keeps OpenSSL. `tlsNativeLinking` is the setting for that, for this project
+// and for any that links it into a program.
+lazy val opensslRoot: Option[File] =
+  sys.env
+    .get("OPENSSL_ROOT")
+    .map(file)
+    .orElse(
+      Seq("/opt/homebrew/opt/openssl@3", "/usr/local/opt/openssl@3")
+        .map(file)
+        .find(root => (root / "include" / "openssl" / "ssl.h").exists)
+    )
+
 lazy val tlsNativeLinking = nativeConfig ~= { config =>
-  val frameworks =
-    if (sys.props.getOrElse("os.name", "").startsWith("Mac"))
-      Seq("-framework", "Security", "-framework", "CoreFoundation")
-    else Nil
-  config.withMultithreading(true).withLinkingOptions(config.linkingOptions ++ frameworks)
+  config
+    .withMultithreading(true)
+    .withCompileOptions(config.compileOptions ++ opensslRoot.map(root => s"-I${root / "include"}"))
+    .withLinkingOptions(config.linkingOptions ++ opensslRoot.map(root => s"-L${root / "lib"}"))
 }
 
 lazy val tls =
-  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+  crossProject(NativePlatform)
     .crossType(CrossType.Full)
     .in(file("tls"))
     .settings(
@@ -262,9 +273,9 @@ lazy val tls =
       libraryDependencies += munit % Test,
       testFrameworks += MUnitFramework
     )
-    .jvmSettings(scalacOptions += "-release:21")
     .nativeSettings(tlsNativeLinking)
-    .jsSettings(jsWasmSettings)
+    // Tested in memory, and over real sockets: the system's event poller, and the testkit's buffers.
+    .dependsOn(root, ioPoller % Test, ioTestkit % Test)
 
 // The bench: scenarios over every capability (`io-bench/shared`), run over this branch's backends, the JVM's
 // (`ioCapBenchJVM/run`) and the native one (`ioCapBenchNative/nativeLink`), and by `io-bench/compare` over another branch's too.
