@@ -63,6 +63,10 @@ class NioFileSuite extends FileContract {
   val backend: Backend { type Interface <: RegularFiles } = NioBackend
 }
 
+class NioStreamFileSuite extends StreamFileContract {
+  val backend: Backend { type Interface <: RegularFiles } = NioBackend
+}
+
 class NioResolveSuite extends ResolveContract {
   val backend: Backend { type Interface <: Resolving } = NioBackend
   override protected def namedScopedAddresses: List[(String, IpAddress)] = poller.ScopedNames.addresses
