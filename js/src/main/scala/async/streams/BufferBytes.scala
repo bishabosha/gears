@@ -83,18 +83,23 @@ private[async] object BufferBytes:
       i -= 1
     value
 
-  /** `count` bytes of `memory`, from `offset`, as an array. */
-  def take(memory: ArrayBuffer, offset: Int, count: Int): Array[Byte] =
-    val values = new Array[Byte](count)
+  /** Copies `count` bytes of `memory`, from `offset`, into `into` at `at`. */
+  def copyInto(memory: ArrayBuffer, offset: Int, count: Int, into: Array[Byte], at: Int): Unit =
+    if at < 0 || count < 0 || at + count > into.length then throw new IndexOutOfBoundsException
     val pairs = BufferBytesGlue.pairs(memory, offset, count)
     val half = count >> 1
     var i = 0
     while i < half do
       val pair = pairs.charAt(i).toInt
-      values(2 * i) = pair.toByte
-      values(2 * i + 1) = (pair >>> 8).toByte
+      into(at + 2 * i) = pair.toByte
+      into(at + 2 * i + 1) = (pair >>> 8).toByte
       i += 1
-    if (count & 1) != 0 then values(count - 1) = BufferBytesGlue.byteAt(memory, offset + count - 1).toByte
+    if (count & 1) != 0 then into(at + count - 1) = BufferBytesGlue.byteAt(memory, offset + count - 1).toByte
+
+  /** `count` bytes of `memory`, from `offset`, as an array. */
+  def take(memory: ArrayBuffer, offset: Int, count: Int): Array[Byte] =
+    val values = new Array[Byte](count)
+    copyInto(memory, offset, count, values, 0)
     values
 
   /** The bytes of a chunk of JavaScript's, as an array. */
