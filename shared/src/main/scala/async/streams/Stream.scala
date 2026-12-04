@@ -249,7 +249,7 @@ sealed trait Stream[+A]:
     * time. It ends when both have ended, and fails at once if either fails, the other being stopped: `parJoin`, of the
     * two. For a stream that should end with this one, whatever `that` is doing, there is `concurrently`.
     */
-  def merge[B >: A](that: Stream[B]): Stream[B] = Stream[Stream[B]](this, that).parJoin(2)
+  def merge[B >: A](that: Stream[B]): Stream[B] = Stream.merge(this, that)
 
   /** This stream again and again, each time it ends, for ever: each time is a run of its own, which acquires and
     * releases what the stream does. It ends only by failing, or by being stopped from downstream (`take`).
@@ -579,6 +579,13 @@ object Stream:
         ops.sleep(math.max(1L, (wait + 999_999) / 1_000_000)) // not before it is due
         downstream(tick)
   }
+
+  /** These streams at once, each run in a future of its own from the start: their elements as they come, one at a time,
+    * until every one of them has ended. If one fails the stream fails at once, and the others are stopped. Their
+    * elements may be of different types: the stream's are of any of them.
+    */
+  def merge[A](streams: Stream[A]*): Stream[A] =
+    if streams.isEmpty then empty else Stream[Stream[A]](streams*).parJoin(streams.length)
 
   /** The stream of this one element. */
   def of[A](a: A): Stream[A] = new Stream[A] {
