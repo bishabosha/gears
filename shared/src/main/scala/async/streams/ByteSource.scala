@@ -19,6 +19,21 @@ trait ByteSource:
     */
   def readOrNull()(using Async): Chunk[Byte] | Null
 
+  /** Lends what came next to `f`, in a buffer, between its position and its limit, and says whether there was anything:
+    * `false` at the end, when `f` is not called. As `readOrNull` otherwise, of which it is the read that copies
+    * nothing: where the source reads into a buffer of its own, as a connection does, that buffer is what `f` is lent.
+    *
+    * The buffer is `f`'s for as long as `f` runs, and no longer: the next read is into it. `f` takes what it wants of
+    * it, and what it leaves is passed over. Nothing holds `f` to that, which is why this is gears' own, for what is
+    * layered on a source within it, as TLS is.
+    */
+  private[async] def readBuffer(f: ByteBuffer => Unit)(using Async): Boolean =
+    val chunk = readOrNull()
+    if chunk == null then false
+    else
+      f(ByteBuffer.wrap(chunk.toArray))
+      true
+
   /** `readOrNull`, with `None` for the end. */
   final def read()(using Async): Option[Chunk[Byte]] = Option(readOrNull())
 
@@ -36,6 +51,13 @@ trait ByteSink:
     * write after it fails with an `IOException`, since nothing can follow half a chunk.
     */
   def write(bytes: Chunk[Byte])(using Async): Unit
+
+  /** Writes the bytes of `src` between its position and its limit, all of them, which leaves it at its limit: as
+    * `write` otherwise, of which it is the write that copies nothing where the sink writes from buffers, as a
+    * connection does, and `src` is one its platform writes from as it is (`StreamApp.IoSupport.buffers`). The buffer is
+    * the sink's until this returns.
+    */
+  private[async] def writeBuffer(src: ByteBuffer)(using Async): Unit = write(ByteChunk.fromBuffer(src))
 
   /** Writes a stream's chunks, in order, and emits nothing: `write` for a stream, which fails as a write does. The
     * output is not ended when the stream is.
@@ -73,6 +95,22 @@ object ByteSource:
               null
         finally turn.release()
 
+      override private[async] def readBuffer(f: ByteBuffer => Unit)(using Async): Boolean =
+        val turn = reading.acquire()
+        try
+          if atEnd then false
+          else
+            buf.clear()
+            io.perform(readOp)
+            buf.flip()
+            if buf.hasRemaining then
+              f(buf)
+              true
+            else
+              atEnd = endsOnce
+              false
+        finally turn.release()
+
 object ByteSink:
 
   /** A sink whose writers' turns something else can take too: what ends the output after the write under way. */
@@ -90,6 +128,10 @@ object ByteSink:
     val writing = Semaphore(1) // the op and its buffer are one writer's at a time: whoever holds the turn
     var broken: IOException | Null = null // under `writing`: a write did not finish, so nothing can follow it
     var done = false // under `writing`
+    // The op that writes from a buffer of a caller's, kept for as long as the caller writes from the same one, as one
+    // that writes from a buffer of its own does: under `writing`.
+    var lentFrom: ByteBuffer | Null = null
+    var lentOp: (io.ops.Op & gears.async.io.Repeatable) | Null = null
     new Turns:
       def write(bytes: Chunk[Byte])(using Async): Unit =
         val turn = writing.acquire()
@@ -108,6 +150,24 @@ object ByteSink:
           catch
             case e: Throwable =>
               // Some of the chunk may have gone and some not.
+              broken = e match
+                case io: IOException => io
+                case other           => new IOException("An earlier write did not finish", other)
+              throw e
+        finally turn.release()
+
+      override private[async] def writeBuffer(src: ByteBuffer)(using Async): Unit =
+        val turn = writing.acquire()
+        try
+          val failed = broken
+          if failed != null then throw failed
+          if lentFrom ne src then
+            lentOp = io.ops.write(handle, src)
+            lentFrom = src
+          val op = lentOp.nn
+          try while src.hasRemaining() do io.perform(op)
+          catch
+            case e: Throwable =>
               broken = e match
                 case io: IOException => io
                 case other           => new IOException("An earlier write did not finish", other)
