@@ -4,12 +4,13 @@ What is open after the TLS module and the buffer work, in the order it is best d
 
 ## Next
 
-1. **Cross-platform TLS test.** A JVM client against a Native server, and Node against both, over loopback. Each
-   engine has only talked to itself and to public servers.
-2. **HTTP/1 building blocks in streams.** A buffered reader (a line, exactly N bytes), a bounded sub-stream for
-   bodies, and a flushing writer.
-3. **Decide the OpenSSL version range on Native.** The glue built against 4.1.1 because its check only rejects
-   versions below 3.0. Either test and declare 4.x supported, or cap it.
+1. ~~Cross-platform TLS test.~~ Done: `tlsInteropJVM/testFull` runs every pair of the three as processes.
+2. ~~HTTP/1 building blocks in streams.~~ Done: `ByteReader` (numbers, exact counts, lines, bounded sub-sources),
+   `ByteWriter` (the same written, kept until flushed) and `ByteChunk.masked`. Not done, as they are a protocol's own
+   and not a stream's: chunked bodies, HPACK, and the SHA-1 and Base64 of WebSocket's handshake, which Scala Native
+   and Scala.js do not have in their Java libraries.
+3. ~~Decide the OpenSSL version range on Native.~~ Done: 3 and 4, each tested with `tlsNativeOpenssl <major>`; a
+   later major is refused when compiling. The CI jobs for it (`test-tls`, `test-tls-native`) have never been run.
 
 ## TLS gaps
 
