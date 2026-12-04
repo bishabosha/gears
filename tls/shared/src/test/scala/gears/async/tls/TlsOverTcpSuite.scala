@@ -9,6 +9,8 @@ import gears.async.io.IpSocketAddress
 import gears.async.io.IpStreams
 import gears.async.io.testkit.BufferArena
 import gears.async.streams.ByteChunk
+import gears.async.streams.ByteReader
+import gears.async.streams.ByteWriter
 import gears.async.streams.Resource
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -123,6 +125,71 @@ abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams })
               }
               serving.await
             }
+          }
+        }
+    }
+
+  for secured <- List(false, true) do
+    test(s"requests of HTTP/1's shape are answered over one connection, read and written as a protocol is${
+        if secured then ", over TLS" else ""
+      }") {
+      Io.run(using backend):
+        tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0)).use { listener =>
+          Tls.server(TlsFixtures.localhost).use { securing =>
+            // Each request is a line, a length, and a body of that length, which is sent back.
+            def serve(connection: Connection)(using Async): Unit =
+              val reader = ByteReader(connection)
+              val writer = ByteWriter(connection)
+              var line = reader.readLine()
+              while line != null do
+                val length = reader.readLine().nn.stripPrefix("Content-Length: ").toInt
+                assertEquals(reader.readLine(), "")
+                writer.writeLatin1(s"HTTP/1.1 200 OK\r\nContent-Length: $length\r\nX-Asked: $line\r\n\r\n")
+                val body = reader.take(length)
+                var chunk = body.readOrNull()
+                while chunk != null do
+                  writer.write(chunk)
+                  chunk = body.readOrNull()
+                writer.flush()
+                line = reader.readLine()
+              connection.endOfOutput()
+            val serving = Future {
+              listener.accepts
+                .take(1)
+                .map { accepted =>
+                  if secured then Stream.resource(securing.secure(accepted)).flatMap(s => Stream.evalSink(serve(s)))
+                  else Stream.evalSink(serve(accepted))
+                }
+                .parJoin(1)
+                .foreachDrop
+            }
+            def ask(connection: Connection)(using Async.Spawn): Unit =
+              val reader = ByteReader(connection)
+              val writer = ByteWriter(connection)
+              for (size, index) <- List(0, 10, 100_000, 3).zipWithIndex do
+                val body = Array.tabulate[Byte](size)(i => (i * 17 + index).toByte)
+                writer.writeLatin1(s"POST /$index HTTP/1.1\r\nContent-Length: $size\r\n\r\n")
+                writer.flush()
+                // A large body is read back beside its writing, or both ends would wait on full buffers.
+                val answered = Future {
+                  assertEquals(reader.readLine(), "HTTP/1.1 200 OK")
+                  assertEquals(reader.readLine(), s"Content-Length: $size")
+                  assertEquals(reader.readLine(), s"X-Asked: POST /$index HTTP/1.1")
+                  assertEquals(reader.readLine(), "")
+                  reader.readExactly(size).toArray
+                }
+                writer.write(body)
+                writer.flush()
+                assert(java.util.Arrays.equals(answered.await, body), s"request $index")
+              connection.endOfOutput()
+              assert(reader.ended())
+            val address = listener.address.asInstanceOf[IpSocketAddress]
+            Tls.client(TlsFixtures.trusting).use { client =>
+              tcp.connect(address).use { connection =>
+                if secured then client.secure(connection, "localhost").use(ask(_)) else ask(connection)
+              }
+            }
+            serving.await
           }
         }
     }
