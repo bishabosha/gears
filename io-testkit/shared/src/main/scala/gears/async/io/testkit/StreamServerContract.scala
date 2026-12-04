@@ -395,6 +395,44 @@ trait StreamServerContract extends ContractSuite {
     }
   }
 
+  /** An address that should neither answer nor refuse: one set aside for documentation (RFC 5737), which nothing routes
+    * to. Where there is no route at all an attempt on it fails at once, which the checks allow for.
+    */
+  private val silent = IpSocketAddress(IpAddress.ipv4(192, 0, 2, 1), 9)
+
+  test("connectFirst goes on from an address that does not answer, after its delay, to the one that does") {
+    running { io ?=>
+      serving(io)(echo) { (address, _) =>
+        val reply = gears.async.withTimeoutOption(Limit) {
+          tcp.client(connections = 1)(using io).use { client =>
+            client.connectFirst(List(silent, address), attemptDelay = 100.millis).use(exchangeFrame(_, "second"))
+          }
+        }
+        assertEquals(reply, Some("second"))
+      }
+    }
+  }
+
+  test("connectFirst gives up on addresses that do not answer when its time is out, and fails saying so") {
+    running { io ?=>
+      val start = System.nanoTime()
+      val outcome = gears.async.withTimeoutOption(Limit) {
+        tcp.client(connections = 1)(using io).use { client =>
+          try
+            client.connectFirst(List(silent, silent), attemptDelay = 50.millis, timeout = 400.millis).use(_ => ())
+            None
+          catch case e: IOException => Some(e)
+        }
+      }
+      val took = (System.nanoTime() - start) / 1_000_000
+      assert(outcome.isDefined, s"it was still waiting after $took ms")
+      val failure = outcome.get.getOrElse(fail("it connected to an address nothing answers at"))
+      // Out of time, where the address is silent; where nothing routes to it, the attempts' own failure.
+      assert(took < 3000, s"it took $took ms")
+      if took >= 400 then assert(failure.getMessage.contains("within"), failure.getMessage)
+    }
+  }
+
   test("a host is connected to by its name, at whichever of its addresses answers") {
     running { io ?=>
       assume(io.ops.isInstanceOf[Resolving], "the backend resolves no names")

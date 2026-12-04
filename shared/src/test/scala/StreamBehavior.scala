@@ -947,4 +947,22 @@ class StreamBehavior extends munit.FunSuite {
         Stream.merge(after(60_000, 1), Stream.eval(throw new IllegalStateException("boom"))).runToList
       assertEquals(failure.getMessage, "boom")
   }
+
+  test("groupBy with as many groups as it may have drops the elements of another key, and holds nothing back") {
+    Async.fromSync:
+      val release = Future.Promise[Unit]()
+      val out = withTimeoutOption(5.seconds) {
+        // Keys 0 and 1 have the two groups; key 2 comes while both are open, and again once one has ended.
+        of(0, 1, 2, 10, 11, 12)
+          .evalMap { n => if n == 12 then { release.complete(Success(())); sleep(100) }; n }
+          .groupBy(_ % 10, maxGroups = 2)
+          .map { (key, group) =>
+            // Group 0 ends once 12 is on its way, making room for it; the others go on to the end.
+            if key == 0 then group.take(2) else group
+          }
+          .parJoin(2)
+          .runToList
+      }.getOrElse(fail("a group was held back"))
+      assertEquals(out.sorted, List(0, 1, 10, 11, 12))
+  }
 }
