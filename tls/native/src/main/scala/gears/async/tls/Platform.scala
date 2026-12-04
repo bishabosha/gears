@@ -90,7 +90,7 @@ private[tls] object Platform:
       case e: Throwable =>
         gears_tls_context_free(context)
         throw e
-    new Context:
+    new EngineContext:
       def engine(serverName: String | Null): Engine =
         val tls = Zone {
           gears_tls_new(context, if serverName == null then null else toCString(serverName))
