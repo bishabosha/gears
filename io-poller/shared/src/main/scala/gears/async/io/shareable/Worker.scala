@@ -105,12 +105,17 @@ abstract class Worker(val id: Int, final val handleOwner: HandleOwner) extends T
   /** Set by the scheduler before the worker's thread starts: whether a worker waits with nothing to do. */
   private[shareable] var thiefWaits: () => Boolean = () => false
 
-  /** With more futures to resume than a turn runs, and a worker with nothing to do: the newer half go where it takes
-    * them from, and it is woken. Each goes on there until its next op waits, which brings it back, as its handle is
-    * listened for here. Worker thread only.
+  /** With more than `backlog` futures to resume, and a worker with nothing to do: the newer half go where it takes them
+    * from, and it is woken. Each goes on there until its next op waits, which brings it back, as its handle is listened
+    * for here. Worker thread only.
+    *
+    * Asked as a turn begins, and again by a future that is still running as it resumes others (`resumeNext`): those
+    * wait for it to let go of the worker, which a future whose ops are always ready does only as its budget is spent,
+    * and nothing else can take them from here. A thief is called each time then, not once a turn: the turn may be long,
+    * and each call is for futures that came since the last.
     */
-  private def shareBacklog(): Unit =
-    if ready.size > Worker.SharedBacklog && thiefWaits() then
+  private def shareBacklog(backlog: Int, midRun: Boolean): Unit =
+    if ready.size > backlog && thiefWaits() then
       var share = ready.size / 2
       val shared = new Array[Runnable](share)
       while share > 0 do
@@ -120,7 +125,10 @@ abstract class Worker(val id: Int, final val handleOwner: HandleOwner) extends T
       while i < shared.length do
         inbox.add(shared(i)): Unit
         i += 1
-      askForThief()
+      if midRun then
+        inbox.declareSurplus()
+        callThief()
+      else askForThief()
 
   /** Whether this worker has called for a thief this turn. Worker thread only. One is called for at most once a turn,
     * when the worker is given a task it will not come to at once or ends a turn with tasks left over: so that what one
@@ -186,6 +194,7 @@ abstract class Worker(val id: Int, final val handleOwner: HandleOwner) extends T
 
   private[shareable] def resumeNext[T, R](suspension: Suspension[T, R], value: T): Unit =
     ready.addLast(Continuation(suspension, value))
+    shareBacklog(Worker.SharedMidRun, midRun = true)
 
   /** The thread that drives this worker now: runs its loop, and so its tasks, its timers and its poller. Given by the
     * scheduler as the pool starts, and again each time the one before steps out (`stepOut`).
@@ -350,7 +359,7 @@ abstract class Worker(val id: Int, final val handleOwner: HandleOwner) extends T
       turns += 1
       if wakePending.get() then wakePending.set(false)
       val now = System.nanoTime()
-      shareBacklog()
+      shareBacklog(Worker.SharedBacklog, midRun = false)
       if !fireTimers(now, drive) || !runReady(drive) || !drainInbox(drive) then return
       // `stop`'s wake-up may have been spent while the inbox was still draining.
       if !stopped then
@@ -386,6 +395,12 @@ object Worker {
 
   /** How many futures a worker keeps to resume itself before it shares half of them with a worker that has nothing. */
   inline val SharedBacklog = 4
+
+  /** How many futures a worker's running future may leave waiting to be resumed before half of them are shared the same
+    * way, without waiting for the turn to end. More than `SharedBacklog`: a future that resumes a few others and then
+    * waits is the common case, and those are best run here. From 4 to 16 measured alike; at 32 nothing was gained.
+    */
+  inline val SharedMidRun = 8
 
   final class DoAfter(val owner: Worker, val deadlineNow: Long, body: Runnable) extends TimerOp, Cancellable {
     @volatile private var cancelled = false
