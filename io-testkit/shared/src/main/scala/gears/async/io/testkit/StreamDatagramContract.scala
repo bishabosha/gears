@@ -3,6 +3,7 @@ package testkit
 
 import gears.async.Async
 import gears.async.Future
+import gears.async.streams.Alarm
 import gears.async.streams.Chunk
 import gears.async.streams.Resource
 import gears.async.streams.Stream
@@ -11,6 +12,7 @@ import gears.async.streams.Text
 import gears.async.streams.net.Datagram
 import gears.async.streams.net.udp
 import gears.async.withTimeout
+import gears.async.withTimeoutOption
 
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
@@ -171,6 +173,32 @@ trait StreamDatagramContract extends ContractSuite {
         val again = udp.bind(local.nn)(using io).use(_.address)
         assertEquals(again, local.nn)
       }
+    }
+  }
+
+  test("an alarm's expiries follow its deadline as it is moved, by whoever takes them and from elsewhere") {
+    running { io ?=>
+      val start = System.nanoTime()
+      val alarm = Alarm(start + 50.millis.toNanos)(using io)
+      // Each expiry moves the deadline on as it is taken: the next is waited for at the new one.
+      val at = withTimeout(Limit) {
+        alarm.expiries
+          .map { _ =>
+            val now = System.nanoTime()
+            alarm.moveTo(now + 50.millis.toNanos)
+            (now - start) / 1_000_000
+          }
+          .take(3)
+          .runToList
+      }(using io)
+      assert(at(0) >= 50 && at(1) >= 100 && at(2) >= 150, s"expiries at $at ms")
+      // Moved from elsewhere, while it is waited on: far off, then to now.
+      alarm.moveTo(System.nanoTime() + 1.minute.toNanos)
+      val waiting = Future(withTimeoutOption(Limit)(alarm.expiries.take(1).runToList)(using io))
+      settle(io)
+      assert(waiting.poll().isEmpty, "it expired a minute early")
+      alarm.moveTo(System.nanoTime())
+      assertEquals(waiting.await, Some(List(())))
     }
   }
 }

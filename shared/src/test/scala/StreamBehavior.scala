@@ -858,4 +858,69 @@ class StreamBehavior extends munit.FunSuite {
       val handled = Stream.sleep(60.seconds).timeout(50.millis).handleErrorWith(_ => of(0)).runToList
       assertEquals(handled, List(0))
   }
+
+  test("takeWhile ends before the first element its test fails, and releases what upstream held") {
+    Async.fromSync:
+      var log = Vector.empty[String]
+      val held = Stream.resource(Resource.bracket { log :+= "open"; 0 }(_ => log :+= "close"))
+      val out = (held.flatMap(_ => of(1, 2, 3, 1)).takeWhile(_ < 3) ++ of(9)).runToList
+      assertEquals(out, List(1, 2, 9))
+      assertEquals(log, Vector("open", "close"))
+      assertEquals(of(1, 2).takeWhile(_ => true).runToList, List(1, 2))
+      assertEquals(of(1, 2).takeWhile(_ => false).runToList, Nil)
+  }
+
+  test("groupBy gives each key's elements to its own stream, in the order they came, each ending with upstream") {
+    Async.fromSync:
+      val keys = AtomicInteger(0)
+      val out = withTimeoutOption(5.seconds) {
+        of((1 to 30)*)
+          .groupBy(_ % 3, buffer = 2)
+          .map { (key, group) =>
+            keys.incrementAndGet()
+            group.map(key -> _)
+          }
+          .parJoin(3)
+          .runToList
+      }.getOrElse(fail("the groups did not end"))
+      assertEquals(keys.get(), 3)
+      for key <- 0 until 3 do assertEquals(out.collect { case (`key`, x) => x }, (1 to 30).filter(_ % 3 == key).toList)
+  }
+
+  test("groupBy forgets a group whose runner has ended: the next element of its key begins another") {
+    Async.fromSync:
+      val groups = AtomicInteger(0)
+      val out = withTimeoutOption(5.seconds) {
+        of(1, 2, 3)
+          .evalMap { n => sleep(50); n } // each after the group before it has ended
+          .groupBy(_ => "one key")
+          .map { (_, group) =>
+            groups.incrementAndGet()
+            group.take(1)
+          }
+          .parJoin(2)
+          .runToList
+      }
+      assertEquals(out, Some(List(1, 2, 3)))
+      assertEquals(groups.get(), 3)
+  }
+
+  test("groupBy holds upstream back while a group that is not read has its buffer full") {
+    Async.fromSync:
+      val taken = AtomicInteger(0)
+      val release = Future.Promise[Unit]()
+      val running = Future {
+        of((1 to 20)*)
+          .map { n => taken.incrementAndGet(); n }
+          .groupBy(_ => 0, buffer = 4)
+          .map((_, group) => Stream.evalSink(release.asFuture.await) ++ group)
+          .parJoin(1)
+          .runToList
+      }
+      sleep(200)
+      val before = taken.get()
+      assert(before <= 6, s"$before elements were taken with nobody reading the group")
+      release.complete(Success(()))
+      assertEquals(running.await, (1 to 20).toList)
+  }
 }
