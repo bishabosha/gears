@@ -2,10 +2,11 @@ package gears.async.tls
 
 import gears.async.Async
 import gears.async.Future
+import gears.async.io.Backend
 import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
-import gears.async.io.eventpolling.EventPollingBackend
+import gears.async.io.IpStreams
 import gears.async.io.testkit.BufferArena
 import gears.async.streams.ByteChunk
 import gears.async.streams.Resource
@@ -16,10 +17,10 @@ import gears.async.streams.net.tcp
 
 import java.nio.ByteBuffer
 
-/** TLS over the streams' TCP connections, on the loopback, over the system's event poller: a server whose connections
-  * are secured as they are accepted, and clients of it.
+/** TLS over the streams' TCP connections, on the loopback, over `backend`: a server whose connections are secured as
+  * they are accepted, and clients of it.
   */
-class TlsOverTcpSuite extends munit.FunSuite:
+abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams }) extends munit.FunSuite:
 
   private given StreamApp.IoSupport:
     object console extends Console:
@@ -38,7 +39,7 @@ class TlsOverTcpSuite extends munit.FunSuite:
     out.toByteArray
 
   test("a server secures the connections it accepts, and echoes what its clients send, by name and by address") {
-    Io.run(using EventPollingBackend):
+    Io.run(using backend):
       val message = Array.tabulate[Byte](500_000)(i => (i * 17 + i / 4096).toByte)
       val names = List("localhost", "127.0.0.1") // the certificate is of both
       tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0)).use { listener =>
@@ -55,7 +56,7 @@ class TlsOverTcpSuite extends munit.FunSuite:
               .foreachDrop
           }
           val address = listener.address.asInstanceOf[IpSocketAddress]
-          Tls.client(protocols = Seq("echo"), trust = TlsFixtures.trusting).use { client =>
+          Tls.client(TlsFixtures.trusting, protocols = Seq("echo")).use { client =>
             for name <- names do
               tcp.connect(address).use { connection =>
                 client.secure(connection, name).use { secure =>

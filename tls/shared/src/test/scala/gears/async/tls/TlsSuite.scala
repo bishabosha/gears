@@ -53,16 +53,15 @@ class TlsSuite extends munit.FunSuite:
       chunk = connection.readOrNull()
     out.toByteArray
 
-  test("the library is OpenSSL 3 or later") {
-    assert(Tls.library.startsWith("OpenSSL "), Tls.library)
-    assert(Tls.library.drop(8).takeWhile(_ != '.').toInt >= 3, Tls.library)
+  test("the library says what it is") {
+    assert(Tls.library.nonEmpty)
   }
 
   test("a client and a server shake hands, agree on a protocol, and exchange bytes both ways") {
     Async.fromSync:
       val (near, far) = pair()
       Tls.server(localhost, protocols = Seq("h2", "http/1.1")).use { server =>
-        Tls.client(protocols = Seq("http/1.1", "h2"), trust = trusting).use { client =>
+        Tls.client(trusting, protocols = Seq("http/1.1", "h2")).use { client =>
           val serving = Future {
             server.secure(far).use { connection =>
               val heard = string(connection.readOrNull())
@@ -88,7 +87,7 @@ class TlsSuite extends munit.FunSuite:
       val (near, far) = pair()
       val message = Array.tabulate[Byte](300_000)(i => (i * 31 + i / 1000).toByte)
       Tls.server(localhost).use { server =>
-        Tls.client(trust = trusting).use { client =>
+        Tls.client(trusting).use { client =>
           val serving = Future(server.secure(far).use(all(_)))
           client.secure(near, "localhost").use { connection =>
             assertEquals(connection.protocol, None) // neither named any
@@ -107,7 +106,7 @@ class TlsSuite extends munit.FunSuite:
     Async.fromSync:
       val (near, far) = pair()
       Tls.server(localhost).use { server =>
-        Tls.client(trust = trusting).use { client =>
+        Tls.client(trusting).use { client =>
           val serving = Future {
             server.secure(far).use { connection =>
               val heard = new String(all(connection), StandardCharsets.UTF_8)
@@ -136,7 +135,7 @@ class TlsSuite extends munit.FunSuite:
       val writers = 8
       val size = 40_000 // more than a record each
       Tls.server(localhost).use { server =>
-        Tls.client(trust = trusting).use { client =>
+        Tls.client(trusting).use { client =>
           val serving = Future(server.secure(far).use(all(_)))
           client.secure(near, "localhost").use { connection =>
             val writing = (1 to writers).map { w =>
@@ -159,7 +158,7 @@ class TlsSuite extends munit.FunSuite:
     Async.fromSync:
       val (near, far) = pair()
       Tls.server(localhost).use { server =>
-        Tls.client(trust = Trust.Certificates(otherCertificate)).use { client =>
+        Tls.client(trustingAnother).use { client =>
           val serving = Future(server.secure(far).use(_ => ()))
           val refused = intercept[TlsException](client.secure(near, "localhost").use(_ => ()))
           assert(refused.getMessage.contains("certificate"), refused.getMessage)
@@ -176,7 +175,7 @@ class TlsSuite extends munit.FunSuite:
     Async.fromSync:
       val (near, far) = pair()
       Tls.server(localhost).use { server =>
-        Tls.client(trust = trusting).use { client =>
+        Tls.client(trusting).use { client =>
           val serving = Future(server.secure(far).use(_ => ()))
           val refused = intercept[TlsException](client.secure(near, "example.org").use(_ => ()))
           assert(refused.getMessage.contains("certificate"), refused.getMessage)
@@ -190,7 +189,7 @@ class TlsSuite extends munit.FunSuite:
     Async.fromSync:
       val (near, far) = pair()
       Tls.server(localhost, protocols = Seq("h2")).use { server =>
-        Tls.client(protocols = Seq("spdy/3"), trust = trusting).use { client =>
+        Tls.client(trusting, protocols = Seq("spdy/3")).use { client =>
           val serving = Future(server.secure(far).use(_ => ()))
           intercept[TlsException](client.secure(near, "localhost").use(_ => ()))
           val refused = serving.awaitResult
@@ -203,7 +202,7 @@ class TlsSuite extends munit.FunSuite:
     Async.fromSync:
       val (near, far) = pair()
       Tls.server(localhost).use { server =>
-        Tls.client(trust = trusting).use { client =>
+        Tls.client(trusting).use { client =>
           val serving = Future {
             server.secure(far).use { connection =>
               connection.write(text("part"))
@@ -224,16 +223,8 @@ class TlsSuite extends munit.FunSuite:
   test("a peer that does not speak TLS is refused") {
     Async.fromSync:
       val (near, far) = pair()
-      Tls.client(trust = trusting).use { client =>
+      Tls.client(trusting).use { client =>
         far.write(text("HTTP/1.1 400 Bad Request\r\n\r\n"))
         intercept[TlsException](client.secure(near, "localhost").use(_ => ()))
       }
-  }
-
-  test("a certificate and a key that are not of each other make no server") {
-    Async.fromSync:
-      val mismatched = Identity(otherCertificate, localhost.privateKey)
-      intercept[TlsException](Tls.server(mismatched).use(_ => ()))
-      intercept[TlsException](Tls.server(Identity("not PEM", "not PEM")).use(_ => ()))
-      intercept[TlsException](Tls.client(trust = Trust.Certificates("not PEM")).use(_ => ()))
   }

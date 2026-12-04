@@ -77,8 +77,9 @@ private[tls] object Platform:
         s"The program was built for OpenSSL ${built >>> 8}.${built & 0xff} or later of that series, and runs with $library"
       )
 
-  private def context(server: Boolean, protocols: Array[Byte])(configure: Ptr[Byte] => Unit): Context =
+  private def context(server: Boolean, names: Seq[String])(configure: Ptr[Byte] => Unit): Context =
     checked
+    val protocols = Tls.wire(names)
     val context = gears_tls_context_new(if server then 1 else 0)
     if context == null then throw failure("A TLS context could not be made")
     try
@@ -98,20 +99,24 @@ private[tls] object Platform:
         new OpenSslEngine(tls)
       def free(): Unit = gears_tls_context_free(context)
 
-  def clientContext(protocols: Array[Byte], trust: Trust): Context = context(server = false, protocols) { context =>
-    trust match
-      case Trust.Default =>
-        if gears_tls_context_trust_default(context) < 0 then throw failure("The default certificates were not found")
-      case Trust.Certificates(pem) =>
-        val text = pem.getBytes(StandardCharsets.US_ASCII)
-        if text.isEmpty || gears_tls_context_trust_pem(context, text.at(0), text.length) < 0 then
-          throw failure("No certificate to trust was read from the PEM text")
+  def clientContext(protocols: Seq[String], settings: TlsContext): Context = context(server = false, protocols) {
+    context =>
+      settings.trusted match
+        case None =>
+          if gears_tls_context_trust_default(context) < 0 then throw failure("The default certificates were not found")
+        case Some(pem) =>
+          val text = pem.getBytes(StandardCharsets.US_ASCII)
+          if text.isEmpty || gears_tls_context_trust_pem(context, text.at(0), text.length) < 0 then
+            throw failure("No certificate to trust was read from the PEM text")
   }
 
-  def serverContext(protocols: Array[Byte], identity: Identity): Context = context(server = true, protocols) {
+  def serverContext(protocols: Seq[String], settings: TlsContext): Context = context(server = true, protocols) {
     context =>
-      val chain = identity.certificateChain.getBytes(StandardCharsets.US_ASCII)
-      val key = identity.privateKey.getBytes(StandardCharsets.US_ASCII)
+      val (certificateChain, privateKey) = settings.identity.getOrElse(
+        throw new TlsException("A server needs a certificate and its key: the context has none")
+      )
+      val chain = certificateChain.getBytes(StandardCharsets.US_ASCII)
+      val key = privateKey.getBytes(StandardCharsets.US_ASCII)
       if chain.isEmpty || key.isEmpty ||
         gears_tls_context_identity(context, chain.at(0), chain.length, key.at(0), key.length) < 0
       then throw failure("The server's certificate and key were not accepted")
