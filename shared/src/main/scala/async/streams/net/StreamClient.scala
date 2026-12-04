@@ -41,12 +41,15 @@ sealed trait StreamClient[-Address]:
     * whichever is first, and when one connects the others are cancelled. Only the one that connects takes buffers, so
     * the attempts need no room of the client's.
     *
-    * Fails with the last attempt's `IOException` if none connects, the others' suppressed in it. An attempt that
-    * neither connects nor fails is waited on for as long as the system waits: a limit on the whole is the caller's.
+    * Fails with the last attempt's `IOException` if none connects, the others' suppressed in it. The whole has
+    * `timeout` to connect in, from when the first attempt is begun: addresses that neither answer nor refuse are given
+    * up on then, the attempts still under way are cancelled, and it fails with an `IOException` that says so, the
+    * failures there were suppressed in it.
     */
   def connectFirst(
       addresses: Seq[Address],
-      attemptDelay: FiniteDuration = StreamClient.AttemptDelay
+      attemptDelay: FiniteDuration = StreamClient.AttemptDelay,
+      timeout: FiniteDuration = StreamClient.ConnectTimeout
   ): Resource[Connection]
 
 object StreamClient:
@@ -54,15 +57,25 @@ object StreamClient:
   /** RFC 8305 §5, the Connection Attempt Delay: how long an attempt has before the next is begun alongside it. */
   val AttemptDelay: FiniteDuration = 250.millis
 
+  /** How long `connectFirst` has to connect in, all its attempts together, unless it is told otherwise: less than a
+    * system waits for an address that never answers, which is a minute and more.
+    */
+  val ConnectTimeout: FiniteDuration = 30.seconds
+
   extension (client: StreamClient[IpSocketAddress])
     /** A connection to `port` at `host`, a name or an address: at whichever of its addresses answers first
       * (`connectFirst`), tried in the order `tcp.resolve` gives them. The name is resolved each time the connection is
       * acquired, and its failure to resolve is the connection's.
       */
-    def connect(host: String, port: Int, attemptDelay: FiniteDuration = AttemptDelay)(using
+    def connect(
+        host: String,
+        port: Int,
+        attemptDelay: FiniteDuration = AttemptDelay,
+        timeout: FiniteDuration = ConnectTimeout
+    )(using
         Io[Resolving]
     ): Resource[Connection] = Resource:
-      client.connectFirst(tcp.resolve(host, port), attemptDelay).acquire()
+      client.connectFirst(tcp.resolve(host, port), attemptDelay, timeout).acquire()
 
   /** A client whose connections are opened by the op `connect` makes of an address and the slot the socket is put in:
     * what differs between one kind of stream socket and another.
@@ -84,7 +97,7 @@ object StreamClient:
     /** The socket of the first of `addresses` to connect: the attempts are a stream of streams, each one socket or
       * nothing, begun at the pace the rule gives, and raced.
       */
-    def first(addresses: Seq[Address], delay: FiniteDuration)(using Async): io.ops.Connection =
+    def first(addresses: Seq[Address], delay: FiniteDuration, limit: FiniteDuration)(using Async): io.ops.Connection =
       if addresses.isEmpty then throw new IllegalArgumentException("No address to connect to")
       val won = AtomicReference[Option[io.ops.Connection]](None)
       val failures = ConcurrentLinkedQueue[IOException]()
@@ -114,10 +127,19 @@ object StreamClient:
           )
           if index < addresses.length - 1 then io.perform(pace) // until `delay` has passed, or the attempt failed
       }
-      try attempts.raceJoin(addresses.length).sink(s => won.compareAndSet(None, Some(s))).foreachDrop
+      // The time the whole has: a timer beside the race, whose passing fails it, and which is stopped when the race
+      // is over.
+      val expiring = Stream.evalSink {
+        io.perform(io.ops.timer(limit))
+        val timedOut = new IOException(s"None of ${addresses.mkString(", ")} connected within $limit")
+        failures.forEach(timedOut.addSuppressed(_))
+        throw timedOut
+      }
+      val racing = attempts.raceJoin(addresses.length).sink(s => won.compareAndSet(None, Some(s)))
+      try racing.concurrently(expiring).foreachDrop
       catch
         case e: Throwable =>
-          // Cancelled, perhaps, with the winner in hand and nobody yet to release it.
+          // Cancelled or out of time, perhaps with the winner in hand and nobody yet to release it.
           for s <- won.get() do
             try uninterruptible(io.perform(io.ops.close(s)))
             catch case closing: Throwable => if closing ne e then e.addSuppressed(closing)
@@ -134,5 +156,12 @@ object StreamClient:
       val buffers: Buffers = pool
       def connect(address: Address): Resource[Connection] =
         Connection.resource(buffers, Resource.bracket(socket(address))(Connection.closeGracefully(_)))
-      def connectFirst(addresses: Seq[Address], attemptDelay: FiniteDuration): Resource[Connection] =
-        Connection.resource(buffers, Resource.bracket(first(addresses, attemptDelay))(Connection.closeGracefully(_)))
+      def connectFirst(
+          addresses: Seq[Address],
+          attemptDelay: FiniteDuration,
+          timeout: FiniteDuration
+      ): Resource[Connection] =
+        Connection.resource(
+          buffers,
+          Resource.bracket(first(addresses, attemptDelay, timeout))(Connection.closeGracefully(_))
+        )
