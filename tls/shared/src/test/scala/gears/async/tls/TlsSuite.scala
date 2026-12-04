@@ -12,7 +12,7 @@ import java.io.IOException
 import java.nio.charset.StandardCharsets
 
 /** TLS between a client and a server joined in memory: no socket, and so no backend. */
-class TlsSuite extends munit.FunSuite:
+class TlsSuite extends munit.FunSuite with TlsTestSupport:
 
   import TlsFixtures.*
 
@@ -226,5 +226,36 @@ class TlsSuite extends munit.FunSuite:
       Tls.client(trusting).use { client =>
         far.write(text("HTTP/1.1 400 Bad Request\r\n\r\n"))
         intercept[TlsException](client.secure(near, "localhost").use(_ => ()))
+      }
+  }
+
+  test(
+    "bytes written from a buffer and read as they are lent are what was written, over a connection that has no buffers"
+  ) {
+    Async.fromSync:
+      val (near, far) = pair()
+      val message = Array.tabulate[Byte](100_000)(i => (i * 7 + i / 300).toByte)
+      Tls.server(localhost).use { server =>
+        Tls.client(trusting).use { client =>
+          val serving = Future {
+            server.secure(far).use { connection =>
+              val out = new java.io.ByteArrayOutputStream
+              val keeping: java.nio.ByteBuffer => Unit = lent =>
+                val bytes = new Array[Byte](lent.remaining)
+                lent.get(bytes)
+                out.write(bytes)
+              while connection.readBuffer(keeping) do ()
+              out.toByteArray
+            }
+          }
+          client.secure(near, "localhost").use { connection =>
+            val src =
+              java.nio.ByteBuffer.wrap(message, 10, message.length - 10) // from a position that is not its start
+            connection.writeBuffer(src)
+            assertEquals(src.remaining, 0)
+            connection.endOfOutput()
+          }
+          assert(java.util.Arrays.equals(serving.await, message.drop(10)))
+        }
       }
   }

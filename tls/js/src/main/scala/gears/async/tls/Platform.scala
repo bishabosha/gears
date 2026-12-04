@@ -2,14 +2,19 @@ package gears.async.tls
 
 import gears.async.Async
 import gears.async.Semaphore
+import gears.async.streams.BufferBytes
+import gears.async.streams.Buffers
+import gears.async.streams.ByteChunk
 import gears.async.streams.Chunk
 import gears.async.streams.Resource
 import gears.async.streams.net.Connection
 
 import java.io.IOException
+import java.nio.ByteBuffer
 import scala.collection.mutable
 import scala.scalajs.js
 import scala.scalajs.js.annotation.JSImport
+import scala.scalajs.js.typedarray.TypedArrayBuffer
 import scala.scalajs.js.typedarray.Uint8Array
 import scala.scalajs.js.wasm.JSPI.allowOrphanJSAwait
 
@@ -36,6 +41,10 @@ private[tls] object NodeNet extends js.Object:
   */
 private[tls] object Platform:
 
+  /** Node keeps its own buffers: a connection has none of the pool's. */
+  inline val BuffersEach = 0
+  inline val BufferSize = 0
+
   def library: String =
     val versions = js.Dynamic.global.process.versions
     s"Node.js ${versions.node}, with OpenSSL ${versions.openssl}"
@@ -52,7 +61,7 @@ private[tls] object Platform:
     if protocols.nonEmpty then options.ALPNProtocols = js.Array(protocols*)
     options
 
-  def clientContext(protocols: Seq[String], context: TlsContext): Context =
+  def clientContext(protocols: Seq[String], context: TlsContext, pool: Buffers | Null): Context =
     Tls.wire(protocols) // which says if a name is not one
     new Context:
       def secure(under: Connection, serverName: String | Null): Resource[SecureConnection] =
@@ -67,7 +76,7 @@ private[tls] object Platform:
         }
       def free(): Unit = ()
 
-  def serverContext(protocols: Seq[String], context: TlsContext): Context =
+  def serverContext(protocols: Seq[String], context: TlsContext, pool: Buffers | Null): Context =
     Tls.wire(protocols)
     if context.secure.isEmpty then
       throw new TlsException("A server needs a certificate and its key: the context has none")
@@ -97,7 +106,7 @@ private final class NodeSecured(under: Connection, client: Boolean, start: js.Dy
   // What Node wrote for the peer, each with what tells Node it has gone.
   private val outbox = mutable.Queue.empty[(Uint8Array, js.Function1[js.Any, Unit])]
   // What the peer wrote, as Node gave it.
-  private val plain = mutable.Queue.empty[Chunk[Byte]]
+  private val plain = mutable.Queue.empty[Uint8Array]
 
   private var secured = false // the handshake is done, and the peer accepted
   private var ended = false // the peer ended its output, as TLS ends it
@@ -135,9 +144,12 @@ private final class NodeSecured(under: Connection, client: Boolean, start: js.Dy
   )
   // A client's is the later of the two: it comes once the server's certificate has been accepted.
   socket.on(if client then "secureConnect" else "secure", (() => secured = true): js.Function0[Unit])
-  socket.on("data", ((chunk: Uint8Array) => plain.enqueue(NodeBytes.chunk(chunk))): js.Function1[Uint8Array, Unit])
+  socket.on("data", ((chunk: Uint8Array) => plain.enqueue(chunk)): js.Function1[Uint8Array, Unit])
   socket.on("end", (() => ended = true): js.Function0[Unit])
   socket.on("finish", (() => finished = true): js.Function0[Unit])
+
+  // What was read underneath, as a chunk of Node's own, pushed to its stream.
+  private val pushing: ByteBuffer => Unit = arrived => stream.push(BufferBytes.chunkOf(arrived)): Unit
 
   private def usable(): Unit =
     if released then throw new IOException("The connection has been released")
@@ -159,7 +171,7 @@ private final class NodeSecured(under: Connection, client: Boolean, start: js.Dy
       var any = false
       while outbox.nonEmpty do
         val (bytes, done) = outbox.dequeue()
-        try under.write(NodeBytes.chunk(bytes))
+        try under.writeBuffer(NodeSecured.buffer(bytes))
         catch
           case failed: IOException =>
             // Node is told, of this and of all it wrote since, or it would wait on them.
@@ -189,19 +201,19 @@ private final class NodeSecured(under: Connection, client: Boolean, start: js.Dy
         pump()
         if failure != null then throw failure.nn
         if !secured then
-          val arrived = under.readOrNull()
-          if arrived == null then throw new TlsException("The peer closed the connection during the handshake")
-          stream.push(NodeBytes.buffer(arrived))
+          if !under.readBuffer(pushing) then
+            throw new TlsException("The peer closed the connection during the handshake")
       pump()
     catch
       case failed: TlsException =>
         pumpQuietly()
         throw failed
 
-  def readOrNull()(using Async): Chunk[Byte] | Null =
+  /** What the peer wrote next, as Node gave it, or `null` at the end. */
+  private def next()(using Async): Uint8Array | Null =
     val turn = receiving.acquire()
     try
-      var result: Chunk[Byte] | Null = null
+      var result: Uint8Array | Null = null
       var reading = true
       while reading do
         if released then throw new IOException("The connection has been released")
@@ -215,8 +227,7 @@ private final class NodeSecured(under: Connection, client: Boolean, start: js.Dy
           // peer sent, so the peer did not.
           throw new TlsException("The connection was closed without TLS's notice of the end: it may be cut short")
         else
-          val arrived = under.readOrNull()
-          if arrived == null then underEnded = true else stream.push(NodeBytes.buffer(arrived))
+          if !under.readBuffer(pushing) then underEnded = true
           pump()
       result
     catch
@@ -225,26 +236,46 @@ private final class NodeSecured(under: Connection, client: Boolean, start: js.Dy
         throw failed
     finally turn.release()
 
+  def readOrNull()(using Async): Chunk[Byte] | Null =
+    val chunk = next()
+    if chunk == null then null else ByteChunk.wrap(BufferBytes.take(chunk))
+
+  /** What the peer wrote, lent as Node gave it: a buffer over Node's own chunk. */
+  override private[async] def readBuffer(f: ByteBuffer => Unit)(using Async): Boolean =
+    val chunk = next()
+    if chunk == null then false
+    else
+      f(NodeSecured.buffer(chunk))
+      true
+
+  /** Gives Node `chunk`, which is Node's from here, to send, and waits for it to have gone underneath. */
+  private def send(chunk: Uint8Array)(using Async): Unit =
+    val turn = writing.acquire()
+    try
+      usable()
+      if outputEnded then throw new IOException("The connection's output has been ended")
+      var done = false
+      var error: js.Any = null
+      socket.write(
+        chunk,
+        ((failed: js.Any) =>
+          done = true
+          error = failed
+        ): js.Function1[js.Any, Unit]
+      )
+      while !done && failure == null do pump()
+      if failure != null then throw failure.nn
+      if !js.isUndefined(error) && error != null then
+        throw new IOException(Platform.describe(error.asInstanceOf[js.Dynamic]))
+    finally turn.release()
+
   def write(bytes: Chunk[Byte])(using Async): Unit =
     if bytes.nonEmpty then
-      val turn = writing.acquire()
-      try
-        usable()
-        if outputEnded then throw new IOException("The connection's output has been ended")
-        var done = false
-        var error: js.Any = null
-        socket.write(
-          NodeBytes.buffer(bytes),
-          ((failed: js.Any) =>
-            done = true
-            error = failed
-          ): js.Function1[js.Any, Unit]
-        )
-        while !done && failure == null do pump()
-        if failure != null then throw failure.nn
-        if !js.isUndefined(error) && error != null then
-          throw new IOException(Platform.describe(error.asInstanceOf[js.Dynamic]))
-      finally turn.release()
+      val values = bytes.toArray
+      send(BufferBytes.chunkOf(values, 0, values.length))
+
+  override private[async] def writeBuffer(src: ByteBuffer)(using Async): Unit =
+    if src.hasRemaining() then send(BufferBytes.chunkOf(src))
 
   /** Ends Node's output, and waits for the notice of it to have gone underneath. */
   private def end()(using Async): Unit =
@@ -291,3 +322,6 @@ private object NodeSecured:
       Resource.onRelease(secured.release())
       secured.handshake()
       secured
+
+  /** A chunk of Node's as a buffer over the same memory. */
+  def buffer(chunk: Uint8Array): ByteBuffer = TypedArrayBuffer.wrap(chunk.buffer, chunk.byteOffset, chunk.length)

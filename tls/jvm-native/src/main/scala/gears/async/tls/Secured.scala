@@ -2,11 +2,14 @@ package gears.async.tls
 
 import gears.async.Async
 import gears.async.Semaphore
+import gears.async.streams.Buffers
+import gears.async.streams.ByteChunk
 import gears.async.streams.Chunk
 import gears.async.streams.Resource
 import gears.async.streams.net.Connection
 
 import java.io.IOException
+import java.nio.ByteBuffer
 
 /** A connection secured by an engine, over another connection: the engine turns bytes into bytes, and everything that
   * waits is done here, between its calls, by reading and writing the connection underneath.
@@ -14,6 +17,9 @@ import java.io.IOException
   * Three things take turns. The engine is one thread's at a time, for the length of a call, which never waits
   * (`locked`). What it has for the peer leaves in the order it was made, whoever made it: a reader makes some too, as
   * it answers what it read (`flush`). And each direction is one future's at a time, as a connection's is.
+  *
+  * Bytes pass in buffers: what the connection underneath read is fed to the engine from the buffer it was read into,
+  * and what the engine has for the peer is written from the engine's own.
   */
 private[tls] final class Secured(engine: Engine, under: Connection) extends SecureConnection:
   private val receiving = Semaphore(1) // what is read from underneath is fed in the order it came
@@ -30,12 +36,16 @@ private[tls] final class Secured(engine: Engine, under: Connection) extends Secu
     body
   }
 
+  private val feeding: ByteBuffer => Unit = arrived => locked(engine.feed(arrived))
+
   /** Sends what the engine has for the peer, if anything. */
   private def flush()(using Async): Unit =
     val turn = sending.acquire()
     try
-      val output = locked(engine.output())
-      if output.nonEmpty then under.write(output)
+      var output = locked(engine.output())
+      while output.hasRemaining do
+        under.writeBuffer(output)
+        output = locked(engine.output())
     finally turn.release()
 
   /** As `flush`, for after a failure: what is sent is the notice of it, and that it could not be sent is no news. */
@@ -48,56 +58,59 @@ private[tls] final class Secured(engine: Engine, under: Connection) extends Secu
     try
       while !locked(engine.handshake()) do
         flush()
-        val arrived = under.readOrNull()
-        if arrived == null then throw new TlsException("The peer closed the connection during the handshake")
-        locked(engine.feed(arrived))
+        if !under.readBuffer(feeding) then throw new TlsException("The peer closed the connection during the handshake")
       flush()
     catch
       case failure: TlsException =>
         flushQuietly() // the alert that tells the peer why
         throw failure
 
-  def readOrNull()(using Async): Chunk[Byte] | Null =
+  /** What the peer wrote, lent in the engine's own buffer: what was decrypted is copied nowhere. */
+  override private[async] def readBuffer(f: ByteBuffer => Unit)(using Async): Boolean =
     val turn = receiving.acquire()
     try
-      var result: Chunk[Byte] | Null = null
+      var read = false
       var reading = !locked(inputEnded)
       while reading do
         locked(engine.read()) match
-          case bytes: Chunk[Byte] =>
-            result = bytes
+          case bytes: ByteBuffer =>
+            f(bytes)
+            read = true
             reading = false
           case Engine.Signal.Ended =>
             locked { inputEnded = true }
             reading = false
           case Engine.Signal.WantsInput =>
             flush() // what it answered the last with, if anything
-            val arrived = under.readOrNull()
-            if arrived == null then
+            if !under.readBuffer(feeding) then
               throw new TlsException("The connection was closed without TLS's notice of the end: it may be cut short")
-            locked(engine.feed(arrived))
-      result
+      read
     catch
       case failure: TlsException =>
         flushQuietly()
         throw failure
     finally turn.release()
 
-  def write(bytes: Chunk[Byte])(using Async): Unit =
-    if bytes.nonEmpty then
+  def readOrNull()(using Async): Chunk[Byte] | Null =
+    var result: Chunk[Byte] | Null = null
+    readBuffer(bytes => result = ByteChunk.fromBuffer(bytes))
+    result
+
+  /** Writes from `src` as it is: the engine encrypts from it into its own buffer. */
+  override private[async] def writeBuffer(src: ByteBuffer)(using Async): Unit =
+    if src.hasRemaining then
       val turn = writing.acquire()
       try
-        var rest = bytes
-        while rest.nonEmpty do
-          // A record's worth at a time: what the engine holds for the peer stays that small.
-          val (piece, after) = rest.splitAt(Secured.RecordSize)
+        while src.hasRemaining do
           locked {
             if outputEnded then throw new IOException("The connection's output has been ended")
-            engine.write(piece)
+            engine.write(src)
           }
-          flush()
-          rest = after
+          flush() // which is also what makes the engine room, where it took nothing
       finally turn.release()
+
+  def write(bytes: Chunk[Byte])(using Async): Unit =
+    if bytes.nonEmpty then writeBuffer(ByteBuffer.wrap(bytes.toArray))
 
   def endOfOutput()(using Async): Unit =
     val turn = writing.acquire()
@@ -143,11 +156,14 @@ private[tls] object Secured:
   /** The most a TLS record carries. */
   inline val RecordSize = 16384
 
-  /** `under` secured by `engine`, which is the resource's own from here: freed when it is released, or if the handshake
-    * fails.
+  /** `under` secured by an engine over `count` buffers of `pool`, borrowed for as long as the connection is: the engine
+    * is the resource's own, freed when it is released, or if the handshake fails.
     */
-  def resource(engine: => Engine, under: Connection): Resource[SecureConnection] = Resource:
-    val secured = new Secured(engine, under)
+  def resource(under: Connection, pool: Buffers, count: Int)(
+      engine: IndexedSeq[ByteBuffer] => Engine
+  ): Resource[SecureConnection] = Resource:
+    val buffers = IndexedSeq.fill(count)(pool.borrowed.acquire())
+    val secured = new Secured(engine(buffers), under)
     Resource.onRelease(secured.release())
     secured.handshake()
     secured

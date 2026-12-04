@@ -1,9 +1,10 @@
 package gears.async.tls
 
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Buffers
 
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import scala.scalanative.memory.PointerBufferOps.*
 import scala.scalanative.unsafe.*
 
 /** The functions of `gears_tls.c`, which is all of OpenSSL that is bound: see there for what each does. A `Ptr[Byte]`
@@ -49,6 +50,14 @@ private object glue:
 private[tls] object Platform:
   import glue.*
 
+  /** What a connection's engine has of the pool: what it has for the peer, as it is sent, and what the peer wrote. What
+    * the peer sent, and what it has for the peer until that is taken, OpenSSL keeps itself.
+    */
+  inline val BuffersEach = 2
+
+  /** Room for the most a record carries, which is the most one read gives. */
+  inline val BufferSize = 17 * 1024
+
   // What a call of the glue's that did not finish says.
   private inline val Failed = -1
   private inline val Closed = -2
@@ -77,7 +86,9 @@ private[tls] object Platform:
         s"The program was built for OpenSSL ${built >>> 8}.${built & 0xff} or later of that series, and runs with $library"
       )
 
-  private def context(server: Boolean, names: Seq[String])(configure: Ptr[Byte] => Unit): Context =
+  private def context(server: Boolean, names: Seq[String], pool: Buffers | Null)(
+      configure: Ptr[Byte] => Unit
+  ): Context =
     checked
     val protocols = Tls.wire(names)
     val context = gears_tls_context_new(if server then 1 else 0)
@@ -90,17 +101,17 @@ private[tls] object Platform:
       case e: Throwable =>
         gears_tls_context_free(context)
         throw e
-    new EngineContext:
-      def engine(serverName: String | Null): Engine =
+    new EngineContext(pool.nn, BuffersEach):
+      def engine(serverName: String | Null, buffers: IndexedSeq[ByteBuffer]): Engine =
         val tls = Zone {
           gears_tls_new(context, if serverName == null then null else toCString(serverName))
         }
         if tls == null then throw failure("A TLS connection could not be made")
-        new OpenSslEngine(tls)
+        new OpenSslEngine(tls, buffers(0), buffers(1))
       def free(): Unit = gears_tls_context_free(context)
 
-  def clientContext(protocols: Seq[String], settings: TlsContext): Context = context(server = false, protocols) {
-    context =>
+  def clientContext(protocols: Seq[String], settings: TlsContext, pool: Buffers | Null): Context =
+    context(server = false, protocols, pool) { context =>
       settings.trusted match
         case None =>
           if gears_tls_context_trust_default(context) < 0 then throw failure("The default certificates were not found")
@@ -108,10 +119,10 @@ private[tls] object Platform:
           val text = pem.getBytes(StandardCharsets.US_ASCII)
           if text.isEmpty || gears_tls_context_trust_pem(context, text.at(0), text.length) < 0 then
             throw failure("No certificate to trust was read from the PEM text")
-  }
+    }
 
-  def serverContext(protocols: Seq[String], settings: TlsContext): Context = context(server = true, protocols) {
-    context =>
+  def serverContext(protocols: Seq[String], settings: TlsContext, pool: Buffers | Null): Context =
+    context(server = true, protocols, pool) { context =>
       val (certificateChain, privateKey) = settings.identity.getOrElse(
         throw new TlsException("A server needs a certificate and its key: the context has none")
       )
@@ -120,14 +131,24 @@ private[tls] object Platform:
       if chain.isEmpty || key.isEmpty ||
         gears_tls_context_identity(context, chain.at(0), chain.length, key.at(0), key.length) < 0
       then throw failure("The server's certificate and key were not accepted")
-  }
+    }
 
-  /** A connection of the glue's, as an engine. Its arrays are handed to C for the length of a call: the collector does
-    * not move them.
+  /** `count` bytes of `buffer`'s memory from its position, to C for the length of `body`: its own pointer where it is
+    * memory off the heap, as the pool's are, and else its array, which the collector does not move. A buffer that is
+    * neither, a read-only one on the heap, is copied.
     */
-  private final class OpenSslEngine(tls: Ptr[Byte]) extends Engine:
-    // What one read gives is at most a record.
-    private val incoming = new Array[Byte](Secured.RecordSize)
+  private inline def pointing[A](buffer: ByteBuffer, count: Int)(inline body: Ptr[Byte] => A): A =
+    if buffer.hasPointer() then body(buffer.pointer() + buffer.position())
+    else if buffer.hasArray() then body(buffer.array().at(buffer.arrayOffset() + buffer.position()))
+    else
+      val copy = new Array[Byte](math.max(count, 1))
+      buffer.duplicate().get(copy, 0, count)
+      body(copy.at(0))
+
+  /** A connection of the glue's, as an engine: OpenSSL reads from and writes into the memory of the buffers it is
+    * handed, for the length of a call.
+    */
+  private final class OpenSslEngine(tls: Ptr[Byte], outgoing: ByteBuffer, incoming: ByteBuffer) extends Engine:
 
     def handshake(): Boolean = gears_tls_handshake(tls) match
       case 1          => true
@@ -142,34 +163,39 @@ private[tls] object Platform:
           else s"The handshake failed: $why"
         )
 
-    def feed(bytes: Chunk[Byte]): Unit =
-      if bytes.nonEmpty then
-        val array = bytes.toArray
-        if gears_tls_feed(tls, array.at(0), array.length) < 0 then throw failure("What the peer sent was not taken")
+    def feed(bytes: ByteBuffer): Unit =
+      val count = bytes.remaining
+      if count > 0 then
+        if pointing(bytes, count)(gears_tls_feed(tls, _, count)) < 0 then
+          throw failure("What the peer sent was not taken")
+        bytes.position(bytes.limit())
 
-    def output(): Chunk[Byte] =
+    def output(): ByteBuffer =
+      outgoing.clear()
       val pending = gears_tls_pending(tls)
-      if pending <= 0 then Chunk.empty
-      else
-        val array = new Array[Byte](pending)
-        val taken = gears_tls_take(tls, array.at(0), pending)
-        if taken == pending then ByteChunk.wrap(array) else ByteChunk.wrap(java.util.Arrays.copyOf(array, taken))
+      val taken =
+        if pending <= 0 then 0
+        else pointing(outgoing, outgoing.capacity)(gears_tls_take(tls, _, math.min(pending, outgoing.capacity)))
+      outgoing.limit(math.max(taken, 0))
 
-    def read(): Chunk[Byte] | Engine.Signal =
-      val count = gears_tls_read(tls, incoming.at(0), incoming.length)
-      if count > 0 then ByteChunk.wrap(java.util.Arrays.copyOf(incoming, count))
+    def read(): ByteBuffer | Engine.Signal =
+      incoming.clear()
+      val count = pointing(incoming, incoming.capacity)(gears_tls_read(tls, _, incoming.capacity))
+      if count > 0 then incoming.limit(count)
       else
         count match
           case WantsInput => Engine.Signal.WantsInput
           case Closed     => Engine.Signal.Ended
           case _          => throw failure("What the peer sent could not be read")
 
-    def write(bytes: Chunk[Byte]): Unit =
-      if bytes.nonEmpty then
-        val array = bytes.toArray
+    def write(bytes: ByteBuffer): Unit =
+      // A record's worth at a time: what OpenSSL holds for the peer stays that small.
+      val count = math.min(bytes.remaining, Secured.RecordSize)
+      if count > 0 then
         // All of it, or none: a write is never left partly done, as nothing here makes it wait.
-        if gears_tls_write(tls, array.at(0), array.length) != array.length then
+        if pointing(bytes, count)(gears_tls_write(tls, _, count)) != count then
           throw failure("The bytes could not be written")
+        bytes.position(bytes.position() + count)
 
     def end(): Unit =
       if gears_tls_end(tls) < 0 then throw failure("The output could not be ended")
