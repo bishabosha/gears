@@ -66,20 +66,55 @@ private[tls] object Platform:
   /** What has OpenSSL, within Node, negotiate a connection once: a peer that asks again is told no. */
   def negotiatedOnce: js.Any = NodeCrypto.constants.SSL_OP_NO_RENEGOTIATION
 
-  private def options(protocols: Seq[String], context: TlsContext): js.Dynamic =
+  /** A context of the platform's own: one of Node's secure contexts. */
+  type Own = js.Object
+
+  /** A secure context of Node's that trusts `trusted`, or what Node does, and is `identified`, if anyone. */
+  private def secureContext(
+      trusted: Option[String],
+      identified: Option[TlsContext.Identity],
+      older: Boolean
+  ): js.Object =
+    val options = js.Dynamic.literal()
+    options.secureOptions = negotiatedOnce
+    if older then options.maxVersion = "TLSv1.2"
+    trusted.foreach { pem =>
+      // Node takes text with no certificate in it as no authority at all, and says nothing.
+      if !pem.contains("-----BEGIN CERTIFICATE-----") then
+        throw new TlsException("No certificate to trust was read from the PEM text")
+      options.ca = pem
+    }
+    identified.foreach { (certificateChain, privateKey) =>
+      options.cert = certificateChain
+      options.key = privateKey
+    }
+    try NodeTls.createSecureContext(options)
+    catch
+      case js.JavaScriptException(error) =>
+        throw new TlsException(s"The certificates were not accepted: ${describe(error.asInstanceOf[js.Dynamic])}")
+
+  /** The secure context `context` asks for: its own, or one made of its PEM text, or none where it asks for nothing but
+    * Node's defaults.
+    */
+  private def secured(context: TlsContext): js.UndefOr[js.Object] =
+    if context.own != null then context.own.nn
+    else if context.trusted.isEmpty && context.identified.isEmpty && !context.older then js.undefined
+    else secureContext(context.trusted, context.identified, context.older)
+
+  private def options(protocols: Seq[String], secure: js.UndefOr[js.Object]): js.Dynamic =
     val options = js.Dynamic.literal()
     // A secure context says whether it is negotiated once, and Node's own is told so here.
-    if context.secure.isEmpty then options.secureOptions = negotiatedOnce
-    context.secure.foreach(secure => options.secureContext = secure)
+    if secure.isEmpty then options.secureOptions = negotiatedOnce
+    secure.foreach(secure => options.secureContext = secure)
     if protocols.nonEmpty then options.ALPNProtocols = js.Array(protocols*)
     options
 
-  def clientContext(protocols: Seq[String], context: TlsContext, pool: Buffers | Null): Context =
-    Tls.wire(protocols) // which says if a name is not one
+  def clientContext(context: TlsContext, pool: Buffers | Null): Context =
+    val nodeContext = secured(context)
     new Context:
       def secure(under: Connection, serverName: String | Null): Resource[SecureConnection] =
         NodeSecured.resource(under, client = true, verifying = false) { stream =>
-          val connecting = options(protocols, context)
+          val connecting = options(context.offered, nodeContext)
           connecting.socket = stream
           // The name is what the server's certificate is checked against, and what the server is asked for (SNI),
           // unless it is an address, which is not to be asked for.
@@ -89,27 +124,26 @@ private[tls] object Platform:
         }
       def free(): Unit = ()
 
-  def serverContext(
-      protocols: Seq[String],
-      context: TlsContext,
-      pool: Buffers | Null,
-      requireClientCertificate: Boolean
-  ): Context =
-    Tls.wire(protocols)
-    if !context.hasIdentity then
+  def serverContext(context: TlsContext, pool: Buffers | Null): Context =
+    // One of the application's own may say who the server is, for all that is known.
+    if context.own == null && context.identified.isEmpty then
       throw new TlsException("A server needs a certificate and its key: the context has none")
+    val nodeContext = secured(context)
+    // Who the server is by the name a client asks for, where it is another by one: a secure context each.
+    val byName: Map[String, js.Object] =
+      context.named.map((name, identity) => name -> secureContext(context.trusted, Some(identity), context.older))
     new Context:
       def secure(under: Connection, serverName: String | Null): Resource[SecureConnection] =
-        NodeSecured.resource(under, client = false, verifying = requireClientCertificate) { stream =>
-          val accepting = options(protocols, context)
+        NodeSecured.resource(under, client = false, verifying = context.certified) { stream =>
+          val accepting = options(context.offered, nodeContext)
           accepting.isServer = true
-          if context.byName.nonEmpty then
+          if byName.nonEmpty then
             // Who the server is to this client, by the name it asks for: nothing, for the context's own.
             accepting.SNICallback = (
                 (name: String, chosen: js.Function2[js.Any, js.Any, Unit]) =>
-                  chosen(null, context.byName.get(name.toLowerCase).fold[js.Any](js.undefined)(identity))
+                  chosen(null, byName.get(name.toLowerCase).fold[js.Any](js.undefined)(identity))
             ): js.Function2[String, js.Function2[js.Any, js.Any, Unit], Unit]
-          if requireClientCertificate then
+          if context.certified then
             // Node then refuses a client that gives no certificate. One that gives a certificate it does not trust it
             // lets through, for whoever made the socket to refuse: see `NodeSecured`.
             accepting.requestCert = true

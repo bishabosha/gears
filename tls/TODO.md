@@ -13,8 +13,8 @@ What is open after the TLS module and the buffer work, in the order it is best d
 
 ## TLS gaps
 
-4. ~~Client certificates.~~ Done: `Tls.server(requireClientCertificate = true)`, and a client's context that says
-   who it is. Not done: asking without requiring, and telling the application whose certificate it was. On Node a
+4. ~~Client certificates.~~ Done: a server's context that is `requiringClientCertificate`, and a client's context
+   that says who it is. Not done: asking without requiring, and telling the application whose certificate it was. On Node a
    certificate that is not trusted is refused by asking the socket's handle (`ssl.verifyError`), which is not of
    Node's documented interface: the suites fail if a Node no longer has it.
 5. Session resumption. Tried and parked on the branch `gears-tls-session-resumption`: the three libraries have no
@@ -22,7 +22,7 @@ What is open after the TLS module and the buffer work, in the order it is best d
    Node hand each one to the caller to keep). A server on every platform already gives its clients sessions to come
    back with: it is a client of this library that always does a whole handshake.
 6. ~~Choosing a server certificate by the name the client asks for, and reloading certificates.~~ Done:
-   `identityFor` on a context of PEM text, and on the JVM key managers that choose (`NewSunX509`). Names are matched
+   `identityFor` on a context, on every platform: on the JVM by key managers of the library's own. Names are matched
    whole: no patterns. Reloading is a new `Tls.server`, with nothing changed in one that is in use.
 7. ~~JVM difference: half-close fails after a TLS 1.2 peer ends its output.~~ Done, as a rule of every platform:
    with TLS 1.2 a peer's end of output ends ours too, as the JDK has it, and with TLS 1.3 each direction ends on its

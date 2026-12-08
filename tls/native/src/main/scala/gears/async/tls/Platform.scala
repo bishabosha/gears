@@ -60,6 +60,9 @@ private object glue:
 private[tls] object Platform:
   import glue.*
 
+  /** No context of the platform's own is taken: OpenSSL is set up from PEM text. */
+  type Own = Nothing
+
   /** What a connection's engine has of the pool: what it has for the peer, as it is sent, and what the peer wrote. What
     * the peer sent, and what it has for the peer until that is taken, OpenSSL keeps itself.
     */
@@ -141,23 +144,18 @@ private[tls] object Platform:
       gears_tls_context_identity(context, chain.at(0), chain.length, key.at(0), key.length) < 0
     then throw failure("The certificate and its key were not accepted")
 
-  def clientContext(protocols: Seq[String], settings: TlsContext, pool: Buffers | Null): Context =
-    context(server = false, protocols, pool) { context =>
+  def clientContext(settings: TlsContext, pool: Buffers | Null): Context =
+    context(server = false, settings.offered, pool) { context =>
       trust(context, settings)
-      settings.identity.foreach(identify(context, _))
+      settings.identified.foreach(identify(context, _))
       if settings.older && gears_tls_context_older_only(context) < 0 then throw failure("TLS 1.2 could not be set")
     }
 
-  def serverContext(
-      protocols: Seq[String],
-      settings: TlsContext,
-      pool: Buffers | Null,
-      requireClientCertificate: Boolean
-  ): Context =
-    context(server = true, protocols, pool) { context =>
+  def serverContext(settings: TlsContext, pool: Buffers | Null): Context =
+    context(server = true, settings.offered, pool) { context =>
       identify(
         context,
-        settings.identity.getOrElse(
+        settings.identified.getOrElse(
           throw new TlsException("A server needs a certificate and its key: the context has none")
         )
       )
@@ -170,7 +168,7 @@ private[tls] object Platform:
         } >= 0
         if !taken then throw failure(s"The certificate and its key for `$name` were not accepted")
       }
-      if requireClientCertificate then
+      if settings.certified then
         trust(context, settings)
         if gears_tls_context_require_peer(context) < 0 then
           throw failure("The server could not be set to ask for certificates")

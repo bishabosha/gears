@@ -37,8 +37,8 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
   test("a client and a server shake hands, agree on a protocol, and exchange bytes both ways") {
     Async.fromSync:
       val (near, far) = pair()
-      Tls.server(localhost, protocols = Seq("h2", "http/1.1")).use { server =>
-        Tls.client(trusting, protocols = Seq("http/1.1", "h2")).use { client =>
+      Tls.server(localhost.protocols("h2", "http/1.1")).use { server =>
+        Tls.client(trusting.protocols("http/1.1", "h2")).use { client =>
           val serving = Future {
             server.secure(far).use { connection =>
               val heard = string(connection.readOrNull())
@@ -169,7 +169,7 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
   test("a server that requires a certificate of its clients takes a client whose certificate it trusts") {
     Async.fromSync:
       val (near, far) = pair()
-      Tls.server(serverTrustingClients, requireClientCertificate = true).use { server =>
+      Tls.server(serverTrustingClients.requiringClientCertificate).use { server =>
         Tls.client(clientWithCertificate).use { client =>
           val serving = Future {
             server.secure(far).use { connection =>
@@ -192,7 +192,7 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
     */
   private def refusedByServer(server: TlsContext, client: TlsContext)(using Async.Spawn): Unit =
     val (near, far) = pair()
-    Tls.server(server, requireClientCertificate = true).use { server =>
+    Tls.server(server.requiringClientCertificate).use { server =>
       Tls.client(client).use { client =>
         val serving = Future(server.secure(far).use(_ => ()))
         val told = intercept[TlsException]:
@@ -316,8 +316,8 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
   test("a client that speaks none of a server's protocols is refused") {
     Async.fromSync:
       val (near, far) = pair()
-      Tls.server(localhost, protocols = Seq("h2")).use { server =>
-        Tls.client(trusting, protocols = Seq("spdy/3")).use { client =>
+      Tls.server(localhost.protocols("h2")).use { server =>
+        Tls.client(trusting.protocols("spdy/3")).use { client =>
           val serving = Future(server.secure(far).use(_ => ()))
           intercept[TlsException](client.secure(near, "localhost").use(_ => ()))
           val refused = serving.awaitResult

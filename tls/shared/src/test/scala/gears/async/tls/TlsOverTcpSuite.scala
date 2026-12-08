@@ -7,6 +7,7 @@ import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
 import gears.async.io.IpStreams
+import gears.async.io.Resolving
 import gears.async.io.testkit.BufferArena
 import gears.async.streams.ByteChunk
 import gears.async.streams.Chunk
@@ -21,7 +22,7 @@ import java.nio.ByteBuffer
 /** TLS over the streams' TCP connections, on the loopback, over `backend`: a server whose connections are secured as
   * they are accepted, and clients of it.
   */
-abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams })
+abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams & Resolving })
     extends munit.FunSuite
     with TlsTestSupport:
 
@@ -77,14 +78,14 @@ abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams })
   test("a server secures the connections it accepts, and echoes what its clients send, by name and by address") {
     Io.run(using backend):
       val message = Array.tabulate[Byte](500_000)(i => (i * 17 + i / 4096).toByte)
-      val names = List("localhost", "127.0.0.1") // the certificate is of both
+      val names = List("localhost", "127.0.0.1", "connected by name") // the certificate is of the first two
       tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0)).use { listener =>
-        Tls.server(TlsFixtures.localhost, protocols = Seq("echo")).use { securing =>
+        Tls.server(TlsFixtures.localhost.protocols("echo")).use { server =>
           val serving = Future {
             listener.accepts
               .take(names.length)
               .map { accepted =>
-                Stream.resource(securing.secure(accepted)).flatMap { secure =>
+                server.secured(accepted).flatMap { secure =>
                   secure.reads.through(secure.writes) ++ Stream.evalSink(secure.endOfOutput())
                 }
               }
@@ -92,17 +93,20 @@ abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams })
               .foreachDrop
           }
           val address = listener.address.asInstanceOf[IpSocketAddress]
-          Tls.client(TlsFixtures.trusting, protocols = Seq("echo")).use { client =>
+          Tls.client(TlsFixtures.trusting.protocols("echo")).use { client =>
             for name <- names do
-              tcp.connect(address).use { connection =>
-                client.secure(connection, name).use { secure =>
-                  assertEquals(secure.protocol, Some("echo"))
-                  // The echo comes back as it is sent: read beside the write, or both ends would wait on full buffers.
-                  val echoed = Future(all(secure))
-                  secure.write(ByteChunk.wrap(message))
-                  secure.endOfOutput()
-                  assert(java.util.Arrays.equals(echoed.await, message), name)
-                }
+              // The last by the host's name alone, which is then the server's too.
+              val connecting =
+                if name == names.last then client.connect("localhost", address.port)
+                else client.secure(tcp.connect(address), name)
+              connecting.use { secure =>
+                assertEquals(secure.protocol, Some("echo"))
+                // The echo comes back as it is sent: read beside the write, or both ends would wait on full buffers.
+                val echoed = Future(all(secure))
+                secure.write(ByteChunk.wrap(message))
+                secure.endOfOutput()
+                val answer = echoed.await
+                assert(java.util.Arrays.equals(answer, message), name)
               }
           }
           serving.await
