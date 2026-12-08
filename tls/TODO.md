@@ -5,10 +5,8 @@ What is open after the TLS module and the buffer work, in the order it is best d
 ## Next
 
 1. ~~Cross-platform TLS test.~~ Done: `tlsInteropJVM/testFull` runs every pair of the three as processes.
-2. ~~HTTP/1 building blocks in streams.~~ Done: `ByteReader` (numbers, exact counts, lines, bounded sub-sources),
-   `ByteWriter` (the same written, kept until flushed) and `ByteChunk.masked`. Not done, as they are a protocol's own
-   and not a stream's: chunked bodies, HPACK, and the SHA-1 and Base64 of WebSocket's handshake, which Scala Native
-   and Scala.js do not have in their Java libraries.
+2. ~~HTTP/1 building blocks in streams.~~ Withdrawn: a buffered reader and writer were written and taken out again,
+   as they were shaped by one protocol. What a protocol needs to read is left to the work on that protocol.
 3. ~~Decide the OpenSSL version range on Native.~~ Done: 3 and 4, each tested with `tlsNativeOpenssl <major>`; a
    later major is refused when compiling. The CI jobs for it (`test-tls`, `test-tls-native`) have never been run.
 
@@ -44,4 +42,3 @@ What is open after the TLS module and the buffer work, in the order it is best d
 ## Housekeeping
 
 16. Uninstall Homebrew's `s2n`, left from the spike.
-17. Push `gears-tls`: its latest commits are local only.

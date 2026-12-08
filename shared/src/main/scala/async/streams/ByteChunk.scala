@@ -22,17 +22,3 @@ object ByteChunk:
         while i < leaf.size do
           dest.put(leaf.at(i))
           i += 1
-
-  /** `bytes` masked as WebSocket masks a frame's payload (RFC 6455 §5.3), which is also how they are unmasked: each
-    * exclusive-or'd with a byte of `key`, its four taken in turn from the highest, as the key is written in a frame.
-    * `phase` is how many bytes of the payload came before these, for a payload masked in pieces.
-    */
-  def masked(bytes: Chunk[Byte], key: Int, phase: Long = 0): Chunk[Byte] =
-    val values = bytes.toArray
-    var i = 0
-    var at = (phase & 3).toInt
-    while i < values.length do
-      values(i) = (values(i) ^ (key >>> (24 - 8 * at))).toByte
-      at = (at + 1) & 3
-      i += 1
-    wrap(values)
