@@ -9,8 +9,7 @@ import gears.async.io.IpSocketAddress
 import gears.async.io.IpStreams
 import gears.async.io.testkit.BufferArena
 import gears.async.streams.ByteChunk
-import gears.async.streams.ByteReader
-import gears.async.streams.ByteWriter
+import gears.async.streams.Chunk
 import gears.async.streams.Resource
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -33,6 +32,47 @@ abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams })
       out.write(chunk.toArray)
       chunk = connection.readOrNull()
     out.toByteArray
+
+  /** What a test needs to read lines and counted bodies from `connection`: it keeps what it read beyond them. */
+  private final class Reading(connection: Connection):
+    private var kept = new Array[Byte](0)
+
+    /** Reads more, and answers whether there was more. */
+    private def more()(using Async): Boolean =
+      val chunk = connection.readOrNull()
+      if chunk == null then false
+      else
+        kept = kept ++ chunk.toArray
+        true
+
+    /** The next line without its CRLF, or null at the end. */
+    def line()(using Async): String | Null =
+      var end = kept.indexOf('\n'.toByte)
+      while end < 0 && more() do end = kept.indexOf('\n'.toByte)
+      if end < 0 then
+        assertEquals(kept.length, 0, "the connection ended within a line")
+        null
+      else
+        val line = new String(kept, 0, end - 1, java.nio.charset.StandardCharsets.ISO_8859_1)
+        kept = kept.drop(end + 1)
+        line
+
+    /** The next `count` bytes. */
+    def bytes(count: Int)(using Async): Array[Byte] =
+      val out = new java.io.ByteArrayOutputStream(count)
+      while out.size() < count do
+        if kept.isEmpty then
+          val continued = more()
+          assert(continued, "the connection ended within a body")
+        val taken = math.min(count - out.size(), kept.length)
+        out.write(kept, 0, taken)
+        kept = kept.drop(taken)
+      out.toByteArray
+
+    def ended()(using Async): Boolean = kept.isEmpty && !more()
+
+  private def latin1(text: String): Chunk[Byte] =
+    ByteChunk.wrap(text.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1))
 
   test("a server secures the connections it accepts, and echoes what its clients send, by name and by address") {
     Io.run(using backend):
@@ -130,7 +170,7 @@ abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams })
     }
 
   for secured <- List(false, true) do
-    test(s"requests of HTTP/1's shape are answered over one connection, read and written as a protocol is${
+    test(s"requests of HTTP/1's shape are answered over one connection, read by line and by length${
         if secured then ", over TLS" else ""
       }") {
       Io.run(using backend):
@@ -138,20 +178,14 @@ abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams })
           Tls.server(TlsFixtures.localhost).use { securing =>
             // Each request is a line, a length, and a body of that length, which is sent back.
             def serve(connection: Connection)(using Async): Unit =
-              val reader = ByteReader(connection)
-              val writer = ByteWriter(connection)
-              var line = reader.readLine()
+              val reading = Reading(connection)
+              var line = reading.line()
               while line != null do
-                val length = reader.readLine().nn.stripPrefix("Content-Length: ").toInt
-                assertEquals(reader.readLine(), "")
-                writer.writeLatin1(s"HTTP/1.1 200 OK\r\nContent-Length: $length\r\nX-Asked: $line\r\n\r\n")
-                val body = reader.take(length)
-                var chunk = body.readOrNull()
-                while chunk != null do
-                  writer.write(chunk)
-                  chunk = body.readOrNull()
-                writer.flush()
-                line = reader.readLine()
+                val length = reading.line().nn.stripPrefix("Content-Length: ").toInt
+                assertEquals(reading.line(), "")
+                connection.write(latin1(s"HTTP/1.1 200 OK\r\nContent-Length: $length\r\nX-Asked: $line\r\n\r\n"))
+                connection.write(ByteChunk.wrap(reading.bytes(length)))
+                line = reading.line()
               connection.endOfOutput()
             val serving = Future {
               listener.accepts
@@ -164,25 +198,24 @@ abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams })
                 .foreachDrop
             }
             def ask(connection: Connection)(using Async.Spawn): Unit =
-              val reader = ByteReader(connection)
-              val writer = ByteWriter(connection)
+              val reading = Reading(connection)
               for (size, index) <- List(0, 10, 100_000, 3).zipWithIndex do
                 val body = Array.tabulate[Byte](size)(i => (i * 17 + index).toByte)
-                writer.writeLatin1(s"POST /$index HTTP/1.1\r\nContent-Length: $size\r\n\r\n")
-                writer.flush()
+                connection.write(latin1(s"POST /$index HTTP/1.1\r\nContent-Length: $size\r\n\r\n"))
                 // A large body is read back beside its writing, or both ends would wait on full buffers.
                 val answered = Future {
-                  assertEquals(reader.readLine(), "HTTP/1.1 200 OK")
-                  assertEquals(reader.readLine(), s"Content-Length: $size")
-                  assertEquals(reader.readLine(), s"X-Asked: POST /$index HTTP/1.1")
-                  assertEquals(reader.readLine(), "")
-                  reader.readExactly(size).toArray
+                  assertEquals(reading.line(), "HTTP/1.1 200 OK")
+                  assertEquals(reading.line(), s"Content-Length: $size")
+                  assertEquals(reading.line(), s"X-Asked: POST /$index HTTP/1.1")
+                  assertEquals(reading.line(), "")
+                  reading.bytes(size)
                 }
-                writer.write(body)
-                writer.flush()
-                assert(java.util.Arrays.equals(answered.await, body), s"request $index")
+                connection.write(ByteChunk.wrap(body))
+                val answer = answered.await
+                assert(java.util.Arrays.equals(answer, body), s"request $index")
               connection.endOfOutput()
-              assert(reader.ended())
+              val ended = reading.ended()
+              assert(ended)
             val address = listener.address.asInstanceOf[IpSocketAddress]
             Tls.client(TlsFixtures.trusting).use { client =>
               tcp.connect(address).use { connection =>
