@@ -16,29 +16,6 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
 
   import TlsFixtures.*
 
-  /** One end of a connection in memory: what it writes the other reads, in order, and an empty chunk is the end. */
-  private final class MemoryConnection(in: UnboundedChannel[Chunk[Byte]], out: UnboundedChannel[Chunk[Byte]])
-      extends Connection:
-    private var ended = false
-    @volatile var written = 0L
-    def readOrNull()(using Async): Chunk[Byte] | Null =
-      if ended then null
-      else
-        val chunk = in.read().toOption.get
-        if chunk.isEmpty then
-          ended = true
-          null
-        else chunk
-    def write(bytes: Chunk[Byte])(using Async): Unit =
-      written += bytes.size
-      if bytes.nonEmpty then out.sendImmediately(bytes)
-    def endOfOutput()(using Async): Unit = out.sendImmediately(Chunk.empty)
-
-  private def pair(): (MemoryConnection, MemoryConnection) =
-    val one = UnboundedChannel[Chunk[Byte]]()
-    val other = UnboundedChannel[Chunk[Byte]]()
-    (MemoryConnection(one, other), MemoryConnection(other, one))
-
   private def text(value: String): Chunk[Byte] = ByteChunk.wrap(value.getBytes(StandardCharsets.UTF_8))
 
   private def string(bytes: Chunk[Byte] | Null): String =

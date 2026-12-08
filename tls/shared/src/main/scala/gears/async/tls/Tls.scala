@@ -22,6 +22,10 @@ final class TlsException(message: String) extends IOException(message)
   * With TLS 1.3 each direction ends on its own: after the peer's end of output this end can go on writing. Before it,
   * with TLS 1.2, an end is of both: the read that meets the peer's end ends this connection's output too, and a write
   * after it fails with an `IOException`.
+  *
+  * A connection is negotiated once. A peer that asks to negotiate it again, as TLS 1.2 allows and TLS 1.3 does not, is
+  * refused. The peer is told no, which the usual libraries end the connection for, and on the JVM, whose library can't
+  * say no and go on, the connection fails with a `TlsException`.
   */
 trait SecureConnection extends Connection:
 

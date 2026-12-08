@@ -23,7 +23,9 @@ What is open after the TLS module and the buffer work, in the order it is best d
    whole: no patterns. Reloading is a new `Tls.server`, with nothing changed in one that is in use.
 7. ~~JVM difference: half-close fails after a TLS 1.2 peer ends its output.~~ Done, as a rule of every platform:
    with TLS 1.2 a peer's end of output ends ours too, as the JDK has it, and with TLS 1.3 each direction ends on its
-   own. Still open: TLS 1.2 renegotiation is refused on Native, and not looked at on the JVM and Node.
+   own. And a peer that asks to negotiate a TLS 1.2 connection again is refused on every platform: told no by
+   OpenSSL, on Native and within Node, and on the JVM, whose engine can't say no, by failing the connection. Native's
+   refusal has no test: nothing there can ask. On Node a secure context of the application's own must say so itself.
 8. Native default trust on macOS is OpenSSL's bundle file, not the keychain.
 9. ~~Linux has never been run for the Native glue.~~ Done: CI runs it.
 

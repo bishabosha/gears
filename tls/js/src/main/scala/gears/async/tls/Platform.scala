@@ -26,6 +26,11 @@ private[tls] object NodeTls extends js.Object:
   val TLSSocket: js.Dynamic = js.native
 
 @js.native
+@JSImport("node:crypto", JSImport.Namespace)
+private[tls] object NodeCrypto extends js.Object:
+  val constants: js.Dynamic = js.native
+
+@js.native
 @JSImport("node:stream", JSImport.Namespace)
 private[tls] object NodeStreams extends js.Object:
   val Duplex: js.Dynamic = js.native
@@ -58,8 +63,13 @@ private[tls] object Platform:
       if js.typeOf(error.message) == "string" then error.message.asInstanceOf[String].trim else error.toString
     if js.typeOf(error.code) == "string" then s"$message (${error.code})" else message
 
+  /** What has OpenSSL, within Node, negotiate a connection once: a peer that asks again is told no. */
+  def negotiatedOnce: js.Any = NodeCrypto.constants.SSL_OP_NO_RENEGOTIATION
+
   private def options(protocols: Seq[String], context: TlsContext): js.Dynamic =
     val options = js.Dynamic.literal()
+    // A secure context says whether it is negotiated once, and Node's own is told so here.
+    if context.secure.isEmpty then options.secureOptions = negotiatedOnce
     context.secure.foreach(secure => options.secureContext = secure)
     if protocols.nonEmpty then options.ALPNProtocols = js.Array(protocols*)
     options
@@ -365,6 +375,29 @@ private final class NodeSecured(
       else None
     agreedVersion = String.valueOf(socket.getProtocol())
     agreedCipher = String.valueOf(socket.getCipher().name)
+
+  /** For the tests: asks the peer to negotiate the connection again, as nothing of a connection's does, and waits for
+    * what comes of it, which is a failure if the peer refuses.
+    */
+  private[tls] def renegotiate()(using Async): Unit =
+    var done = false
+    var error: js.Any = null
+    val begun = socket.renegotiate(
+      js.Dynamic.literal(),
+      ((failed: js.Any) =>
+        done = true
+        error = failed
+      ): js.Function1[js.Any, Unit]
+    )
+    if js.typeOf(begun) == "boolean" && !begun.asInstanceOf[Boolean] then
+      throw new TlsException("The connection could not be negotiated again")
+    while !done && failure == null do
+      pump()
+      if !done && failure == null && !under.readBuffer(pushing) then
+        throw new TlsException("The peer closed the connection as it was asked to negotiate it again")
+    if failure != null then throw failure.nn
+    if !js.isUndefined(error) && error != null then
+      throw new TlsException(Platform.describe(error.asInstanceOf[js.Dynamic]))
 
   def protocol: Option[String] = agreedProtocol
   def version: String = agreedVersion

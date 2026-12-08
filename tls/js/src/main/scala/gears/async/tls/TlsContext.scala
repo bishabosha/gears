@@ -63,7 +63,10 @@ object TlsContext:
     */
   val system: TlsContext = new TlsContext(js.undefined, None, None, Map.empty, own = false)
 
-  /** A secure context of the application's own, as `tls.createSecureContext` made it. */
+  /** A secure context of the application's own, as `tls.createSecureContext` made it. Whether a peer may ask to
+    * negotiate a connection of its again is then the application's to say, as it is made: the contexts made here refuse
+    * (`secureOptions`, with OpenSSL's `SSL_OP_NO_RENEGOTIATION`).
+    */
   def apply(secureContext: js.Object): TlsContext = new TlsContext(secureContext, None, None, Map.empty, own = true)
 
   /** A client that trusts the certificates in `pem`, and no others: a bundle of authorities, or one server's own. */
@@ -90,6 +93,7 @@ object TlsContext:
       older: Boolean
   ): js.Object =
     val options = js.Dynamic.literal()
+    options.secureOptions = Platform.negotiatedOnce
     if older then options.maxVersion = "TLSv1.2"
     trusted.foreach { pem =>
       // Node takes text with no certificate in it as no authority at all, and says nothing.
