@@ -10,11 +10,12 @@ final class TlsContext private (
     trusted: Option[String],
     identified: Option[(String, String)],
     named: Map[String, (String, String)],
-    own: Boolean
+    own: Boolean,
+    older: Boolean = false
 ):
   /** Who a server is by the name a client asks for, where it is another by one: a secure context each. */
   private[tls] val byName: Map[String, js.Object] =
-    named.map((name, identity) => name -> TlsContext.secureContext(trusted, Some(identity)))
+    named.map((name, identity) => name -> TlsContext.secureContext(trusted, Some(identity), older))
 
   /** Whether it says who its holder is, as a server must: one of the application's own may, for all that is known. */
   private[tls] def hasIdentity: Boolean = own || identified.nonEmpty
@@ -32,14 +33,14 @@ final class TlsContext private (
     */
   def trusting(pem: String): TlsContext =
     made()
-    TlsContext.of(Some(pem), identified, named)
+    TlsContext.of(Some(pem), identified, named, older)
 
   /** This context, as `certificateChain`, with its key, as `TlsContext.identity` takes them: who a server is, and the
     * certificate a client gives a server that asks for one.
     */
   def identity(certificateChain: String, privateKey: String): TlsContext =
     made()
-    TlsContext.of(trusted, Some((certificateChain, privateKey)), named)
+    TlsContext.of(trusted, Some((certificateChain, privateKey)), named, older)
 
   /** This context, of a server that to a client asking for the server `serverName` is `certificateChain` instead, with
     * its key: the name as the client writes it, whatever its case, and no pattern. A client that asks for no name, or
@@ -48,7 +49,12 @@ final class TlsContext private (
   def identityFor(serverName: String, certificateChain: String, privateKey: String): TlsContext =
     made()
     require(serverName.nonEmpty, "A server's name is not empty")
-    TlsContext.of(trusted, identified, named.updated(serverName.toLowerCase, (certificateChain, privateKey)))
+    TlsContext.of(trusted, identified, named.updated(serverName.toLowerCase, (certificateChain, privateKey)), older)
+
+  /** This context, speaking TLS 1.2 and nothing later: for the tests of what differs there. */
+  private[tls] def olderOnly: TlsContext =
+    made()
+    TlsContext.of(trusted, identified, named, older = true)
 
 object TlsContext:
 
@@ -72,13 +78,19 @@ object TlsContext:
   private def of(
       trusted: Option[String],
       identified: Option[(String, String)],
-      named: Map[String, (String, String)]
+      named: Map[String, (String, String)],
+      older: Boolean = false
   ): TlsContext =
-    new TlsContext(secureContext(trusted, identified), trusted, identified, named, own = false)
+    new TlsContext(secureContext(trusted, identified, older), trusted, identified, named, own = false, older)
 
   /** A secure context of Node's that trusts `trusted`, or what Node does, and is `identified`, if anyone. */
-  private def secureContext(trusted: Option[String], identified: Option[(String, String)]): js.Object =
+  private def secureContext(
+      trusted: Option[String],
+      identified: Option[(String, String)],
+      older: Boolean
+  ): js.Object =
     val options = js.Dynamic.literal()
+    if older then options.maxVersion = "TLSv1.2"
     trusted.foreach { pem =>
       // Node takes text with no certificate in it as no authority at all, and says nothing.
       if !pem.contains("-----BEGIN CERTIFICATE-----") then

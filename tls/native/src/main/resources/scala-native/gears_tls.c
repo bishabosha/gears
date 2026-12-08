@@ -233,6 +233,12 @@ int gears_tls_context_identity_for(gears_tls_context *context, const char *name,
     return 1;
 }
 
+// Has a context speak TLS 1.2 and nothing later: for the tests of what differs there. 1, or a failure.
+int gears_tls_context_older_only(gears_tls_context *context) {
+    ERR_clear_error();
+    return SSL_CTX_set_max_proto_version(context->ctx, TLS1_2_VERSION) == 1 ? 1 : GEARS_TLS_FAILED;
+}
+
 // Has a server ask each client for a certificate, and refuse one that gives none, or one the context does not trust.
 // 1, or a failure.
 int gears_tls_context_require_peer(gears_tls_context *context) {

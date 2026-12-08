@@ -40,6 +40,7 @@ private object glue:
   ): CInt = extern
   def gears_tls_context_protocols(context: Ptr[Byte], protocols: Ptr[Byte], size: CInt): CInt = extern
   def gears_tls_context_require_peer(context: Ptr[Byte]): CInt = extern
+  def gears_tls_context_older_only(context: Ptr[Byte]): CInt = extern
 
   def gears_tls_new(context: Ptr[Byte], name: CString): Ptr[Byte] = extern
   def gears_tls_free(tls: Ptr[Byte]): Unit = extern
@@ -144,6 +145,7 @@ private[tls] object Platform:
     context(server = false, protocols, pool) { context =>
       trust(context, settings)
       settings.identity.foreach(identify(context, _))
+      if settings.older && gears_tls_context_older_only(context) < 0 then throw failure("TLS 1.2 could not be set")
     }
 
   def serverContext(
@@ -159,6 +161,7 @@ private[tls] object Platform:
           throw new TlsException("A server needs a certificate and its key: the context has none")
         )
       )
+      if settings.older && gears_tls_context_older_only(context) < 0 then throw failure("TLS 1.2 could not be set")
       settings.named.foreach { case (name, (certificateChain, privateKey)) =>
         val chain = certificateChain.getBytes(StandardCharsets.US_ASCII)
         val key = privateKey.getBytes(StandardCharsets.US_ASCII)

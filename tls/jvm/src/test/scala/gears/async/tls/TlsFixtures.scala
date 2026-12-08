@@ -49,8 +49,8 @@ object TlsFixtures:
     keyManagers(KeyManagerFactory.getDefaultAlgorithm, (localhostCertificate, localhostKey))
 
   /** A context that is `localhost` if `identified`, and trusts the certificate `trusted`, or the JDK's if none. */
-  private def context(identified: Boolean, trusted: Option[String]): TlsContext =
-    val ssl = SSLContext.getInstance("TLS")
+  private def context(identified: Boolean, trusted: Option[String], versions: String = "TLS"): TlsContext =
+    val ssl = SSLContext.getInstance(versions)
     ssl.init(if identified then keyManagers else null, trusted.map(trustManagers).orNull, null)
     TlsContext(ssl)
 
@@ -59,6 +59,11 @@ object TlsFixtures:
 
   /** A client that trusts `localhost`'s certificate. */
   val trusting: TlsContext = context(identified = false, Some(localhostCertificate))
+
+  /** A client that trusts `localhost`'s certificate, and speaks TLS 1.2 and nothing later: a context of that version
+    * has its clients do so.
+    */
+  val trustingOlder: TlsContext = context(identified = false, Some(localhostCertificate), versions = "TLSv1.2")
 
   /** A client that trusts another certificate, and not `localhost`'s. */
   val trustingAnother: TlsContext = context(identified = false, Some(otherCertificate))

@@ -30,6 +30,8 @@ private[tls] final class Secured(engine: Engine, under: Connection) extends Secu
   private var freed = false
   private var outputEnded = false
   private var inputEnded = false
+  private var endedWithPeer = false // the output was ended by the peer's end, as TLS before 1.3 has it
+  private var underOutputEnded = false // under `writing`
 
   private inline def locked[A](inline body: A): A = engine.synchronized {
     if freed then throw new IOException("The connection has been released")
@@ -78,7 +80,18 @@ private[tls] final class Secured(engine: Engine, under: Connection) extends Secu
             read = true
             reading = false
           case Engine.Signal.Ended =>
-            locked { inputEnded = true }
+            // Before TLS 1.3 an end is of both directions: the notice of ours answers the peer's. The JDK's engine
+            // does so whatever is asked of it, and what it does is what every platform's is made to do.
+            val answered = locked {
+              inputEnded = true
+              val both = !outputEnded && engine.version != "TLSv1.3"
+              if both then
+                outputEnded = true
+                endedWithPeer = true
+                engine.end()
+              both
+            }
+            if answered then flushQuietly()
             reading = false
           case Engine.Signal.WantsInput =>
             flush() // what it answered the last with, if anything
@@ -103,7 +116,11 @@ private[tls] final class Secured(engine: Engine, under: Connection) extends Secu
       try
         while src.hasRemaining do
           locked {
-            if outputEnded then throw new IOException("The connection's output has been ended")
+            if outputEnded then
+              throw new IOException(
+                if endedWithPeer then "The connection's output ended with the peer's, as an end is of both in TLS 1.2"
+                else "The connection's output has been ended"
+              )
             engine.write(src)
           }
           flush() // which is also what makes the engine room, where it took nothing
@@ -122,8 +139,10 @@ private[tls] final class Secured(engine: Engine, under: Connection) extends Secu
           engine.end()
         first
       }
-      if first then
-        flush()
+      if first then flush()
+      // Also where the output was ended with the peer's: the connection underneath has not been told.
+      if !underOutputEnded then
+        underOutputEnded = true
         under.endOfOutput()
     finally turn.release()
 

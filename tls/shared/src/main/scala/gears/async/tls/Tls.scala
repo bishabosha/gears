@@ -18,6 +18,10 @@ final class TlsException(message: String) extends IOException(message)
   * and what is read from it is what the peer wrote to its own. It ends as a connection does: the peer's end of output
   * is the end of `reads`, and `endOfOutput` ends its own, both as TLS ends them, which tells an end from a stream that
   * was cut. A stream that is cut short fails the read that meets it, with a `TlsException`.
+  *
+  * With TLS 1.3 each direction ends on its own: after the peer's end of output this end can go on writing. Before it,
+  * with TLS 1.2, an end is of both: the read that meets the peer's end ends this connection's output too, and a write
+  * after it fails with an `IOException`.
   */
 trait SecureConnection extends Connection:
 
