@@ -9,8 +9,13 @@ final class TlsContext private (
     private[tls] val secure: js.UndefOr[js.Object],
     trusted: Option[String],
     identified: Option[(String, String)],
+    named: Map[String, (String, String)],
     own: Boolean
 ):
+  /** Who a server is by the name a client asks for, where it is another by one: a secure context each. */
+  private[tls] val byName: Map[String, js.Object] =
+    named.map((name, identity) => name -> TlsContext.secureContext(trusted, Some(identity)))
+
   /** Whether it says who its holder is, as a server must: one of the application's own may, for all that is known. */
   private[tls] def hasIdentity: Boolean = own || identified.nonEmpty
 
@@ -27,35 +32,52 @@ final class TlsContext private (
     */
   def trusting(pem: String): TlsContext =
     made()
-    TlsContext.of(Some(pem), identified)
+    TlsContext.of(Some(pem), identified, named)
 
   /** This context, as `certificateChain`, with its key, as `TlsContext.identity` takes them: who a server is, and the
     * certificate a client gives a server that asks for one.
     */
   def identity(certificateChain: String, privateKey: String): TlsContext =
     made()
-    TlsContext.of(trusted, Some((certificateChain, privateKey)))
+    TlsContext.of(trusted, Some((certificateChain, privateKey)), named)
+
+  /** This context, of a server that to a client asking for the server `serverName` is `certificateChain` instead, with
+    * its key: the name as the client writes it, whatever its case, and no pattern. A client that asks for no name, or
+    * for one that none was given for, is answered as the context itself.
+    */
+  def identityFor(serverName: String, certificateChain: String, privateKey: String): TlsContext =
+    made()
+    require(serverName.nonEmpty, "A server's name is not empty")
+    TlsContext.of(trusted, identified, named.updated(serverName.toLowerCase, (certificateChain, privateKey)))
 
 object TlsContext:
 
   /** Node's default: a client that trusts the authorities Node is built with, or what its own settings name instead
     * (`NODE_EXTRA_CA_CERTS`, `--use-system-ca`).
     */
-  val system: TlsContext = new TlsContext(js.undefined, None, None, own = false)
+  val system: TlsContext = new TlsContext(js.undefined, None, None, Map.empty, own = false)
 
   /** A secure context of the application's own, as `tls.createSecureContext` made it. */
-  def apply(secureContext: js.Object): TlsContext = new TlsContext(secureContext, None, None, own = true)
+  def apply(secureContext: js.Object): TlsContext = new TlsContext(secureContext, None, None, Map.empty, own = true)
 
   /** A client that trusts the certificates in `pem`, and no others: a bundle of authorities, or one server's own. */
-  def trusting(pem: String): TlsContext = of(Some(pem), None)
+  def trusting(pem: String): TlsContext = of(Some(pem), None, Map.empty)
 
   /** A server that is `certificateChain`, its certificate followed by the chain from it to a root, with the
     * certificate's unencrypted private key, each as PEM text.
     */
   def identity(certificateChain: String, privateKey: String): TlsContext =
-    of(None, Some((certificateChain, privateKey)))
+    of(None, Some((certificateChain, privateKey)), Map.empty)
 
-  private def of(trusted: Option[String], identified: Option[(String, String)]): TlsContext =
+  private def of(
+      trusted: Option[String],
+      identified: Option[(String, String)],
+      named: Map[String, (String, String)]
+  ): TlsContext =
+    new TlsContext(secureContext(trusted, identified), trusted, identified, named, own = false)
+
+  /** A secure context of Node's that trusts `trusted`, or what Node does, and is `identified`, if anyone. */
+  private def secureContext(trusted: Option[String], identified: Option[(String, String)]): js.Object =
     val options = js.Dynamic.literal()
     trusted.foreach { pem =>
       // Node takes text with no certificate in it as no authority at all, and says nothing.
@@ -67,11 +89,9 @@ object TlsContext:
       options.cert = certificateChain
       options.key = privateKey
     }
-    val secure =
-      try NodeTls.createSecureContext(options)
-      catch
-        case js.JavaScriptException(error) =>
-          throw new TlsException(
-            s"The certificates were not accepted: ${Platform.describe(error.asInstanceOf[js.Dynamic])}"
-          )
-    new TlsContext(secure, trusted, identified, own = false)
+    try NodeTls.createSecureContext(options)
+    catch
+      case js.JavaScriptException(error) =>
+        throw new TlsException(
+          s"The certificates were not accepted: ${Platform.describe(error.asInstanceOf[js.Dynamic])}"
+        )

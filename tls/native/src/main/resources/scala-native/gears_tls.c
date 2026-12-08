@@ -36,12 +36,29 @@ enum {
     GEARS_TLS_WANTS_INPUT = -3  // nothing more can be done until more of what the peer sent is given
 };
 
+// Who a server is to a client that asks for it by one name.
+typedef struct {
+    char *name;
+    X509 *certificate;
+    STACK_OF(X509) *chain;
+    EVP_PKEY *key;
+} gears_tls_named;
+
 typedef struct {
     SSL_CTX *ctx;
     int server;
     unsigned char *protocols; // the protocols to offer or accept, as ALPN writes them: each a length and its name
     unsigned int protocols_size;
+    gears_tls_named *named; // who it is by name, where it is another by one
+    int named_count;
 } gears_tls_context;
+
+static void free_named(gears_tls_named *named) {
+    OPENSSL_free(named->name);
+    X509_free(named->certificate);
+    sk_X509_pop_free(named->chain, X509_free);
+    EVP_PKEY_free(named->key);
+}
 
 typedef struct {
     SSL *ssl;
@@ -98,6 +115,8 @@ void gears_tls_context_free(gears_tls_context *context) {
     if (context == NULL) return;
     SSL_CTX_free(context->ctx);
     free(context->protocols);
+    for (int i = 0; i < context->named_count; i++) free_named(&context->named[i]);
+    free(context->named);
     free(context);
 }
 
@@ -126,34 +145,92 @@ int gears_tls_context_trust_pem(gears_tls_context *context, const char *pem, int
     return count;
 }
 
-// Gives a server its certificate, with the chain to it, and the key of it, each PEM text. 1, or a failure.
+// A certificate with the chain to it, and the key of it, read from PEM text: the first certificate is the one, the
+// rest what leads from it to a root. 1, with the three to be freed by the caller, or 0.
+static int read_identity(const char *chain, int chain_size, const char *key, int key_size, X509 **certificate,
+                         STACK_OF(X509) **rest, EVP_PKEY **pkey) {
+    *certificate = NULL;
+    *pkey = NULL;
+    *rest = sk_X509_new_null();
+    BIO *bio = BIO_new_mem_buf(chain, chain_size);
+    if (*rest == NULL || bio == NULL) goto failed;
+    X509 *read;
+    while ((read = PEM_read_bio_X509(bio, NULL, NULL, NULL)) != NULL) {
+        if (*certificate == NULL) *certificate = read;
+        else if (sk_X509_push(*rest, read) == 0) { X509_free(read); goto failed; }
+    }
+    BIO_free(bio);
+    bio = NULL;
+    if (*certificate == NULL) goto failed;
+    ERR_clear_error(); // the read that found no more certificates
+
+    bio = BIO_new_mem_buf(key, key_size);
+    if (bio == NULL) goto failed;
+    *pkey = PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
+    BIO_free(bio);
+    bio = NULL;
+    if (*pkey == NULL) goto failed;
+    return 1;
+failed:
+    if (bio != NULL) BIO_free(bio);
+    X509_free(*certificate);
+    sk_X509_pop_free(*rest, X509_free);
+    *certificate = NULL;
+    *rest = NULL;
+    return 0;
+}
+
+// Gives a context its certificate, with the chain to it, and the key of it, each PEM text: who a server is, and what
+// a client gives a server that asks for a certificate. 1, or a failure: a key that is not the certificate's is one.
 int gears_tls_context_identity(gears_tls_context *context, const char *chain, int chain_size, const char *key,
                                int key_size) {
     ERR_clear_error();
-    int ok = 0, count = 0;
-    BIO *bio = BIO_new_mem_buf(chain, chain_size);
-    if (bio == NULL) return GEARS_TLS_FAILED;
     X509 *certificate;
-    ok = 1;
-    while (ok && (certificate = PEM_read_bio_X509(bio, NULL, NULL, NULL)) != NULL) {
-        // The first is the server's own, the rest what leads from it to a root.
-        if (count == 0) ok = SSL_CTX_use_certificate(context->ctx, certificate) == 1;
-        else ok = SSL_CTX_add1_chain_cert(context->ctx, certificate) == 1;
-        X509_free(certificate);
-        count++;
-    }
-    BIO_free(bio);
-    if (!ok || count == 0) return GEARS_TLS_FAILED;
-    ERR_clear_error();
-
-    bio = BIO_new_mem_buf(key, key_size);
-    if (bio == NULL) return GEARS_TLS_FAILED;
-    EVP_PKEY *pkey = PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL);
-    BIO_free(bio);
-    if (pkey == NULL) return GEARS_TLS_FAILED;
-    ok = SSL_CTX_use_PrivateKey(context->ctx, pkey) == 1 && SSL_CTX_check_private_key(context->ctx) == 1;
+    STACK_OF(X509) *rest;
+    EVP_PKEY *pkey;
+    if (!read_identity(chain, chain_size, key, key_size, &certificate, &rest, &pkey)) return GEARS_TLS_FAILED;
+    int ok = SSL_CTX_use_cert_and_key(context->ctx, certificate, pkey, rest, 1) == 1;
+    X509_free(certificate);
+    sk_X509_pop_free(rest, X509_free);
     EVP_PKEY_free(pkey);
     return ok ? 1 : GEARS_TLS_FAILED;
+}
+
+// A server's choice of who it is, as a handshake comes to it: what was given for the name the client asks for, if
+// anything was, and else the context's own. 1, or 0 to fail the handshake.
+static int choose_identity(SSL *ssl, void *arg) {
+    gears_tls_context *context = arg;
+    const char *asked = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+    if (asked == NULL) return 1;
+    for (int i = 0; i < context->named_count; i++) {
+        gears_tls_named *named = &context->named[i];
+        if (OPENSSL_strcasecmp(asked, named->name) == 0)
+            return SSL_use_cert_and_key(ssl, named->certificate, named->key, named->chain, 1) == 1;
+    }
+    return 1;
+}
+
+// Gives a server another certificate and key, as `gears_tls_context_identity` takes them, to be who it is to a client
+// that asks for the server `name`. 1, or a failure.
+int gears_tls_context_identity_for(gears_tls_context *context, const char *name, const char *chain, int chain_size,
+                                   const char *key, int key_size) {
+    ERR_clear_error();
+    gears_tls_named named = {0};
+    if (!read_identity(chain, chain_size, key, key_size, &named.certificate, &named.chain, &named.key))
+        return GEARS_TLS_FAILED;
+    named.name = OPENSSL_strdup(name);
+    gears_tls_named *grown = NULL;
+    // A key that is not the certificate's is found here, and not as the first client asks.
+    if (named.name != NULL && X509_check_private_key(named.certificate, named.key) == 1)
+        grown = realloc(context->named, (size_t)(context->named_count + 1) * sizeof *grown);
+    if (grown == NULL) {
+        free_named(&named);
+        return GEARS_TLS_FAILED;
+    }
+    context->named = grown;
+    context->named[context->named_count++] = named;
+    SSL_CTX_set_cert_cb(context->ctx, choose_identity, context);
+    return 1;
 }
 
 // Has a server ask each client for a certificate, and refuse one that gives none, or one the context does not trust.

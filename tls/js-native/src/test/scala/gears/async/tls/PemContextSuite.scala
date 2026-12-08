@@ -12,5 +12,8 @@ class PemContextSuite extends munit.FunSuite with TlsTestSupport:
         Tls.server(TlsContext.identity(TlsPems.otherCertificate, TlsPems.localhostKey)).use(_ => ())
       intercept[TlsException](Tls.server(TlsContext.identity("not PEM", "not PEM")).use(_ => ()))
       intercept[TlsException](Tls.server(TlsContext.system).use(_ => ()))
+      intercept[TlsException]:
+        val another = TlsFixtures.localhost.identityFor("other.test", TlsPems.otherCertificate, TlsPems.localhostKey)
+        Tls.server(another).use(_ => ())
       intercept[TlsException](Tls.client(TlsContext.trusting("not PEM")).use(_ => ()))
   }

@@ -27,18 +27,25 @@ object TlsPems:
       |""".stripMargin
   )
 
-  /** Another certificate, of another name and another key, which `localhost`'s is not signed by. */
-  val otherCertificate =
+  /** Another certificate, of another name, `other.test`, which `localhost`'s is not signed by, and its key. */
+  val (otherCertificate, otherKey) = (
     """
       |-----BEGIN CERTIFICATE-----
-      |MIIBmDCCAT6gAwIBAgIUGYb6bg+YmD/NpZrMeSW+yP7N584wCgYIKoZIzj0EAwIw
-      |FTETMBEGA1UEAwwKb3RoZXIudGVzdDAgFw0yNjEyMDQxNDExNDhaGA8yMTI2MTEx
-      |MDE0MTE0OFowFTETMBEGA1UEAwwKb3RoZXIudGVzdDBZMBMGByqGSM49AgEGCCqG
-      |SM49AwEHA0IABGLDOmv2Tpvq4RGVsMfJl4YYqi6aq2MWuJLhmLbX2ER+ZMBCMO3D
-      |TELyNHtzY4g5c8QP6hr0RmIxr4NaWACbBOKjajBoMB0GA1UdDgQWBBTne/KFfUP9
-      |xj2dtA6QMcGRjzRyezAfBgNVHSMEGDAWgBTne/KFfUP9xj2dtA6QMcGRjzRyezAP
-      |BgNVHRMBAf8EBTADAQH/MBUGA1UdEQQOMAyCCm90aGVyLnRlc3QwCgYIKoZIzj0E
-      |AwIDSAAwRQIhALQ1lPIo8tR+gyWwbeaEBKopxTp/jXHAFbTQ9LnHrso/AiBFyLxJ
-      |I97U+lf41QtnC4bXWQH4FFqIagAWaatB2wEYxg==
+      |MIIBdzCCAR2gAwIBAgIUFxSg1eGM685aBMKS0t0XY9HsQyswCgYIKoZIzj0EAwIw
+      |FTETMBEGA1UEAwwKb3RoZXIudGVzdDAgFw0yNjEyMDgyMDI1MTVaGA8yMTI2MTEx
+      |NDIwMjUxNVowFTETMBEGA1UEAwwKb3RoZXIudGVzdDBZMBMGByqGSM49AgEGCCqG
+      |SM49AwEHA0IABCoLjnC4dWVhNmx0Pp/8i4wFyC5HisMWFjQQAhu8/mCqrfZZ8+z1
+      |+t4bVoBkYXkjVdu5nmEvL7NCvHptrrHcnWCjSTBHMB0GA1UdDgQWBBRTPPYk+Wsy
+      |RVdPRBtGHsLIGce90TAVBgNVHREEDjAMggpvdGhlci50ZXN0MA8GA1UdEwEB/wQF
+      |MAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhAORUve7rV9JF4Lmyo+AjF+or4kTVCRVu
+      |xRQvAjTnY/CpAiAMFAX46MSTBSnuwyDGrXORf32VWtmB/OcwDGvqtVzMag==
       |-----END CERTIFICATE-----
+      |""".stripMargin,
+    """
+      |-----BEGIN PRIVATE KEY-----
+      |MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg+gszuGHCda12sGQx
+      |pwr4Jrj6Rek+soymCtkj2Zbif1ChRANCAAQqC45wuHVlYTZsdD6f/IuMBcguR4rD
+      |FhY0EAIbvP5gqq32WfPs9freG1aAZGF5I1XbuZ5hLy+zQrx6ba6x3J1g
+      |-----END PRIVATE KEY-----
       |""".stripMargin
+  )

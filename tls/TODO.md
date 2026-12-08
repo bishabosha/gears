@@ -18,7 +18,9 @@ What is open after the TLS module and the buffer work, in the order it is best d
    certificate that is not trusted is refused by asking the socket's handle (`ssl.verifyError`), which is not of
    Node's documented interface: the suites fail if a Node no longer has it.
 5. Session resumption.
-6. Choosing a server certificate by the name the client asks for, and reloading certificates.
+6. ~~Choosing a server certificate by the name the client asks for, and reloading certificates.~~ Done:
+   `identityFor` on a context of PEM text, and on the JVM key managers that choose (`NewSunX509`). Names are matched
+   whole: no patterns. Reloading is a new `Tls.server`, with nothing changed in one that is in use.
 7. JVM differences: half-close fails after a TLS 1.2 peer ends its output, and TLS 1.2 renegotiation is not switched
    off.
 8. Native default trust on macOS is OpenSSL's bundle file, not the keychain.
