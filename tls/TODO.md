@@ -17,7 +17,10 @@ What is open after the TLS module and the buffer work, in the order it is best d
    who it is. Not done: asking without requiring, and telling the application whose certificate it was. On Node a
    certificate that is not trusted is refused by asking the socket's handle (`ssl.verifyError`), which is not of
    Node's documented interface: the suites fail if a Node no longer has it.
-5. Session resumption.
+5. Session resumption. Tried and parked on the branch `gears-tls-session-resumption`: the three libraries have no
+   way in common to keep a client's sessions (the JDK's `SSLContext` keeps its own and hands none over; OpenSSL and
+   Node hand each one to the caller to keep). A server on every platform already gives its clients sessions to come
+   back with: it is a client of this library that always does a whole handshake.
 6. ~~Choosing a server certificate by the name the client asks for, and reloading certificates.~~ Done:
    `identityFor` on a context of PEM text, and on the JVM key managers that choose (`NewSunX509`). Names are matched
    whole: no patterns. Reloading is a new `Tls.server`, with nothing changed in one that is in use.
