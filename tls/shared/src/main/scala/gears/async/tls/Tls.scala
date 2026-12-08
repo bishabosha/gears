@@ -1,10 +1,15 @@
 package gears.async.tls
 
 import gears.async.Async
+import gears.async.io.Io
+import gears.async.io.IpStreams
+import gears.async.io.Resolving
 import gears.async.streams.Buffers
 import gears.async.streams.Resource
+import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.net.Connection
+import gears.async.streams.net.tcp
 
 import java.io.IOException
 import java.nio.charset.StandardCharsets
@@ -49,6 +54,23 @@ trait TlsClient:
     */
   def secure(connection: Connection, serverName: String): Resource[SecureConnection]
 
+  /** The connection that `connecting` makes, secured to the server `serverName` as `secure` does, as one resource:
+    * releasing it ends the secured connection, and then releases the one underneath.
+    * {{{
+    * client.secure(tcp.connect(address), "example.org").use { connection => ... }
+    * }}}
+    */
+  final def secure(connecting: Resource[Connection], serverName: String): Resource[SecureConnection] = Resource:
+    secure(connecting.acquire(), serverName).acquire()
+
+  /** A connection to `port` at `host`, a name or an address, secured to the server of that name: `tcp.connect`, and
+    * `secure` with the host as the server's name.
+    */
+  final def connect(host: String, port: Int)(using
+      io: Io[IpStreams & Resolving],
+      support: StreamApp.IoSupport
+  ): Resource[SecureConnection] = secure(tcp.connect(host, port), host)
+
 /** What an application secures the connections it accepts with. */
 trait TlsServer:
 
@@ -58,53 +80,53 @@ trait TlsServer:
     */
   def secure(connection: Connection): Resource[SecureConnection]
 
-/** TLS over the streams' connections. What a client or a server is set up with is a `TlsContext`, which each platform
-  * makes its own way, from what its TLS library takes: see `TlsContext` there. `TlsContext.system` is on every one.
+  /** `connection` secured, as a stream of the one secured connection, for a server that works on what it accepts in
+    * streams:
+    * {{{
+    * listener.accepts.map(server.secured(_).flatMap(serve)).parJoin(listener.connections)
+    * }}}
+    * The handshake is done where the stream is run, and not where it is made: beside the others', in a stage that runs
+    * its streams in parallel, so that a client that is slow about its own keeps no other waiting.
+    */
+  final def secured(connection: Connection): Stream[SecureConnection] = Stream.resource(secure(connection))
+
+/** TLS over the streams' connections. What a client or a server is set up with is a `TlsContext`, made of PEM text the
+  * same way on every platform.
   */
 object Tls:
 
-  /** A client set up with `context`, by default the platform's own, and offering `protocols` as the application
-    * protocols it speaks (ALPN), most preferred first, if any are given. A server's certificate is always checked,
-    * against what the context trusts and against the name it was asked for by: there is no setting that leaves that
-    * out. A context that says who the client is gives a server that asks for a certificate that one.
+  /** A client set up with `context`, by default the platform's own. A server's certificate is always checked, against
+    * what the context trusts and against the name it was asked for by: there is no setting that leaves that out. A
+    * context that says who the client is gives a server that asks for a certificate that one.
     *
     * Its connections encrypt and decrypt in buffers that are the client's, made as the platform makes them for its
     * backend (`support.buffers`, or on the JVM its direct buffers) and freed when it is released: `connections` of them
     * can be secured at once, and one secured beyond that waits for another to be released.
     */
-  def client(context: TlsContext = TlsContext.system, protocols: Seq[String] = Nil, connections: Int = 32)(using
+  def client(context: TlsContext = TlsContext.system, connections: Int = 32)(using
       support: StreamApp.IoSupport
   ): Resource[TlsClient] = Resource:
-    val made = Platform.clientContext(protocols, context, pool(connections))
+    val made = Platform.clientContext(context, pool(connections))
     Resource.onRelease(made.free())
     new TlsClient:
       def secure(connection: Connection, serverName: String): Resource[SecureConnection] =
         require(serverName.nonEmpty, "A server has a name, or an address")
         made.secure(connection, serverName)
 
-  /** A server set up with `context`, which says who it is, accepting `protocols` as application protocols (ALPN), most
-    * preferred first, if any are given: a client that offers some, and none of these, is refused. Its buffers are as a
-    * client's: `connections` of them can be secured at once.
+  /** A server set up with `context`, which says who it is. Its buffers are as a client's: `connections` of them can be
+    * secured at once.
     *
-    * Who it is may depend on the name a client asks for, where the context says so: see `TlsContext`. Its settings are
+    * Who it is may depend on the name a client asks for, where the context says so (`identityFor`). Its settings are
     * read once, so a server whose certificate has been renewed is a new one made with it, for the connections accepted
     * from then on, while this one is kept until those it secured have ended.
-    *
-    * With `requireClientCertificate` it asks each client for a certificate, and refuses one that gives none, or one
-    * that the context does not trust: the handshake fails with a `TlsException`. The client is told by TLS, which with
-    * TLS 1.3 is after its own handshake is done: its next read fails.
     */
-  def server(
-      context: TlsContext,
-      protocols: Seq[String] = Nil,
-      connections: Int = 32,
-      requireClientCertificate: Boolean = false
-  )(using support: StreamApp.IoSupport): Resource[TlsServer] = Resource:
-    val made = Platform.serverContext(protocols, context, pool(connections), requireClientCertificate)
-    Resource.onRelease(made.free())
-    new TlsServer:
-      def secure(connection: Connection): Resource[SecureConnection] =
-        made.secure(connection, null)
+  def server(context: TlsContext, connections: Int = 32)(using support: StreamApp.IoSupport): Resource[TlsServer] =
+    Resource:
+      val made = Platform.serverContext(context, pool(connections))
+      Resource.onRelease(made.free())
+      new TlsServer:
+        def secure(connection: Connection): Resource[SecureConnection] =
+          made.secure(connection, null)
 
   /** The buffers of `connections` connections, as many each and as large as the platform's library wants: none where it
     * keeps its own.

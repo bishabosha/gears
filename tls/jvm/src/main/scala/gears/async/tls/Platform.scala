@@ -33,14 +33,12 @@ private[tls] object Platform:
     val provider = SSLContext.getDefault.getProvider
     s"${provider.getName} of Java ${Runtime.version}"
 
-  private def context(
-      server: Boolean,
-      protocols: Seq[String],
-      ssl: SSLContext,
-      pool: Buffers | Null,
-      requireClientCertificate: Boolean
-  ): Context =
-    Tls.wire(protocols) // which says if a name is not one
+  /** A context of the platform's own: an `SSLContext`. */
+  type Own = SSLContext
+
+  private def context(server: Boolean, settings: TlsContext, ssl: SSLContext, pool: Buffers | Null): Context =
+    val protocols = settings.offered
+    val versions = if settings.older then Set("TLSv1.2") else Versions
     new EngineContext(pool.nn, BuffersEach):
       def engine(serverName: String | Null, buffers: IndexedSeq[ByteBuffer]): Engine =
         // The name is what the server is asked for (SNI), unless it is an address, and what its certificate is checked
@@ -48,27 +46,31 @@ private[tls] object Platform:
         val engine = if serverName == null then ssl.createSSLEngine() else ssl.createSSLEngine(serverName, -1)
         engine.setUseClientMode(!server)
         // Of what the context has on for an engine of this kind, which is the application's to say, and the JDK's.
-        engine.setEnabledProtocols(engine.getEnabledProtocols.filter(Versions.contains))
+        engine.setEnabledProtocols(engine.getEnabledProtocols.filter(versions.contains))
         val parameters = engine.getSSLParameters
         // Without this a client checks that the certificate is trusted, and not whose it is.
         if !server then parameters.setEndpointIdentificationAlgorithm("HTTPS")
         // On the parameters, and not the engine, whose own setting they replace.
-        if requireClientCertificate then parameters.setNeedClientAuth(true)
+        if server && settings.certified then parameters.setNeedClientAuth(true)
         if protocols.nonEmpty then parameters.setApplicationProtocols(protocols.toArray)
         engine.setSSLParameters(parameters)
         new JsseEngine(engine, buffers)
       def free(): Unit = ()
 
-  def clientContext(protocols: Seq[String], context: TlsContext, pool: Buffers | Null): Context =
-    this.context(server = false, protocols, context.ssl, pool, requireClientCertificate = false)
+  def clientContext(settings: TlsContext, pool: Buffers | Null): Context =
+    val ssl =
+      if settings.own != null then settings.own.nn
+      else if settings.trusted.isEmpty && settings.identified.isEmpty then SSLContext.getDefault
+      else Pem.context(settings)
+    context(server = false, settings, ssl, pool)
 
-  def serverContext(
-      protocols: Seq[String],
-      context: TlsContext,
-      pool: Buffers | Null,
-      requireClientCertificate: Boolean
-  ): Context =
-    this.context(server = true, protocols, context.ssl, pool, requireClientCertificate)
+  def serverContext(settings: TlsContext, pool: Buffers | Null): Context =
+    val ssl =
+      if settings.own != null then settings.own.nn
+      else if settings.identified.isEmpty then
+        throw new TlsException("A server needs a certificate and its key: the context has none")
+      else Pem.context(settings)
+    context(server = true, settings, ssl, pool)
 
   /** An `SSLEngine` as an engine: what it asks to be done between its calls (its tasks, and the wraps and unwraps a
     * handshake is made of) is done here, until it wants more from the peer. It wraps and unwraps between buffers, and

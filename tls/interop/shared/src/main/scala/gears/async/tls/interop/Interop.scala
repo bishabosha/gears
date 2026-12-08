@@ -49,13 +49,14 @@ object Interop extends TlsTestSupport:
 
   private def server(certified: Boolean)(using Io[IpStreams], Async.Spawn): Unit =
     tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0)).use { listener =>
-      val context = if certified then TlsFixtures.serverTrustingClients else TlsFixtures.localhost
-      Tls.server(context, protocols = Protocols, requireClientCertificate = certified).use { securing =>
+      val context =
+        if certified then TlsFixtures.serverTrustingClients.requiringClientCertificate else TlsFixtures.localhost
+      Tls.server(context.protocols(Protocols*)).use { server =>
         say(s"PORT ${listener.address.asInstanceOf[IpSocketAddress].port}")
         listener.accepts
           .take(1)
           .map { accepted =>
-            Stream.resource(securing.secure(accepted)).flatMap { secure =>
+            server.secured(accepted).flatMap { secure =>
               secure.reads.through(secure.writes) ++ Stream.evalSink(secure.endOfOutput())
             }
           }
@@ -75,7 +76,7 @@ object Interop extends TlsTestSupport:
   private def client(port: Int, certified: Boolean)(using Io[IpStreams], Async.Spawn): Unit =
     val message = Array.tabulate[Byte](Size)(i => (i * 29 + i / 513).toByte)
     val context = if certified then TlsFixtures.clientWithCertificate else TlsFixtures.trusting
-    Tls.client(context, protocols = Protocols).use { client =>
+    Tls.client(context.protocols(Protocols*)).use { client =>
       tcp.connect(IpSocketAddress(IpAddress.IPv4Loopback, port)).use { connection =>
         client.secure(connection, "localhost").use { secure =>
           if !secure.protocol.contains("interop") then
