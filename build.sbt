@@ -306,6 +306,28 @@ lazy val tls =
     // Tested in memory, and over real sockets: a backend of the platform's, and the testkit's buffers.
     .dependsOn(root, ioPoller % Test, ioTestkit % Test)
 
+// HTTP/1.1 over the streams' connections, plain or secured (`http`), as what sttp's client and tapir's server run
+// on: both take gears' capability as their effect (`Async ?=> X`).
+lazy val http =
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+    .crossType(CrossType.Pure)
+    .in(file("http"))
+    .settings(
+      name := "gears-http",
+      publish / skip := true,
+      libraryDependencies ++= Seq(
+        "com.softwaremill.sttp.client4" %% "core" % "4.1.5",
+        "com.softwaremill.sttp.tapir" %% "tapir-server" % "1.14.2",
+        munit % Test
+      ),
+      testFrameworks += MUnitFramework
+    )
+    .jsSettings(jsWasmSettings)
+    .jsSettings(Test / parallelExecution := false) // one event loop runs every suite
+    .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
+    .nativeSettings(tlsNativeLinking)
+    .dependsOn(tls % "compile->compile;test->test", ioPoller % Test, ioTestkit % Test)
+
 // The platforms' TLS against each other (`tls/interop`): one program, a TLS server or a client of one, built for each
 // platform, and a suite on the JVM that runs every pair of them as processes, which `tlsInteropJVM/testFull` does. The
 // suite is told how each is run by the build, which is what links them.

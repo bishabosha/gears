@@ -1,0 +1,180 @@
+package gears.async.http
+
+import gears.async.Async
+import gears.async.default.given
+import gears.async.streams.ByteChunk
+import gears.async.streams.Chunk
+import gears.async.streams.net.Connection
+
+import java.io.ByteArrayOutputStream
+import java.nio.charset.StandardCharsets.ISO_8859_1
+
+import sttp.model.Header
+import sttp.model.Method
+import sttp.model.StatusCode
+
+/** HTTP/1.1 read from and written to bytes in memory. */
+class Http1Suite extends munit.FunSuite:
+
+  /** A connection that is read as `incoming`, a part at a time, and keeps what is written to it. */
+  private final class Wire(incoming: Seq[Array[Byte]]) extends Connection:
+    private var left = incoming.toList
+    private val out = new ByteArrayOutputStream
+    def readOrNull()(using Async): Chunk[Byte] | Null = left match
+      case Nil          => null
+      case part :: rest =>
+        left = rest
+        ByteChunk.wrap(part)
+    def write(bytes: Chunk[Byte])(using Async): Unit = out.write(bytes.toArray)
+    def endOfOutput()(using Async): Unit = ()
+    def written: String = new String(out.toByteArray, ISO_8859_1)
+
+  private def whole(text: String): Wire = new Wire(Seq(text.getBytes(ISO_8859_1)))
+
+  /** `text` as it arrives a byte at a time: nothing may depend on where what is read was split. */
+  private def byByte(text: String): Wire = new Wire(text.getBytes(ISO_8859_1).toSeq.map(Array(_)))
+
+  private def text(bytes: Array[Byte]): String = new String(bytes, ISO_8859_1)
+
+  private val Two =
+    "POST /first?x=1 HTTP/1.1\r\nHost: example.org\r\nContent-Length: 5\r\n\r\nhello" +
+      "GET /second HTTP/1.1\r\nhost: example.org\r\n\r\n"
+
+  test("requests that follow each other are read, each with its body, wherever what arrives is split") {
+    Async.fromSync:
+      for wire <- List(whole(Two), byByte(Two)) do
+        val http = new Http1(wire)
+        val first = http.readRequestHead().nn
+        assertEquals((first.method, first.target), (Method.POST, "/first?x=1"))
+        assertEquals(first.headers, Seq(Header("Host", "example.org"), Header("Content-Length", "5")))
+        val body = text(Http1.all(http.requestBody(first)))
+        assertEquals(body, "hello")
+        val second = http.readRequestHead().nn
+        assertEquals(
+          (second.method, second.target, second.header("Host")),
+          (Method.GET, "/second", Some("example.org"))
+        )
+        val none = Http1.all(http.requestBody(second))
+        assertEquals(none.length, 0)
+        val end = http.readRequestHead()
+        assertEquals(end, null)
+  }
+
+  test("a body that was not read is passed over before the next request") {
+    Async.fromSync:
+      val http = new Http1(byByte(Two))
+      val first = http.readRequestHead().nn
+      http.requestBody(first)
+      assert(http.bodyUnread)
+      val second = http.readRequestHead().nn
+      assertEquals(second.target, "/second")
+  }
+
+  private val InChunks =
+    "POST /upload HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n" +
+      "5\r\nhello\r\n" + "B;name=value\r\n, in chunks\r\n" + "0\r\nTrailing: dropped\r\n\r\n" +
+      "GET /after HTTP/1.1\r\n\r\n"
+
+  test("a body in chunks is read as its bytes, to its last chunk and what trails it") {
+    Async.fromSync:
+      for wire <- List(whole(InChunks), byByte(InChunks)) do
+        val http = new Http1(wire)
+        val head = http.readRequestHead().nn
+        val body = text(Http1.all(http.requestBody(head)))
+        assertEquals(body, "hello, in chunks")
+        val after = http.readRequestHead().nn
+        assertEquals(after.target, "/after")
+  }
+
+  test("a response's body is as long as it says, or goes on to the connection's end, or is none") {
+    Async.fromSync:
+      val http = new Http1(byByte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 204 No Content\r\n\r\n"))
+      val ok = http.readResponseHead()
+      assertEquals(ok.status, StatusCode.Ok)
+      val body = text(Http1.all(http.responseBody(Method.GET, ok)))
+      assertEquals(body, "ok")
+      val empty = http.readResponseHead()
+      assertEquals(empty.status, StatusCode.NoContent)
+      val none = Http1.all(http.responseBody(Method.GET, empty))
+      assertEquals(none.length, 0)
+
+      val closing = new Http1(byByte("HTTP/1.0 200 OK\r\n\r\nall that is left"))
+      val rest = closing.readResponseHead()
+      val left = text(Http1.all(closing.responseBody(Method.GET, rest)))
+      assertEquals(left, "all that is left")
+      assert(!Http1.keptAlive(rest.version, rest.headers))
+
+      // What answers a HEAD says the length a GET's body would have, and has none.
+      val head = new Http1(whole("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"))
+      val answered = head.readResponseHead()
+      val nothing = Http1.all(head.responseBody(Method.HEAD, answered))
+      assertEquals(nothing.length, 0)
+  }
+
+  private def refused(request: String)(using Async): HttpException =
+    intercept[HttpException]:
+      val http = new Http1(byByte(request))
+      val head = http.readRequestHead().nn
+      Http1.all(http.requestBody(head))
+
+  test("what is not HTTP, or could be read two ways, is refused") {
+    Async.fromSync:
+      refused("GET / HTTP/1.1\r\nHost : example.org\r\n\r\n")
+      refused("GET / HTTP/1.1\r\nHost: a\r\n continued\r\n\r\n")
+      refused("GET /a b HTTP/1.1\r\n\r\n")
+      refused("POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+      refused("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!")
+      refused("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n")
+      refused("POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nshort")
+      refused("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+      refused("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabc\r\n0\r\n\r\n")
+      assertEquals(refused("GET / HTTP/2.0\r\n\r\n").status, StatusCode.HttpVersionNotSupported)
+      assertEquals(refused("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n").status, StatusCode.NotImplemented)
+      val long = "GET / HTTP/1.1\r\n" + ("X-Fill: " + "x" * 1000 + "\r\n") * 100 + "\r\n"
+      assertEquals(refused(long).status, StatusCode.RequestHeaderFieldsTooLarge)
+      assertEquals(refused("GET /" + "x" * 100_000).status, StatusCode.RequestHeaderFieldsTooLarge)
+  }
+
+  test("what is written is read back as it was: a request with its length, and a response in chunks") {
+    Async.fromSync:
+      val out = whole("")
+      val writing = new Http1(out)
+      writing.writeRequestHead(
+        RequestHead(Method.PUT, "/item", Seq(Header("Host", "h"), Header("Content-Length", "3")))
+      )
+      writing.writeBody(Http1.bytes("abc".getBytes(ISO_8859_1)), 3)
+      writing.writeResponseHead(ResponseHead(StatusCode.Created, Seq(Header("Transfer-Encoding", "chunked"))))
+      val parts = List("in ", "", "chunks").iterator
+      writing.writeChunkedBody(new gears.async.streams.ByteSource:
+        def readOrNull()(using Async): Chunk[Byte] | Null =
+          if parts.hasNext then ByteChunk.wrap(parts.next().getBytes(ISO_8859_1)) else null)
+
+      val reading = new Http1(byByte(out.written))
+      val request = reading.readRequestHead().nn
+      assertEquals((request.method, request.target), (Method.PUT, "/item"))
+      val sent = text(Http1.all(reading.requestBody(request)))
+      assertEquals(sent, "abc")
+      val response = reading.readResponseHead()
+      assertEquals(response.status, StatusCode.Created)
+      val answered = text(Http1.all(reading.responseBody(Method.PUT, response)))
+      assertEquals(answered, "in chunks")
+  }
+
+  test("a header or a target that would begin another line is not written, nor a body of another length") {
+    Async.fromSync:
+      val http = new Http1(whole(""))
+      intercept[IllegalArgumentException]:
+        http.writeResponseHead(ResponseHead(StatusCode.Ok, Seq(Header("Location", "/a\r\nSet-Cookie: stolen"))))
+      intercept[IllegalArgumentException]:
+        http.writeResponseHead(ResponseHead(StatusCode.Ok, Seq(Header("Bad Name", "v"))))
+      intercept[IllegalArgumentException](http.writeRequestHead(RequestHead(Method.GET, "/a b", Nil)))
+      intercept[java.io.IOException](http.writeBody(Http1.bytes("abc".getBytes(ISO_8859_1)), 5))
+      intercept[java.io.IOException](http.writeBody(Http1.bytes("abc".getBytes(ISO_8859_1)), 2))
+  }
+
+  test("a connection is kept for the next message unless it says otherwise, and with HTTP/1.0 only if it says so") {
+    assert(Http1.keptAlive("HTTP/1.1", Nil))
+    assert(!Http1.keptAlive("HTTP/1.1", Seq(Header("Connection", "Close"))))
+    assert(!Http1.keptAlive("HTTP/1.0", Nil))
+    assert(Http1.keptAlive("HTTP/1.0", Seq(Header("connection", "foo, Keep-Alive"))))
+  }
