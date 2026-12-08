@@ -1,0 +1,23 @@
+package gears.async.http
+
+import gears.async.Async
+
+import sttp.monad.MonadError
+
+/** The effect that sttp's client and tapir's server are given here: a result that takes gears' capability to suspend
+  * where it is asked for. Code of this effect is direct: it runs where it is called, and suspends as gears code does.
+  */
+type Direct[X] = Async ?=> X
+
+/** `Direct` as the libraries ask to be told of an effect: one thing after another, and failures thrown. */
+object DirectMonad extends MonadError[Direct]:
+  def unit[T](t: T): Direct[T] = t
+  def map[T, T2](fa: Direct[T])(f: T => T2): Direct[T2] = f(fa)
+  def flatMap[T, T2](fa: Direct[T])(f: T => Direct[T2]): Direct[T2] = f(fa)
+  def error[T](t: Throwable): Direct[T] = throw t
+  protected def handleWrappedError[T](rt: Direct[T])(h: PartialFunction[Throwable, Direct[T]]): Direct[T] =
+    try rt
+    catch case e: Throwable if h.isDefinedAt(e) => h(e)
+  def ensure[T](f: Direct[T], e: => Direct[Unit]): Direct[T] =
+    try f
+    finally e
