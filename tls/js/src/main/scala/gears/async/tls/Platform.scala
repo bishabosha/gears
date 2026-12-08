@@ -68,7 +68,7 @@ private[tls] object Platform:
     Tls.wire(protocols) // which says if a name is not one
     new Context:
       def secure(under: Connection, serverName: String | Null): Resource[SecureConnection] =
-        NodeSecured.resource(under, client = true) { stream =>
+        NodeSecured.resource(under, client = true, verifying = false) { stream =>
           val connecting = options(protocols, context)
           connecting.socket = stream
           // The name is what the server's certificate is checked against, and what the server is asked for (SNI),
@@ -79,15 +79,25 @@ private[tls] object Platform:
         }
       def free(): Unit = ()
 
-  def serverContext(protocols: Seq[String], context: TlsContext, pool: Buffers | Null): Context =
+  def serverContext(
+      protocols: Seq[String],
+      context: TlsContext,
+      pool: Buffers | Null,
+      requireClientCertificate: Boolean
+  ): Context =
     Tls.wire(protocols)
-    if context.secure.isEmpty then
+    if !context.hasIdentity then
       throw new TlsException("A server needs a certificate and its key: the context has none")
     new Context:
       def secure(under: Connection, serverName: String | Null): Resource[SecureConnection] =
-        NodeSecured.resource(under, client = false) { stream =>
+        NodeSecured.resource(under, client = false, verifying = requireClientCertificate) { stream =>
           val accepting = options(protocols, context)
           accepting.isServer = true
+          if requireClientCertificate then
+            // Node then refuses a client that gives no certificate. One that gives a certificate it does not trust it
+            // lets through, for whoever made the socket to refuse: see `NodeSecured`.
+            accepting.requestCert = true
+            accepting.rejectUnauthorized = true
           js.Dynamic.newInstance(NodeTls.TLSSocket)(stream, accepting)
         }
       def free(): Unit = ()
@@ -100,8 +110,12 @@ private[tls] object Platform:
   * platforms, everything that waits is done by whoever reads, writes or ends, who lets Node take its turns (`settle`),
   * sends what Node then has (`flush`), and looks at what Node then says.
   */
-private final class NodeSecured(under: Connection, client: Boolean, start: js.Dynamic => js.Dynamic)
-    extends SecureConnection:
+private final class NodeSecured(
+    under: Connection,
+    client: Boolean,
+    verifying: Boolean,
+    start: js.Dynamic => js.Dynamic
+) extends SecureConnection:
   private val receiving = Semaphore(1) // what is read from underneath is pushed in the order it came
   private val writing = Semaphore(1) // a chunk goes out whole, after the one before
   private val sending = Semaphore(1) // what Node has for the peer is sent in the order it was written
@@ -146,7 +160,14 @@ private final class NodeSecured(under: Connection, client: Boolean, start: js.Dy
     ): js.Function1[js.Dynamic, Unit]
   )
   // A client's is the later of the two: it comes once the server's certificate has been accepted.
-  socket.on(if client then "secureConnect" else "secure", (() => secured = true): js.Function0[Unit])
+  socket.on(
+    if client then "secureConnect" else "secure",
+    (() =>
+      val refused = if verifying then NodeSecured.refusal(socket) else null
+      if refused == null then secured = true
+      else if failure == null then failure = new TlsException(s"The peer's certificate was not accepted: $refused")
+    ): js.Function0[Unit]
+  )
   socket.on("data", ((chunk: Uint8Array) => plain.enqueue(chunk)): js.Function1[Uint8Array, Unit])
   socket.on("end", (() => ended = true): js.Function0[Unit])
   socket.on("finish", (() => finished = true): js.Function0[Unit])
@@ -329,12 +350,29 @@ private final class NodeSecured(under: Connection, client: Boolean, start: js.Dy
 
 private object NodeSecured:
 
-  def resource(under: Connection, client: Boolean)(start: js.Dynamic => js.Dynamic): Resource[SecureConnection] =
+  def resource(under: Connection, client: Boolean, verifying: Boolean)(
+      start: js.Dynamic => js.Dynamic
+  ): Resource[SecureConnection] =
     Resource:
-      val secured = new NodeSecured(under, client, start)
+      val secured = new NodeSecured(under, client, verifying, start)
       Resource.onRelease(secured.release())
       secured.handshake()
       secured
+
+  /** Why the certificate the peer of `socket` gave is not trusted, or `null` if it is.
+    *
+    * A server's socket made as ours are, and not by a server of Node's, is not told by Node: Node checks the
+    * certificate, lets the handshake go on whatever came of the check, and leaves refusing to its server, which asks
+    * the socket's handle what came of it, as is done here. The handle is not of Node's documented interface, so a Node
+    * that has it no more is refused everything, and the suites say so.
+    */
+  def refusal(socket: js.Dynamic): String | Null =
+    val handle = socket.ssl
+    if js.typeOf(handle) != "object" || handle == null || js.typeOf(handle.verifyError) != "function" then
+      "this Node.js does not say whether it is trusted"
+    else
+      val error = handle.verifyError()
+      if js.isUndefined(error) || error == null then null else Platform.describe(error)
 
   /** A chunk of Node's as a buffer over the same memory. */
   def buffer(chunk: Uint8Array): ByteBuffer = TypedArrayBuffer.wrap(chunk.buffer, chunk.byteOffset, chunk.length)

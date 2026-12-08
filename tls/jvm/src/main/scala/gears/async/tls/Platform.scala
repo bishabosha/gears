@@ -33,7 +33,13 @@ private[tls] object Platform:
     val provider = SSLContext.getDefault.getProvider
     s"${provider.getName} of Java ${Runtime.version}"
 
-  private def context(server: Boolean, protocols: Seq[String], ssl: SSLContext, pool: Buffers | Null): Context =
+  private def context(
+      server: Boolean,
+      protocols: Seq[String],
+      ssl: SSLContext,
+      pool: Buffers | Null,
+      requireClientCertificate: Boolean
+  ): Context =
     Tls.wire(protocols) // which says if a name is not one
     new EngineContext(pool.nn, BuffersEach):
       def engine(serverName: String | Null, buffers: IndexedSeq[ByteBuffer]): Engine =
@@ -45,16 +51,23 @@ private[tls] object Platform:
         val parameters = engine.getSSLParameters
         // Without this a client checks that the certificate is trusted, and not whose it is.
         if !server then parameters.setEndpointIdentificationAlgorithm("HTTPS")
+        // On the parameters, and not the engine, whose own setting they replace.
+        if requireClientCertificate then parameters.setNeedClientAuth(true)
         if protocols.nonEmpty then parameters.setApplicationProtocols(protocols.toArray)
         engine.setSSLParameters(parameters)
         new JsseEngine(engine, buffers)
       def free(): Unit = ()
 
   def clientContext(protocols: Seq[String], context: TlsContext, pool: Buffers | Null): Context =
-    this.context(server = false, protocols, context.ssl, pool)
+    this.context(server = false, protocols, context.ssl, pool, requireClientCertificate = false)
 
-  def serverContext(protocols: Seq[String], context: TlsContext, pool: Buffers | Null): Context =
-    this.context(server = true, protocols, context.ssl, pool)
+  def serverContext(
+      protocols: Seq[String],
+      context: TlsContext,
+      pool: Buffers | Null,
+      requireClientCertificate: Boolean
+  ): Context =
+    this.context(server = true, protocols, context.ssl, pool, requireClientCertificate)
 
   /** An `SSLEngine` as an engine: what it asks to be done between its calls (its tasks, and the wraps and unwraps a
     * handshake is made of) is done here, until it wants more from the peer. It wraps and unwraps between buffers, and

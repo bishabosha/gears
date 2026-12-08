@@ -189,6 +189,73 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
       }
   }
 
+  test("a server that requires a certificate of its clients takes a client whose certificate it trusts") {
+    Async.fromSync:
+      val (near, far) = pair()
+      Tls.server(serverTrustingClients, requireClientCertificate = true).use { server =>
+        Tls.client(clientWithCertificate).use { client =>
+          val serving = Future {
+            server.secure(far).use { connection =>
+              val heard = string(connection.readOrNull())
+              connection.write(text(heard.reverse))
+              heard
+            }
+          }
+          client.secure(near, "localhost").use { connection =>
+            connection.write(text("hello"))
+            assertEquals(string(connection.readOrNull()), "olleh")
+          }
+          assertEquals(serving.await, "hello")
+        }
+      }
+  }
+
+  /** What a client is told by a server that refused its certificate, or its lack of one: its handshake fails, or, as
+    * with TLS 1.3, its next read does.
+    */
+  private def refusedByServer(server: TlsContext, client: TlsContext)(using Async.Spawn): Unit =
+    val (near, far) = pair()
+    Tls.server(server, requireClientCertificate = true).use { server =>
+      Tls.client(client).use { client =>
+        val serving = Future(server.secure(far).use(_ => ()))
+        val told = intercept[TlsException]:
+          client.secure(near, "localhost").use { connection =>
+            val refused = serving.awaitResult
+            assert(refused.isFailure, refused)
+            assert(refused.failed.get.isInstanceOf[TlsException], refused)
+            assert(refused.failed.get.getMessage.toLowerCase.contains("certificate"), refused)
+            // The end underneath, as of a server that closes what it refused: for a library that sent no alert.
+            far.endOfOutput()
+            connection.readOrNull()
+          }
+        assert(told.getMessage.nonEmpty)
+      }
+    }
+
+  // The helper is called within the test's own `Async.fromSync`, whose result is the test's: on Scala.js that is what
+  // the suite waits for, and a failure in one that was dropped would not be seen.
+  test("a server that requires a certificate of its clients refuses a client that has none") {
+    Async.fromSync:
+      refusedByServer(serverTrustingClients, trusting)
+  }
+
+  test("a server that requires a certificate of its clients refuses a client whose certificate it does not trust") {
+    Async.fromSync:
+      refusedByServer(serverTrustingOtherClients, clientWithCertificate)
+  }
+
+  test("a server that does not require a certificate takes a client that has one") {
+    Async.fromSync:
+      val (near, far) = pair()
+      Tls.server(localhost).use { server =>
+        Tls.client(clientWithCertificate).use { client =>
+          val serving = Future(server.secure(far).use(connection => string(connection.readOrNull())))
+          client.secure(near, "localhost").use(_.write(text("hello")))
+          assertEquals(serving.await, "hello")
+        }
+      }
+  }
+
   test("a client that speaks none of a server's protocols is refused") {
     Async.fromSync:
       val (near, far) = pair()

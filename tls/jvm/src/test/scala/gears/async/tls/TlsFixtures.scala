@@ -21,18 +21,16 @@ object TlsFixtures:
       .getInstance("X.509")
       .generateCertificate(new ByteArrayInputStream(pem.trim.getBytes(StandardCharsets.US_ASCII)))
 
-  private def trustingOnly(pem: String): TlsContext =
+  private def trustManagers(pem: String) =
     val store = KeyStore.getInstance(KeyStore.getDefaultType)
     store.load(null, null)
     store.setCertificateEntry("trusted", certificate(pem))
     val trusted = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm)
     trusted.init(store)
-    val ssl = SSLContext.getInstance("TLS")
-    ssl.init(null, trusted.getTrustManagers, null)
-    TlsContext(ssl)
+    trusted.getTrustManagers
 
-  /** A server that is `localhost`. */
-  val localhost: TlsContext =
+  /** `localhost`'s certificate and key, as who a context is. */
+  private def keyManagers =
     val encoded = Base64.getMimeDecoder.decode(localhostKey.linesIterator.filterNot(_.startsWith("-----")).mkString)
     val key = KeyFactory.getInstance("EC").generatePrivate(new PKCS8EncodedKeySpec(encoded))
     val password = new Array[Char](0)
@@ -41,12 +39,28 @@ object TlsFixtures:
     store.setKeyEntry("identity", key, password, Array(certificate(localhostCertificate)))
     val keys = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm)
     keys.init(store, password)
+    keys.getKeyManagers
+
+  /** A context that is `localhost` if `identified`, and trusts the certificate `trusted`, or the JDK's if none. */
+  private def context(identified: Boolean, trusted: Option[String]): TlsContext =
     val ssl = SSLContext.getInstance("TLS")
-    ssl.init(keys.getKeyManagers, null, null)
+    ssl.init(if identified then keyManagers else null, trusted.map(trustManagers).orNull, null)
     TlsContext(ssl)
 
+  /** A server that is `localhost`. */
+  val localhost: TlsContext = context(identified = true, trusted = None)
+
   /** A client that trusts `localhost`'s certificate. */
-  val trusting: TlsContext = trustingOnly(localhostCertificate)
+  val trusting: TlsContext = context(identified = false, Some(localhostCertificate))
 
   /** A client that trusts another certificate, and not `localhost`'s. */
-  val trustingAnother: TlsContext = trustingOnly(otherCertificate)
+  val trustingAnother: TlsContext = context(identified = false, Some(otherCertificate))
+
+  /** A client that trusts `localhost`'s certificate, and has that certificate as its own. */
+  val clientWithCertificate: TlsContext = context(identified = true, Some(localhostCertificate))
+
+  /** A server that is `localhost`, and trusts that certificate of its clients. */
+  val serverTrustingClients: TlsContext = context(identified = true, Some(localhostCertificate))
+
+  /** A server that is `localhost`, and trusts another certificate of its clients. */
+  val serverTrustingOtherClients: TlsContext = context(identified = true, Some(otherCertificate))

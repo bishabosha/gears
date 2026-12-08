@@ -3,7 +3,8 @@ package gears.async.tls
 import javax.net.ssl.SSLContext
 
 /** What a TLS client or server is set up with: which certificates it trusts, and who it is. On the JVM that is an
-  * `SSLContext`, made as the JDK makes them: from trust managers for a client, and key managers for a server.
+  * `SSLContext`, made as the JDK makes them: from trust managers for a client, and key managers for a server, and from
+  * both for a client that has a certificate of its own, or a server that asks its clients for theirs.
   */
 final class TlsContext private (private[tls] val ssl: SSLContext):
   override def toString: String = s"TlsContext(${ssl.getProvider.getName})"

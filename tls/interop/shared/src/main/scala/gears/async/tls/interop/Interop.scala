@@ -24,6 +24,8 @@ import gears.async.tls.TlsTestSupport
   *     back, ends its output and reads to the server's end, and prints `OK`, with the version of TLS and the cipher, if
   *     what came back is what it wrote.
   *
+  * With `certified` after those, the server requires a certificate of its client, and the client has one.
+  *
   * Either fails, and its process with it, if anything is not as that says.
   */
 object Interop extends TlsTestSupport:
@@ -38,13 +40,17 @@ object Interop extends TlsTestSupport:
     System.out.flush()
 
   def run(args: Seq[String])(using Io[IpStreams], Async.Spawn): Unit = args match
-    case Seq("server")       => server()
-    case Seq("client", port) => client(port.toInt)
-    case _                   => throw new IllegalArgumentException(s"server, or client <port>: ${args.mkString(" ")}")
+    case Seq("server")                    => server(certified = false)
+    case Seq("server", "certified")       => server(certified = true)
+    case Seq("client", port)              => client(port.toInt, certified = false)
+    case Seq("client", port, "certified") => client(port.toInt, certified = true)
+    case _                                =>
+      throw new IllegalArgumentException(s"server, or client <port>, and certified or not: ${args.mkString(" ")}")
 
-  private def server()(using Io[IpStreams], Async.Spawn): Unit =
+  private def server(certified: Boolean)(using Io[IpStreams], Async.Spawn): Unit =
     tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0)).use { listener =>
-      Tls.server(TlsFixtures.localhost, protocols = Protocols).use { securing =>
+      val context = if certified then TlsFixtures.serverTrustingClients else TlsFixtures.localhost
+      Tls.server(context, protocols = Protocols, requireClientCertificate = certified).use { securing =>
         say(s"PORT ${listener.address.asInstanceOf[IpSocketAddress].port}")
         listener.accepts
           .take(1)
@@ -66,9 +72,10 @@ object Interop extends TlsTestSupport:
       chunk = connection.readOrNull()
     out.toByteArray
 
-  private def client(port: Int)(using Io[IpStreams], Async.Spawn): Unit =
+  private def client(port: Int, certified: Boolean)(using Io[IpStreams], Async.Spawn): Unit =
     val message = Array.tabulate[Byte](Size)(i => (i * 29 + i / 513).toByte)
-    Tls.client(TlsFixtures.trusting, protocols = Protocols).use { client =>
+    val context = if certified then TlsFixtures.clientWithCertificate else TlsFixtures.trusting
+    Tls.client(context, protocols = Protocols).use { client =>
       tcp.connect(IpSocketAddress(IpAddress.IPv4Loopback, port)).use { connection =>
         client.secure(connection, "localhost").use { secure =>
           if !secure.protocol.contains("interop") then
