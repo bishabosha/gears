@@ -47,7 +47,8 @@ private[tls] object Platform:
         // against: no port, as no session is kept to be found by it.
         val engine = if serverName == null then ssl.createSSLEngine() else ssl.createSSLEngine(serverName, -1)
         engine.setUseClientMode(!server)
-        engine.setEnabledProtocols(engine.getSupportedProtocols.filter(Versions.contains))
+        // Of what the context has on for an engine of this kind, which is the application's to say, and the JDK's.
+        engine.setEnabledProtocols(engine.getEnabledProtocols.filter(Versions.contains))
         val parameters = engine.getSSLParameters
         // Without this a client checks that the certificate is trusted, and not whose it is.
         if !server then parameters.setEndpointIdentificationAlgorithm("HTTPS")

@@ -21,8 +21,9 @@ What is open after the TLS module and the buffer work, in the order it is best d
 6. ~~Choosing a server certificate by the name the client asks for, and reloading certificates.~~ Done:
    `identityFor` on a context of PEM text, and on the JVM key managers that choose (`NewSunX509`). Names are matched
    whole: no patterns. Reloading is a new `Tls.server`, with nothing changed in one that is in use.
-7. JVM differences: half-close fails after a TLS 1.2 peer ends its output, and TLS 1.2 renegotiation is not switched
-   off.
+7. ~~JVM difference: half-close fails after a TLS 1.2 peer ends its output.~~ Done, as a rule of every platform:
+   with TLS 1.2 a peer's end of output ends ours too, as the JDK has it, and with TLS 1.3 each direction ends on its
+   own. Still open: TLS 1.2 renegotiation is refused on Native, and not looked at on the JVM and Node.
 8. Native default trust on macOS is OpenSSL's bundle file, not the keychain.
 9. ~~Linux has never been run for the Native glue.~~ Done: CI runs it.
 

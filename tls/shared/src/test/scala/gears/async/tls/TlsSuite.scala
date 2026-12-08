@@ -256,6 +256,63 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
       }
   }
 
+  test("with TLS 1.3 the end that hears the other's end of output goes on writing, whichever it is") {
+    Async.fromSync:
+      val (near, far) = pair()
+      Tls.server(localhost).use { server =>
+        Tls.client(trusting).use { client =>
+          val serving = Future {
+            server.secure(far).use { connection =>
+              connection.write(text("first"))
+              connection.endOfOutput()
+              new String(all(connection), StandardCharsets.UTF_8)
+            }
+          }
+          client.secure(near, "localhost").use { connection =>
+            assertEquals(new String(all(connection), StandardCharsets.UTF_8), "first")
+            connection.write(text("after the end"))
+            connection.endOfOutput()
+          }
+          assertEquals(serving.await, "after the end")
+        }
+      }
+  }
+
+  /** With TLS 1.2, what the end that hears the other's end of output can do: read to it, and write no more. `first` is
+    * the end that ends its output, of the two a server and a client that speaks nothing later make.
+    */
+  private def endedTogether(firstIsClient: Boolean)(using Async.Spawn): Unit =
+    val (near, far) = pair()
+    Tls.server(localhost).use { server =>
+      Tls.client(trustingOlder).use { client =>
+        def first(connection: SecureConnection): Unit =
+          assertEquals(connection.version, "TLSv1.2")
+          connection.write(text("first"))
+          connection.endOfOutput()
+          // The other's end answers, with nothing before it.
+          assertEquals(connection.readOrNull(), null)
+        def second(connection: SecureConnection): Unit =
+          assertEquals(connection.version, "TLSv1.2")
+          assertEquals(new String(all(connection), StandardCharsets.UTF_8), "first")
+          val refused = intercept[IOException](connection.write(text("after the end")))
+          assert(refused.getMessage.contains("TLS 1.2"), refused.getMessage)
+          connection.endOfOutput() // which is no failure, and ends what is underneath
+        val serving = Future(server.secure(far).use(if firstIsClient then second else first))
+        client.secure(near, "localhost").use(if firstIsClient then first else second)
+        serving.await
+      }
+    }
+
+  test("with TLS 1.2 a client's end of output ends the server's too") {
+    Async.fromSync:
+      endedTogether(firstIsClient = true)
+  }
+
+  test("with TLS 1.2 a server's end of output ends the client's too") {
+    Async.fromSync:
+      endedTogether(firstIsClient = false)
+  }
+
   test("a server of several names is to each client the one it asks for") {
     Async.fromSync:
       Tls.server(localhostAndOther).use { server =>

@@ -137,6 +137,8 @@ private final class NodeSecured(
   private var failure: TlsException | Null = null
   private var underEnded = false
   private var outputEnded = false
+  private var endedWithPeer = false // the output was ended by the peer's end, as TLS before 1.3 has it
+  private var underOutputEnded = false
   private var released = false
 
   private val stream: js.Dynamic = js.Dynamic.newInstance(NodeStreams.Duplex)(
@@ -252,7 +254,15 @@ private final class NodeSecured(
           result = plain.dequeue()
           reading = false
         else if failure != null then throw failure.nn
-        else if ended then reading = false
+        else if ended then
+          // Before TLS 1.3 an end is of both directions, as on the other platforms: see `Secured`.
+          if !outputEnded && agreedVersion != "TLSv1.3" then
+            endedWithPeer = true
+            if failure == null then
+              try end()
+              catch case _: IOException => ()
+            else outputEnded = true
+          reading = false
         else if underEnded then
           // Node gives a stream that was cut as one that ended. It did not say the peer ended, having taken all the
           // peer sent, so the peer did not.
@@ -284,7 +294,11 @@ private final class NodeSecured(
     val turn = writing.acquire()
     try
       usable()
-      if outputEnded then throw new IOException("The connection's output has been ended")
+      if outputEnded then
+        throw new IOException(
+          if endedWithPeer then "The connection's output ended with the peer's, as an end is of both in TLS 1.2"
+          else "The connection's output has been ended"
+        )
       var done = false
       var error: js.Any = null
       socket.write(
@@ -318,8 +332,10 @@ private final class NodeSecured(
     val turn = writing.acquire()
     try
       if released then throw new IOException("The connection has been released")
-      if !outputEnded then
-        if failure == null then end() else outputEnded = true
+      if !outputEnded then if failure == null then end() else outputEnded = true
+      // Also where the output was ended with the peer's: the connection underneath has not been told.
+      if !underOutputEnded then
+        underOutputEnded = true
         under.endOfOutput()
     finally turn.release()
 
