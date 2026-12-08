@@ -13,6 +13,17 @@ final class TlsContext private (
         if identity.isEmpty then "" else ", identity"
       })"
 
+  /** This context, trusting the certificates in `pem`, and no others: of its servers if it is a client's, and of its
+    * clients if it is a server's that asks for them.
+    */
+  def trusting(pem: String): TlsContext = new TlsContext(Some(pem), identity)
+
+  /** This context, as `certificateChain`, with its key, as `TlsContext.identity` takes them: who a server is, and the
+    * certificate a client gives a server that asks for one.
+    */
+  def identity(certificateChain: String, privateKey: String): TlsContext =
+    new TlsContext(trusted, Some((certificateChain, privateKey)))
+
 object TlsContext:
 
   /** OpenSSL's default: a client that trusts the certificates in the file and directory OpenSSL was built to look in,

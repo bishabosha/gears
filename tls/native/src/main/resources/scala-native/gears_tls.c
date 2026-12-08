@@ -156,6 +156,16 @@ int gears_tls_context_identity(gears_tls_context *context, const char *chain, in
     return ok ? 1 : GEARS_TLS_FAILED;
 }
 
+// Has a server ask each client for a certificate, and refuse one that gives none, or one the context does not trust.
+// 1, or a failure.
+int gears_tls_context_require_peer(gears_tls_context *context) {
+    ERR_clear_error();
+    SSL_CTX_set_verify(context->ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+    // A server that verifies its clients is to name itself, or the library refuses a client that resumes a session.
+    static const unsigned char name[] = "gears-tls";
+    return SSL_CTX_set_session_id_context(context->ctx, name, sizeof name - 1) == 1 ? 1 : GEARS_TLS_FAILED;
+}
+
 // A server's choice among what a client offers: the first of its own, in its order, that the client offers too. A
 // client that offers none of them is refused, as the protocol has it.
 static int select_protocol(SSL *ssl, const unsigned char **out, unsigned char *out_size, const unsigned char *in,

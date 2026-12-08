@@ -8,17 +8,21 @@ What is open after the TLS module and the buffer work, in the order it is best d
 2. ~~HTTP/1 building blocks in streams.~~ Withdrawn: a buffered reader and writer were written and taken out again,
    as they were shaped by one protocol. What a protocol needs to read is left to the work on that protocol.
 3. ~~Decide the OpenSSL version range on Native.~~ Done: 3 and 4, each tested with `tlsNativeOpenssl <major>`; a
-   later major is refused when compiling. The CI jobs for it (`test-tls`, `test-tls-native`) have never been run.
+   later major is refused when compiling. CI runs both (`test-tls`, `test-tls-native`): Linux with 3, macOS with 3 and
+   4, when GitHub has a macOS runner to give.
 
 ## TLS gaps
 
-4. Client certificates.
+4. ~~Client certificates.~~ Done: `Tls.server(requireClientCertificate = true)`, and a client's context that says
+   who it is. Not done: asking without requiring, and telling the application whose certificate it was. On Node a
+   certificate that is not trusted is refused by asking the socket's handle (`ssl.verifyError`), which is not of
+   Node's documented interface: the suites fail if a Node no longer has it.
 5. Session resumption.
 6. Choosing a server certificate by the name the client asks for, and reloading certificates.
 7. JVM differences: half-close fails after a TLS 1.2 peer ends its output, and TLS 1.2 renegotiation is not switched
    off.
 8. Native default trust on macOS is OpenSSL's bundle file, not the keychain.
-9. Linux has never been run for the Native glue.
+9. ~~Linux has never been run for the Native glue.~~ Done: CI runs it.
 
 ## Performance
 

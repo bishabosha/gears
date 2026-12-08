@@ -31,6 +31,7 @@ private object glue:
       keySize: CInt
   ): CInt = extern
   def gears_tls_context_protocols(context: Ptr[Byte], protocols: Ptr[Byte], size: CInt): CInt = extern
+  def gears_tls_context_require_peer(context: Ptr[Byte]): CInt = extern
 
   def gears_tls_new(context: Ptr[Byte], name: CString): Ptr[Byte] = extern
   def gears_tls_free(tls: Ptr[Byte]): Unit = extern
@@ -113,27 +114,47 @@ private[tls] object Platform:
         new OpenSslEngine(tls, buffers(0), buffers(1))
       def free(): Unit = gears_tls_context_free(context)
 
+  /** Has `context` trust what `settings` says to: the library's default, if it says nothing. */
+  private def trust(context: Ptr[Byte], settings: TlsContext): Unit =
+    settings.trusted match
+      case None =>
+        if gears_tls_context_trust_default(context) < 0 then throw failure("The default certificates were not found")
+      case Some(pem) =>
+        val text = pem.getBytes(StandardCharsets.US_ASCII)
+        if text.isEmpty || gears_tls_context_trust_pem(context, text.at(0), text.length) < 0 then
+          throw failure("No certificate to trust was read from the PEM text")
+
+  /** Gives `context` the certificate and key that are `identity`. */
+  private def identify(context: Ptr[Byte], identity: (String, String)): Unit =
+    val chain = identity(0).getBytes(StandardCharsets.US_ASCII)
+    val key = identity(1).getBytes(StandardCharsets.US_ASCII)
+    if chain.isEmpty || key.isEmpty ||
+      gears_tls_context_identity(context, chain.at(0), chain.length, key.at(0), key.length) < 0
+    then throw failure("The certificate and its key were not accepted")
+
   def clientContext(protocols: Seq[String], settings: TlsContext, pool: Buffers | Null): Context =
     context(server = false, protocols, pool) { context =>
-      settings.trusted match
-        case None =>
-          if gears_tls_context_trust_default(context) < 0 then throw failure("The default certificates were not found")
-        case Some(pem) =>
-          val text = pem.getBytes(StandardCharsets.US_ASCII)
-          if text.isEmpty || gears_tls_context_trust_pem(context, text.at(0), text.length) < 0 then
-            throw failure("No certificate to trust was read from the PEM text")
+      trust(context, settings)
+      settings.identity.foreach(identify(context, _))
     }
 
-  def serverContext(protocols: Seq[String], settings: TlsContext, pool: Buffers | Null): Context =
+  def serverContext(
+      protocols: Seq[String],
+      settings: TlsContext,
+      pool: Buffers | Null,
+      requireClientCertificate: Boolean
+  ): Context =
     context(server = true, protocols, pool) { context =>
-      val (certificateChain, privateKey) = settings.identity.getOrElse(
-        throw new TlsException("A server needs a certificate and its key: the context has none")
+      identify(
+        context,
+        settings.identity.getOrElse(
+          throw new TlsException("A server needs a certificate and its key: the context has none")
+        )
       )
-      val chain = certificateChain.getBytes(StandardCharsets.US_ASCII)
-      val key = privateKey.getBytes(StandardCharsets.US_ASCII)
-      if chain.isEmpty || key.isEmpty ||
-        gears_tls_context_identity(context, chain.at(0), chain.length, key.at(0), key.length) < 0
-      then throw failure("The server's certificate and key were not accepted")
+      if requireClientCertificate then
+        trust(context, settings)
+        if gears_tls_context_require_peer(context) < 0 then
+          throw failure("The server could not be set to ask for certificates")
     }
 
   /** `count` bytes of `buffer`'s memory from its position, to C for the length of `body`: its own pointer where it is

@@ -40,15 +40,23 @@ class InteropSuite extends munit.FunSuite:
       fail(s"$what did not end")
     assertEquals(process.exitValue, 0, what)
 
-  for (serverName, server) <- platforms; (clientName, client) <- platforms do
-    test(s"a $clientName client and a $serverName server") {
-      val serving = start(server() :+ "server")
+  for
+    certified <- List(false, true)
+    (serverName, server) <- platforms
+    (clientName, client) <- platforms
+  do
+    // Each as the other, and then with a certificate that the server requires of the client.
+    val mode = if certified then List("certified") else Nil
+    test(
+      s"a $clientName client and a $serverName server${if certified then ", which requires its certificate" else ""}"
+    ) {
+      val serving = start(server() ++ ("server" :: mode))
       try
         val said = new BufferedReader(new InputStreamReader(serving.getInputStream))
         val first = said.readLine()
         assert(first != null && first.startsWith("PORT "), s"the $serverName server said: $first")
         val port = first.drop(5).trim.toInt
-        val asking = start(client() ++ List("client", port.toString))
+        val asking = start(client() ++ List("client", port.toString) ++ mode)
         try
           val answer = new BufferedReader(new InputStreamReader(asking.getInputStream)).readLine()
           ended(asking, s"the $clientName client")

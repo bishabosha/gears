@@ -58,7 +58,7 @@ object Tls:
   /** A client set up with `context`, by default the platform's own, and offering `protocols` as the application
     * protocols it speaks (ALPN), most preferred first, if any are given. A server's certificate is always checked,
     * against what the context trusts and against the name it was asked for by: there is no setting that leaves that
-    * out.
+    * out. A context that says who the client is gives a server that asks for a certificate that one.
     *
     * Its connections encrypt and decrypt in buffers that are the client's, made as the platform makes them for its
     * backend (`support.buffers`, or on the JVM its direct buffers) and freed when it is released: `connections` of them
@@ -77,11 +77,18 @@ object Tls:
   /** A server set up with `context`, which says who it is, accepting `protocols` as application protocols (ALPN), most
     * preferred first, if any are given: a client that offers some, and none of these, is refused. Its buffers are as a
     * client's: `connections` of them can be secured at once.
+    *
+    * With `requireClientCertificate` it asks each client for a certificate, and refuses one that gives none, or one
+    * that the context does not trust: the handshake fails with a `TlsException`. The client is told by TLS, which with
+    * TLS 1.3 is after its own handshake is done: its next read fails.
     */
-  def server(context: TlsContext, protocols: Seq[String] = Nil, connections: Int = 32)(using
-      support: StreamApp.IoSupport
-  ): Resource[TlsServer] = Resource:
-    val made = Platform.serverContext(protocols, context, pool(connections))
+  def server(
+      context: TlsContext,
+      protocols: Seq[String] = Nil,
+      connections: Int = 32,
+      requireClientCertificate: Boolean = false
+  )(using support: StreamApp.IoSupport): Resource[TlsServer] = Resource:
+    val made = Platform.serverContext(protocols, context, pool(connections), requireClientCertificate)
     Resource.onRelease(made.free())
     new TlsServer:
       def secure(connection: Connection): Resource[SecureConnection] =
