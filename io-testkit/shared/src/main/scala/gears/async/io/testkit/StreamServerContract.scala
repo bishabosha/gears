@@ -1,0 +1,544 @@
+package gears.async.io
+package testkit
+
+import gears.async.Async
+import gears.async.Future
+import gears.async.streams.Chunk
+import gears.async.streams.Resource
+import gears.async.streams.Stream
+import gears.async.streams.StreamApp
+import gears.async.streams.net.Connection
+import gears.async.streams.net.tcp
+import gears.io.demos.DemoIO.InvalidFrame
+import gears.streams.demos.StreamFrames
+
+import java.io.EOFException
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
+import scala.concurrent.duration.*
+import scala.util.Failure
+import scala.util.Success
+
+/** The streams' TCP server (`gears.async.streams.net`) over a backend with IP stream sockets: a server on the loopback,
+  * whose connections are streams, and clients that are the backend's own ops, so that what a peer sees of the server is
+  * checked from outside it.
+  */
+trait StreamServerContract extends ContractSuite {
+  val backend: Backend { type Interface <: IpStreams }
+
+  /** How long a client waits for what the server should do. */
+  private val Limit = 5.seconds
+
+  private given StreamApp.IoSupport:
+    object console extends Console:
+      def printLine(msg: String)(using Async): Unit = ()
+    // The server's buffers are an arena of its own, freed when the server is released.
+    def buffers: Resource[Int => ByteBuffer] = Resource:
+      val arena = BufferArena.open()
+      Resource.onRelease(arena.close())
+      arena.allocate
+
+  /** Replies to each frame with the same frame, until the client ends or misbehaves: then the connection is closed. */
+  private def echo(client: Connection): Stream[Nothing] =
+    client.reads
+      .through(StreamFrames.decode())
+      .through(StreamFrames.encode)
+      .through(client.writes)
+      .handleErrorWith {
+        case _: InvalidFrame | _: EOFException | _: IOException => Stream.empty
+        case e                                                  => throw e
+      }
+
+  /** Runs a server of `handler`, `parallelism` connections at once, for `body`, which is given its address and the
+    * future it runs in. It accepts nothing until `gate` is done.
+    */
+  private def serving[T](
+      io: Io[backend.Interface],
+      parallelism: Int = 4,
+      gate: Future[Unit] | Null = null,
+      connections: Int = 32
+  )(
+      handler: Connection => Stream[Nothing]
+  )(body: (IpSocketAddress, Future[Unit]) => T)(using Async.Spawn): T = {
+    val bound = Future.Promise[IpSocketAddress]()
+    val server = Future {
+      try
+        Stream
+          .resource(tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), connections)(using io))
+          .flatMap { server =>
+            bound.complete(Success(server.address.asInstanceOf[IpSocketAddress]))
+            val gated = Stream.evalSink(if gate != null then gate.await)
+            (gated ++ server.accepts.map(handler)).parJoin(parallelism)
+          }
+          .foreachDrop
+      catch
+        case e: Throwable =>
+          bound.complete(Failure(e)) // if it never bound; ignored if it had
+          throw e
+    }
+    try body(bound.asFuture.await, server)
+    finally {
+      server.cancel()
+      server.awaitResult
+    }
+  }
+
+  private def connect(io: Io[backend.Interface], address: IpSocketAddress)(using Async): io.ops.Connection =
+    opening(io)(slot => io.ops.connect(address, slot))
+
+  /** These messages as frames, ready to write. */
+  private def frames(messages: String*): ByteBuffer = {
+    val encoded = messages.map(_.getBytes(StandardCharsets.UTF_8))
+    val buf = allocate(encoded.map(_.length + 4).sum.max(1))
+    for body <- encoded do buf.putInt(body.length).put(body)
+    buf.flip()
+    buf
+  }
+
+  /** Reads until `buf` is full, each read within the limit. */
+  private def fill(io: Io[backend.Interface], conn: io.ops.Connection, buf: ByteBuffer)(using Async): Unit = {
+    val read = io.ops.read(conn, buf)
+    while buf.hasRemaining() do {
+      val before = buf.position()
+      io.perform(read, Limit)
+      if buf.position() == before then throw new EOFException(s"The server ended after $before bytes of ${buf.limit()}")
+    }
+  }
+
+  /** The next frame's message. */
+  private def readFrame(io: Io[backend.Interface], conn: io.ops.Connection)(using Async): String = {
+    val header = allocate(4)
+    fill(io, conn, header)
+    val body = allocate(header.getInt(0).max(1))
+    body.limit(header.getInt(0))
+    fill(io, conn, body)
+    text(body)
+  }
+
+  /** What a client that has read all it was sent sees next: "end" when the server has closed or ended its output,
+    * "reset" when it closed abruptly, "open" if nothing happens within the limit, "data" if there is more.
+    */
+  private def next(io: Io[backend.Interface], conn: io.ops.Connection, limit: FiniteDuration = Limit)(using
+      Async
+  ): String = {
+    val buf = allocate(16)
+    try {
+      io.perform(io.ops.read(conn, buf), limit)
+      if buf.position() == 0 then "end" else "data"
+    } catch {
+      case _: TimeoutException => "open"
+      case _: IOException      => "reset"
+    }
+  }
+
+  test("a connection's frames are replied to in order, and it is closed once the client has ended") {
+    running { io ?=>
+      serving(io)(echo) { (address, _) =>
+        val client = connect(io, address)
+        writeAll(io, client, frames("one", "", "three and more"))
+        assertEquals(List.fill(3)(readFrame(io, client)), List("one", "", "three and more"))
+        writeAll(io, client, frames("again"))
+        assertEquals(readFrame(io, client), "again")
+        assertEquals(next(io, client, 200.millis), "open") // it waits for more
+        io.perform(io.ops.shutdownOutput(client))
+        assertEquals(next(io, client), "end")
+        close(io, client)
+      }
+    }
+  }
+
+  test("a frame that arrives a byte at a time, and one cut across writes, are each one message") {
+    running { io ?=>
+      serving(io)(echo) { (address, _) =>
+        val client = connect(io, address)
+        val dripped = frames("drip, drip")
+        val one = allocate(1)
+        while dripped.hasRemaining() do {
+          one.clear()
+          one.put(dripped.get()).flip()
+          writeAll(io, client, one)
+        }
+        assertEquals(readFrame(io, client), "drip, drip")
+        val big = "x" * 100000 // more than a read's buffer, and more than a write's
+        val cut = frames(big, "tail")
+        val whole = cut.limit()
+        cut.limit(50000)
+        writeAll(io, client, cut)
+        settle(io)
+        cut.limit(whole)
+        // The reply is read as the rest is written: neither side waits for the other to take all of it first.
+        val replies = Future(List.fill(2)(readFrame(io, client)))
+        writeAll(io, client, cut)
+        assertEquals(replies.await, List(big, "tail"))
+        close(io, client)
+      }
+    }
+  }
+
+  test("a client that misbehaves is closed on, and the server goes on serving") {
+    running { io ?=>
+      serving(io)(echo) { (address, server) =>
+        val invalid = connect(io, address)
+        val length = allocate(4)
+        length.putInt(-1).flip()
+        writeAll(io, invalid, length)
+        assertEquals(next(io, invalid), "end")
+
+        val partial = connect(io, address)
+        val cut = frames("never finished")
+        cut.limit(7)
+        writeAll(io, partial, cut)
+        io.perform(io.ops.shutdownOutput(partial))
+        assertEquals(next(io, partial), "end")
+
+        val silent = connect(io, address)
+        io.perform(io.ops.shutdownOutput(silent))
+        assertEquals(next(io, silent), "end")
+
+        val after = connect(io, address)
+        writeAll(io, after, frames("still here"))
+        assertEquals(readFrame(io, after), "still here")
+        assert(server.poll().isEmpty, "the server has ended")
+        List(invalid, partial, silent, after).foreach(close(io, _))
+      }
+    }
+  }
+
+  test("more clients than are served at once are each served when their turn comes") {
+    running { io ?=>
+      serving(io, parallelism = 2)(echo) { (address, _) =>
+        val clients = List.fill(7)(connect(io, address))
+        for (client, i) <- clients.zipWithIndex do writeAll(io, client, frames(s"client $i"))
+        // Two are replied to and held; the others wait for theirs to end.
+        val replied = clients.take(2).map(readFrame(io, _))
+        assertEquals(replied, List("client 0", "client 1"))
+        var served = 2
+        for (client, i) <- clients.zipWithIndex do {
+          if i >= 2 then {
+            assertEquals(readFrame(io, client), s"client $i")
+            served += 1
+          }
+          io.perform(io.ops.shutdownOutput(client)) // its turn is over: the next is taken
+          assertEquals(next(io, client), "end")
+          close(io, client)
+        }
+        assertEquals(served, 7)
+      }
+    }
+  }
+
+  test("a server with buffers for fewer connections than come serves the rest as the others close") {
+    running { io ?=>
+      serving(io, connections = 2)(echo) { (address, _) =>
+        val clients = List.fill(5)(connect(io, address))
+        for (client, i) <- clients.zipWithIndex do writeAll(io, client, frames(s"client $i"))
+        // Two have their buffers and are replied to. The accept loop holds the third, waiting for buffers.
+        assertEquals(clients.take(2).map(readFrame(io, _)), List("client 0", "client 1"))
+        assertEquals(next(io, clients(2), 200.millis), "open")
+        for (client, i) <- clients.zipWithIndex do {
+          if i >= 2 then assertEquals(readFrame(io, client), s"client $i")
+          io.perform(io.ops.shutdownOutput(client)) // it closes, and its buffers go to the next
+          assertEquals(next(io, client), "end")
+          close(io, client)
+        }
+      }
+    }
+  }
+
+  test("writes made at once to a connection each go out whole, whatever their size") {
+    running { io ?=>
+      // Small ones, and some of more than a buffer, which are written a buffer at a time: none within another.
+      val messages = (0 until 40).map(i => s"message $i " + "x" * (if i % 10 == 9 then 20000 else i))
+      def burst(client: Connection): Stream[Nothing] =
+        Stream(messages*)
+          .parEvalSink(16) { message =>
+            val body = gears.async.streams.Text.encode(message, StandardCharsets.UTF_8)
+            client.write(gears.async.streams.Binary.encodeInt(body.size) ++ body)
+          }
+      serving(io)(burst) { (address, _) =>
+        val client = connect(io, address)
+        try
+          val got = List.fill(messages.size)(readFrame(io, client))
+          assertEquals(got.sorted, messages.toList.sorted)
+          assertEquals(next(io, client), "end")
+        finally close(io, client)
+      }
+    }
+  }
+
+  test("a client that is a stream too exchanges frames with the server, and closes when it is released") {
+    running { io ?=>
+      val closed = Future.Promise[Unit]()
+      // The echo, which says when its client has ended: its stream is over.
+      def watched(client: Connection): Stream[Nothing] =
+        echo(client) ++ Stream.evalSink(closed.complete(Success(())))
+      serving(io)(watched) { (address, _) =>
+        val replies = Stream
+          .resource(tcp.connect(address)(using io))
+          .flatMap { server =>
+            val requests = Stream("one", "", "x" * 20000).through(StreamFrames.encode).through(server.writes)
+            val replies = server.reads.through(StreamFrames.decode()).take(3)
+            replies.concurrently(requests)
+          }
+          .runToList
+        assertEquals(replies, List("one", "", "x" * 20000))
+        // The connection was released when its stream ended: the server saw its end.
+        closed.asFuture.await
+        // And directly, with no stream: a write, then reads to the reply.
+        val reply = tcp.connect(address)(using io).use { server =>
+          server.write(
+            Chunk.empty ++ gears.async.streams.Binary.encodeInt(2) ++ gears.async.streams.Text
+              .encode("hi", StandardCharsets.UTF_8)
+          )
+          var got: Chunk[Byte] = Chunk.empty
+          while got.size < 6 do got ++= server.read().getOrElse(throw new EOFException("the server ended"))
+          gears.async.streams.Text.decode(got.drop(4), StandardCharsets.UTF_8)
+        }
+        assertEquals(reply, "hi")
+      }
+    }
+  }
+
+  test("a client's connections share its buffers: as many at once as it has them for, the next when one is released") {
+    running { io ?=>
+      serving(io)(echo) { (address, _) =>
+        def exchange(server: Connection, message: String)(using Async): String = {
+          val body = gears.async.streams.Text.encode(message, StandardCharsets.UTF_8)
+          server.write(gears.async.streams.Binary.encodeInt(body.size) ++ body)
+          var got: Chunk[Byte] = Chunk.empty
+          while got.size < 4 + body.size do got ++= server.read().getOrElse(throw new EOFException("the server ended"))
+          gears.async.streams.Text.decode(got.drop(4), StandardCharsets.UTF_8)
+        }
+        tcp.client(connections = 2)(using io).use { client =>
+          assertEquals(client.connections, 2)
+          val release = Future.Promise[Unit]()
+          val first = Future(client.connect(address).use { server =>
+            val reply = exchange(server, "first")
+            release.asFuture.await
+            reply
+          })
+          val second = Future(client.connect(address).use(exchange(_, "second")))
+          assertEquals(second.await, "second") // two at once
+          // With the first still open, two more: one has the second's buffers, the other waits for the first's.
+          val third = Future(client.connect(address).use { server =>
+            val reply = exchange(server, "third")
+            release.asFuture.await
+            reply
+          })
+          settle(io)
+          val fourth = Future(client.connect(address).use(exchange(_, "fourth")))
+          settle(io)
+          assert(fourth.poll().isEmpty, "a third connection of two was open at once")
+          release.complete(Success(()))
+          assertEquals(List(first, third, fourth).map(_.await), List("first", "third", "fourth"))
+          // One after another, the same buffers again: nothing was lost with the connections that were closed.
+          for i <- 1 to 5 do assertEquals(client.connect(address).use(exchange(_, s"again $i")), s"again $i")
+        }
+      }
+    }
+  }
+
+  /** Sends `message` as a frame and reads the frame that comes back. */
+  private def exchangeFrame(server: Connection, message: String)(using Async): String = {
+    val body = gears.async.streams.Text.encode(message, StandardCharsets.UTF_8)
+    server.write(gears.async.streams.Binary.encodeInt(body.size) ++ body)
+    var got: Chunk[Byte] = Chunk.empty
+    while got.size < 4 + body.size do got ++= server.read().getOrElse(throw new EOFException("the server ended"))
+    gears.async.streams.Text.decode(got.drop(4), StandardCharsets.UTF_8)
+  }
+
+  /** An address on the loopback that nothing listens on: a server's, once the server is gone. */
+  private def unbound(io: Io[backend.Interface])(using Async): IpSocketAddress =
+    tcp
+      .bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), connections = 1)(using io)
+      .use(_.address.asInstanceOf[IpSocketAddress])
+
+  test("connectFirst goes on at once from an address that refuses, to the one that answers") {
+    running { io ?=>
+      serving(io)(echo) { (address, _) =>
+        val dead = List(unbound(io), unbound(io))
+        // Buffers for one connection only: the attempts take none. And a delay beyond the limit: a refusal does
+        // not wait for it.
+        val reply = gears.async.withTimeoutOption(Limit) {
+          tcp.client(connections = 1)(using io).use { client =>
+            val first = client.connectFirst(dead :+ address, attemptDelay = 1.minute).use(exchangeFrame(_, "first"))
+            // And again: the connection gave its buffers back, and the attempts left nothing behind.
+            first -> client.connectFirst(address :: dead, attemptDelay = 1.minute).use(exchangeFrame(_, "again"))
+          }
+        }
+        assertEquals(reply, Some("first" -> "again"))
+      }
+    }
+  }
+
+  test("connectFirst fails as its last attempt did when no address answers, the others' failures in it") {
+    running { io ?=>
+      val dead = List(unbound(io), unbound(io), unbound(io))
+      val outcome = gears.async.withTimeoutOption(Limit) {
+        tcp.client(connections = 1)(using io).use { client =>
+          try
+            client.connectFirst(dead, attemptDelay = 1.minute).use(_ => ())
+            None
+          catch case e: IOException => Some(e)
+        }
+      }
+      assert(outcome.isDefined, "the attempts waited for their delay")
+      val failure = outcome.get.getOrElse(fail("it connected to an address nothing listens on"))
+      assertEquals(failure.getSuppressed.length, 2)
+      val none = intercept[IllegalArgumentException] {
+        tcp.client(connections = 1)(using io).use(_.connectFirst(Nil).use(_ => ()))
+      }
+      assert(none.getMessage.contains("No address"))
+    }
+  }
+
+  /** An address that should neither answer nor refuse: one set aside for documentation (RFC 5737), which nothing routes
+    * to. Where there is no route at all an attempt on it fails at once, which the checks allow for.
+    */
+  private val silent = IpSocketAddress(IpAddress.ipv4(192, 0, 2, 1), 9)
+
+  test("connectFirst goes on from an address that does not answer, after its delay, to the one that does") {
+    running { io ?=>
+      serving(io)(echo) { (address, _) =>
+        val reply = gears.async.withTimeoutOption(Limit) {
+          tcp.client(connections = 1)(using io).use { client =>
+            client.connectFirst(List(silent, address), attemptDelay = 100.millis).use(exchangeFrame(_, "second"))
+          }
+        }
+        assertEquals(reply, Some("second"))
+      }
+    }
+  }
+
+  test("connectFirst gives up on addresses that do not answer when its time is out, and fails saying so") {
+    running { io ?=>
+      val start = System.nanoTime()
+      val outcome = gears.async.withTimeoutOption(Limit) {
+        tcp.client(connections = 1)(using io).use { client =>
+          try
+            client.connectFirst(List(silent, silent), attemptDelay = 50.millis, timeout = 400.millis).use(_ => ())
+            None
+          catch case e: IOException => Some(e)
+        }
+      }
+      val took = (System.nanoTime() - start) / 1_000_000
+      assert(outcome.isDefined, s"it was still waiting after $took ms")
+      val failure = outcome.get.getOrElse(fail("it connected to an address nothing answers at"))
+      // Out of time, where the address is silent; where nothing routes to it, the attempts' own failure.
+      assert(took < 3000, s"it took $took ms")
+      if took >= 400 then assert(failure.getMessage.contains("within"), failure.getMessage)
+    }
+  }
+
+  test("a host is connected to by its name, at whichever of its addresses answers") {
+    running { io ?=>
+      assume(io.ops.isInstanceOf[Resolving], "the backend resolves no names")
+      val resolving = io.asInstanceOf[Io[IpStreams & Resolving]]
+      // The server is at the IPv4 loopback alone: if `localhost` has an IPv6 address too, that is tried first, and
+      // refused.
+      serving(io)(echo) { (address, _) =>
+        val reply = gears.async.withTimeoutOption(Limit) {
+          tcp.connect("localhost", address.port)(using resolving).use(exchangeFrame(_, "by name"))
+        }
+        assertEquals(reply, Some("by name"))
+        val literal = tcp.connect("127.0.0.1", address.port)(using resolving).use(exchangeFrame(_, "by address"))
+        assertEquals(literal, "by address")
+      }
+    }
+  }
+
+  test("a connection whose output is ended is still read, and closed once") {
+    running { io ?=>
+      val received = Future.Promise[Int]()
+      def handler(client: Connection): Stream[Nothing] = Stream.evalSink {
+        client.write(gears.async.streams.Text.encode("bye", StandardCharsets.UTF_8))
+        client.endOfOutput()
+        client.endOfOutput() // asked for twice, done once
+        var size = 0
+        for chunk <- client.reads do size += chunk.size
+        received.complete(Success(size))
+      }
+      serving(io)(handler) { (address, _) =>
+        val client = connect(io, address)
+        val reply = allocate(3)
+        fill(io, client, reply)
+        assertEquals(text(reply), "bye")
+        assertEquals(next(io, client), "end")
+        writeAll(io, client, bytes("after the end"))
+        io.perform(io.ops.shutdownOutput(client))
+        assertEquals(received.asFuture.await, 13)
+        close(io, client)
+      }
+    }
+  }
+
+  test("a server that is stopped closes the connections it is serving, and its listener") {
+    running { io ?=>
+      val serving0 = AtomicInteger(0)
+      def counted(client: Connection): Stream[Nothing] =
+        Stream.evalSink { serving0.incrementAndGet(); () }
+      var clients = List.empty[io.ops.Connection]
+      var at: IpSocketAddress | Null = null
+      serving(io)(echo) { (address, _) =>
+        at = address
+        clients = List.fill(3)(connect(io, address))
+        for client <- clients do {
+          writeAll(io, client, frames("hello"))
+          assertEquals(readFrame(io, client), "hello") // each is being served, and waits for more
+        }
+      }
+      // The server's future has ended: every client sees it go, and nothing listens there any longer.
+      assertEquals(clients.map(next(io, _)), List("end", "end", "end"))
+      val refused = attempt(io, io.ops.connect(at.nn, Slot[io.ops.Connection]()))
+      assert(refused.isInstanceOf[IOException], s"connecting to a stopped server: $refused")
+      clients.foreach(close(io, _))
+    }
+  }
+
+  test("a server that is stopped closes a connection as it would have: what its client sent unread is not a reset") {
+    running { io ?=>
+      val held = Future.Promise[Unit]()
+      // Holds the connection without reading it.
+      def idle(client: Connection): Stream[Nothing] = Stream.evalSink {
+        held.complete(Success(()))
+        Future.Promise[Unit]().asFuture.await
+      }
+      val began = System.nanoTime()
+      val seen = serving(io)(idle) { (address, _) =>
+        val client = connect(io, address)
+        writeAll(io, client, bytes("never read by the handler"))
+        held.asFuture.await
+        settle(io)
+        // What the client sees when the server goes; it then ends too, as a client does, so the close need not wait.
+        Future {
+          val seen = next(io, client)
+          io.perform(io.ops.shutdownOutput(client))
+          seen
+        }
+      }
+      assertEquals(seen.await, "end")
+      assert((System.nanoTime() - began).nanos < 1500.millis, "the close waited out its linger")
+    }
+  }
+
+  test("a server that is stopped closes the connections it had accepted and not yet begun to serve") {
+    running { io ?=>
+      val gate = Future.Promise[Unit]()
+      var clients = List.empty[io.ops.Connection]
+      serving(io, parallelism = 1, gate = gate.asFuture)(echo) { (address, _) =>
+        // All are connected before the server accepts any: it takes them at once, serves the first, and holds the
+        // others.
+        clients = List.fill(4)(connect(io, address))
+        writeAll(io, clients.head, frames("first"))
+        gate.complete(Success(()))
+        assertEquals(readFrame(io, clients.head), "first")
+        settle(io)
+      }
+      assertEquals(clients.map(next(io, _)).filter(_ == "open"), Nil)
+      clients.foreach(close(io, _))
+    }
+  }
+}
