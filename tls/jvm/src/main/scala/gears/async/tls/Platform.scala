@@ -78,7 +78,7 @@ private[tls] object Platform:
     * A buffer that turns out too small is left for a larger one, on the heap: none should, as the pool's are sized for
     * what the JDK says it makes.
     */
-  private final class JsseEngine(engine: SSLEngine, buffers: IndexedSeq[ByteBuffer]) extends Engine:
+  private[tls] final class JsseEngine(engine: SSLEngine, buffers: IndexedSeq[ByteBuffer]) extends Engine:
     private val packet = engine.getSession.getPacketBufferSize
     // What the peer sent and the engine has not taken: written to, and flipped for the length of an unwrap.
     private var input = buffers(0).clear()
@@ -91,6 +91,34 @@ private[tls] object Platform:
     private var begun = false
     // What a peer wrote before the handshake was known to be done, if anything.
     private var early: ByteBuffer | Null = null
+    // Whether the handshake settled on a version in which a connection can be negotiated again.
+    private var renegotiable = false
+    private var refused: TlsException | Null = null
+
+    /** For the tests: asks the peer to negotiate the connection again, as nothing of ours does. */
+    private[tls] def renegotiate(): Unit = failing:
+      engine.beginHandshake()
+      wrapOwn()
+
+    /** Whether the engine has begun to negotiate the connection again, which only a peer's asking has it do: it is
+      * about its own business once the handshake is done, and neither direction has ended.
+      */
+    private def renegotiating: Boolean =
+      renegotiable && !engine.isInboundDone && !engine.isOutboundDone && (engine.getHandshakeStatus match
+        case HandshakeStatus.NEED_TASK | HandshakeStatus.NEED_WRAP | HandshakeStatus.NEED_UNWRAP |
+            HandshakeStatus.NEED_UNWRAP_AGAIN =>
+          true
+        case _ => false)
+
+    /** Refuses the peer that asked: the engine can't be told to say no and go on, so the connection is ended. */
+    private def refuse(): Nothing =
+      val refusal = new TlsException("The peer asked to negotiate the connection again, which is refused")
+      refused = refusal
+      try
+        engine.closeOutbound()
+        wrapOwn()
+      catch case _: SSLException => ()
+      throw refusal
 
     private def refusal(e: SSLException): TlsException =
       def causes(t: Throwable | Null): List[Throwable] = if t == null then Nil else t :: causes(t.getCause)
@@ -178,6 +206,7 @@ private[tls] object Platform:
               case Status.CLOSED => throw new TlsException("The peer ended the connection during the handshake")
               case _             => ()
           case _ => done = true
+      if done then renegotiable = engine.getSession.getProtocol != "TLSv1.3"
       done
 
     def feed(bytes: ByteBuffer): Unit =
@@ -192,6 +221,7 @@ private[tls] object Platform:
       full.flip()
 
     def read(): ByteBuffer | Engine.Signal = failing:
+      if refused != null then throw refused.nn
       if early != null then
         val bytes = early.nn
         early = null
@@ -200,6 +230,7 @@ private[tls] object Platform:
         var result: ByteBuffer | Engine.Signal | Null = null
         while result == null do
           val unwrapped = unwrap()
+          if renegotiating then refuse()
           // What the engine does of its own after the handshake: a new key, a ticket, and with TLS 1.2 its answer to
           // the peer's end.
           engine.getHandshakeStatus match
@@ -218,6 +249,7 @@ private[tls] object Platform:
         result.nn
 
     def write(bytes: ByteBuffer): Unit = failing:
+      if refused != null then throw refused.nn
       // A packet at a time, while there is room for one: `output` makes room.
       while bytes.hasRemaining && filling.remaining >= packet do
         val result = wrap(bytes)

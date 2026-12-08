@@ -166,6 +166,12 @@ private[tls] final class Secured(engine: Engine, under: Connection) extends Secu
           engine.free()
       }
 
+  /** For the tests: has the engine do `what`, which nothing of a connection's asks of it, and sends what comes of it.
+    */
+  private[tls] def asked(what: Engine => Unit)(using Async): Unit =
+    locked(what(engine))
+    flush()
+
   def protocol: Option[String] = locked(engine.protocol)
   def version: String = locked(engine.version)
   def cipher: String = locked(engine.cipher)
