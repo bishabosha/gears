@@ -306,20 +306,16 @@ lazy val tls =
     // Tested in memory, and over real sockets: a backend of the platform's, and the testkit's buffers.
     .dependsOn(root, ioPoller % Test, ioTestkit % Test)
 
-// HTTP/1.1 over the streams' connections, plain or secured (`http`), as what sttp's client and tapir's server run
-// on: both take gears' capability as their effect (`Async ?=> X`).
+// HTTP over the streams' connections, plain or secured (`http`): messages, HTTP/1.1, a server and a client, with
+// nothing of another library's.
 lazy val http =
   crossProject(JSPlatform, JVMPlatform, NativePlatform)
-    .crossType(CrossType.Pure)
+    .crossType(CrossType.Full)
     .in(file("http"))
     .settings(
       name := "gears-http",
       publish / skip := true,
-      libraryDependencies ++= Seq(
-        "com.softwaremill.sttp.client4" %% "core" % "4.1.5",
-        "com.softwaremill.sttp.tapir" %% "tapir-server" % "1.14.2",
-        munit % Test
-      ),
+      libraryDependencies += munit % Test,
       testFrameworks += MUnitFramework
     )
     .jsSettings(jsWasmSettings)

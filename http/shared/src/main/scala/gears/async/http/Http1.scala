@@ -10,21 +10,20 @@ import gears.async.streams.net.Connection
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 
-import sttp.model.Header
-import sttp.model.Method
-import sttp.model.StatusCode
-
 /** What a peer sent that is not HTTP, or more of it than is taken: a head that is malformed or too long, a body cut
   * short. `status` is what a server answers a client with for it.
   */
-final class HttpException(message: String, val status: StatusCode = StatusCode.BadRequest) extends IOException(message)
+final class HttpException(message: String, val status: Int = 400) extends IOException(message)
+
+/** A header of a message: its name, which is told from another whatever its case, and its value. */
+final case class Header(name: String, value: String)
 
 /** The head of a request: its method, what it asks for as the client wrote it, and its headers in their order. */
-final case class RequestHead(method: Method, target: String, headers: Seq[Header], version: String = "HTTP/1.1"):
+final case class RequestHead(method: String, target: String, headers: Seq[Header], version: String = "HTTP/1.1"):
   def header(name: String): Option[String] = Http1.header(headers, name)
 
 /** The head of a response: its status and its headers in their order. */
-final case class ResponseHead(status: StatusCode, headers: Seq[Header], version: String = "HTTP/1.1"):
+final case class ResponseHead(status: Int, headers: Seq[Header], version: String = "HTTP/1.1"):
   def header(name: String): Option[String] = Http1.header(headers, name)
 
 /** HTTP/1.1 over one connection, for either end of it: heads read and written, and bodies as byte sources and sinks,
@@ -116,7 +115,7 @@ final class Http1(connection: Connection, maxHead: Int = 64 * 1024):
         throw new HttpException(s"Not a request: `${shown(first)}`")
       if parts(2) != "HTTP/1.1" && parts(2) != "HTTP/1.0" then
         throw new HttpException(s"Not a version of HTTP that is spoken: `${shown(parts(2))}`", NotSpoken)
-      RequestHead(Method(parts(0)), parts(1), headers(first.length + 2), parts(2))
+      RequestHead(parts(0), parts(1), headers(first.length + 2), parts(2))
 
   /** The head of the next response. */
   def readResponseHead()(using Async): ResponseHead =
@@ -127,7 +126,7 @@ final class Http1(connection: Connection, maxHead: Int = 64 * 1024):
     val wellFormed = first.length >= 12 && first.startsWith("HTTP/1.") && first.charAt(8) == ' ' &&
       first.substring(9, 12).forall(_.isDigit) && (first.length == 12 || first.charAt(12) == ' ')
     if !wellFormed then throw new HttpException(s"Not a response: `${shown(first)}`")
-    ResponseHead(StatusCode(first.substring(9, 12).toInt), headers(first.length + 2), first.substring(0, 8))
+    ResponseHead(first.substring(9, 12).toInt, headers(first.length + 2), first.substring(0, 8))
 
   /** The body of the request whose head was just read: its bytes, to its end. */
   def requestBody(head: RequestHead): ByteSource =
@@ -139,9 +138,9 @@ final class Http1(connection: Connection, maxHead: Int = 64 * 1024):
   /** The body of the response whose head was just read, which answers a request of `method`. One that says neither its
     * length nor that it is in chunks goes on until the server ends the connection.
     */
-  def responseBody(method: Method, head: ResponseHead): ByteSource =
-    val code = head.status.code
-    if method == Method.HEAD || code < 200 || code == 204 || code == 304 then Empty
+  def responseBody(method: String, head: ResponseHead): ByteSource =
+    val code = head.status
+    if method == "HEAD" || code < 200 || code == 204 || code == 304 then Empty
     else
       framed(head.headers) match
         case Framing.Chunked   => body(new ChunkedBody)
@@ -246,7 +245,7 @@ final class Http1(connection: Connection, maxHead: Int = 64 * 1024):
     if head.target.isEmpty || head.target.exists(c => c <= ' ' || c == 127) then
       throw new IllegalArgumentException(s"Not what a request can ask for: `${shown(head.target)}`")
     val text = new StringBuilder(256)
-    text.append(head.method.method).append(' ').append(head.target).append(" HTTP/1.1\r\n")
+    text.append(head.method).append(' ').append(head.target).append(" HTTP/1.1\r\n")
     put(text, head.headers)
     write(text)
 
@@ -254,35 +253,56 @@ final class Http1(connection: Connection, maxHead: Int = 64 * 1024):
   def writeResponseHead(head: ResponseHead)(using Async): Unit =
     val text = new StringBuilder(256)
     // The reason is for a reader of the bytes, and is left empty.
-    text.append("HTTP/1.1 ").append(head.status.code).append(" \r\n")
+    text.append("HTTP/1.1 ").append(head.status).append(" \r\n")
     put(text, head.headers)
     write(text)
 
-  /** Writes a body of the `length` its head said, from `source` to its end: fails if that is not `length` bytes. */
-  def writeBody(source: ByteSource, length: Long)(using Async): Unit =
-    var written = 0L
+  /** Where a body is written: of the `length` its head said, or, with none, in chunks, for a head that said
+    * `Transfer-Encoding: chunked`. With `framed` false and no length the bytes are written as they are, for a body that
+    * the connection's end ends.
+    */
+  final class BodySink private[Http1] (length: Option[Long], framed: Boolean) extends ByteSink:
+    private var written = 0L
+
+    def write(bytes: Chunk[Byte])(using Async): Unit =
+      if bytes.nonEmpty then
+        written += bytes.size
+        length match
+          case Some(length) =>
+            if written > length then throw new IOException(s"A body of $length bytes was given more than that")
+            connection.write(bytes)
+          case None =>
+            if framed then
+              val size = java.lang.Integer.toHexString(bytes.size) + "\r\n"
+              connection.write(ByteChunk.wrap(size.getBytes(StandardCharsets.ISO_8859_1)) ++ bytes ++ LineEnd)
+            else connection.write(bytes)
+
+    /** Ends the body: fails if it was to be of a length, and was given less. */
+    def end()(using Async): Unit = length match
+      case Some(length) =>
+        if written != length then throw new IOException(s"A body of $length bytes was given $written")
+      case None => if framed then connection.write(LastChunk)
+
+  /** Where the body of the message whose head was just written is written. */
+  def bodySink(length: Option[Long], framed: Boolean = true): BodySink = new BodySink(length, framed)
+
+  private def copy(source: ByteSource, sink: BodySink)(using Async): Unit =
     var bytes = source.readOrNull()
     while bytes != null do
-      written += bytes.size
-      if written > length then throw new IOException(s"A body of $length bytes was given more than that")
-      if bytes.nonEmpty then connection.write(bytes)
+      sink.write(bytes)
       bytes = source.readOrNull()
-    if written != length then throw new IOException(s"A body of $length bytes was given $written")
+    sink.end()
+
+  /** Writes a body of the `length` its head said, from `source` to its end: fails if that is not `length` bytes. */
+  def writeBody(source: ByteSource, length: Long)(using Async): Unit = copy(source, bodySink(Some(length)))
 
   /** Writes a body in chunks, from `source` to its end: for a head that said `Transfer-Encoding: chunked`. */
-  def writeChunkedBody(source: ByteSource)(using Async): Unit =
-    var bytes = source.readOrNull()
-    while bytes != null do
-      if bytes.nonEmpty then
-        val length = java.lang.Integer.toHexString(bytes.size) + "\r\n"
-        connection.write(ByteChunk.wrap(length.getBytes(StandardCharsets.ISO_8859_1)) ++ bytes ++ LineEnd)
-      bytes = source.readOrNull()
-    connection.write(LastChunk)
+  def writeChunkedBody(source: ByteSource)(using Async): Unit = copy(source, bodySink(None))
 
 object Http1:
 
-  private val TooLong = StatusCode.RequestHeaderFieldsTooLarge
-  private val NotSpoken = StatusCode.HttpVersionNotSupported
+  private inline val TooLong = 431
+  private inline val NotSpoken = 505
   private val LineEnd = ByteChunk.wrap("\r\n".getBytes(StandardCharsets.ISO_8859_1))
   private val LastChunk = ByteChunk.wrap("0\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1))
 
@@ -304,8 +324,7 @@ object Http1:
     val out = new java.io.ByteArrayOutputStream
     var bytes = source.readOrNull()
     while bytes != null do
-      if out.size.toLong + bytes.size > most then
-        throw new HttpException(s"A body of more than $most bytes", StatusCode.PayloadTooLarge)
+      if out.size.toLong + bytes.size > most then throw new HttpException(s"A body of more than $most bytes", 413)
       out.write(bytes.toArray)
       bytes = source.readOrNull()
     out.toByteArray
@@ -335,7 +354,7 @@ object Http1:
       if codings != Seq("chunked") then
         throw new HttpException(
           s"A transfer coding that is not known: ${codings.mkString(", ")}",
-          StatusCode.NotImplemented
+          501
         )
       Framing.Chunked
     else if lengths.isEmpty then Framing.None
