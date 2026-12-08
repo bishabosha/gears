@@ -9,10 +9,6 @@ import gears.async.streams.net.Connection
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets.ISO_8859_1
 
-import sttp.model.Header
-import sttp.model.Method
-import sttp.model.StatusCode
-
 /** HTTP/1.1 read from and written to bytes in memory. */
 class Http1Suite extends munit.FunSuite:
 
@@ -45,14 +41,14 @@ class Http1Suite extends munit.FunSuite:
       for wire <- List(whole(Two), byByte(Two)) do
         val http = new Http1(wire)
         val first = http.readRequestHead().nn
-        assertEquals((first.method, first.target), (Method.POST, "/first?x=1"))
+        assertEquals((first.method, first.target), ("POST", "/first?x=1"))
         assertEquals(first.headers, Seq(Header("Host", "example.org"), Header("Content-Length", "5")))
         val body = text(Http1.all(http.requestBody(first)))
         assertEquals(body, "hello")
         val second = http.readRequestHead().nn
         assertEquals(
           (second.method, second.target, second.header("Host")),
-          (Method.GET, "/second", Some("example.org"))
+          ("GET", "/second", Some("example.org"))
         )
         val none = Http1.all(http.requestBody(second))
         assertEquals(none.length, 0)
@@ -90,24 +86,24 @@ class Http1Suite extends munit.FunSuite:
     Async.fromSync:
       val http = new Http1(byByte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 204 No Content\r\n\r\n"))
       val ok = http.readResponseHead()
-      assertEquals(ok.status, StatusCode.Ok)
-      val body = text(Http1.all(http.responseBody(Method.GET, ok)))
+      assertEquals(ok.status, 200)
+      val body = text(Http1.all(http.responseBody("GET", ok)))
       assertEquals(body, "ok")
       val empty = http.readResponseHead()
-      assertEquals(empty.status, StatusCode.NoContent)
-      val none = Http1.all(http.responseBody(Method.GET, empty))
+      assertEquals(empty.status, 204)
+      val none = Http1.all(http.responseBody("GET", empty))
       assertEquals(none.length, 0)
 
       val closing = new Http1(byByte("HTTP/1.0 200 OK\r\n\r\nall that is left"))
       val rest = closing.readResponseHead()
-      val left = text(Http1.all(closing.responseBody(Method.GET, rest)))
+      val left = text(Http1.all(closing.responseBody("GET", rest)))
       assertEquals(left, "all that is left")
       assert(!Http1.keptAlive(rest.version, rest.headers))
 
       // What answers a HEAD says the length a GET's body would have, and has none.
       val head = new Http1(whole("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n"))
       val answered = head.readResponseHead()
-      val nothing = Http1.all(head.responseBody(Method.HEAD, answered))
+      val nothing = Http1.all(head.responseBody("HEAD", answered))
       assertEquals(nothing.length, 0)
   }
 
@@ -128,11 +124,11 @@ class Http1Suite extends munit.FunSuite:
       refused("POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nshort")
       refused("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
       refused("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabc\r\n0\r\n\r\n")
-      assertEquals(refused("GET / HTTP/2.0\r\n\r\n").status, StatusCode.HttpVersionNotSupported)
-      assertEquals(refused("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n").status, StatusCode.NotImplemented)
+      assertEquals(refused("GET / HTTP/2.0\r\n\r\n").status, 505)
+      assertEquals(refused("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n").status, 501)
       val long = "GET / HTTP/1.1\r\n" + ("X-Fill: " + "x" * 1000 + "\r\n") * 100 + "\r\n"
-      assertEquals(refused(long).status, StatusCode.RequestHeaderFieldsTooLarge)
-      assertEquals(refused("GET /" + "x" * 100_000).status, StatusCode.RequestHeaderFieldsTooLarge)
+      assertEquals(refused(long).status, 431)
+      assertEquals(refused("GET /" + "x" * 100_000).status, 431)
   }
 
   test("what is written is read back as it was: a request with its length, and a response in chunks") {
@@ -140,10 +136,10 @@ class Http1Suite extends munit.FunSuite:
       val out = whole("")
       val writing = new Http1(out)
       writing.writeRequestHead(
-        RequestHead(Method.PUT, "/item", Seq(Header("Host", "h"), Header("Content-Length", "3")))
+        RequestHead("PUT", "/item", Seq(Header("Host", "h"), Header("Content-Length", "3")))
       )
       writing.writeBody(Http1.bytes("abc".getBytes(ISO_8859_1)), 3)
-      writing.writeResponseHead(ResponseHead(StatusCode.Created, Seq(Header("Transfer-Encoding", "chunked"))))
+      writing.writeResponseHead(ResponseHead(201, Seq(Header("Transfer-Encoding", "chunked"))))
       val parts = List("in ", "", "chunks").iterator
       writing.writeChunkedBody(new gears.async.streams.ByteSource:
         def readOrNull()(using Async): Chunk[Byte] | Null =
@@ -151,12 +147,12 @@ class Http1Suite extends munit.FunSuite:
 
       val reading = new Http1(byByte(out.written))
       val request = reading.readRequestHead().nn
-      assertEquals((request.method, request.target), (Method.PUT, "/item"))
+      assertEquals((request.method, request.target), ("PUT", "/item"))
       val sent = text(Http1.all(reading.requestBody(request)))
       assertEquals(sent, "abc")
       val response = reading.readResponseHead()
-      assertEquals(response.status, StatusCode.Created)
-      val answered = text(Http1.all(reading.responseBody(Method.PUT, response)))
+      assertEquals(response.status, 201)
+      val answered = text(Http1.all(reading.responseBody("PUT", response)))
       assertEquals(answered, "in chunks")
   }
 
@@ -164,10 +160,10 @@ class Http1Suite extends munit.FunSuite:
     Async.fromSync:
       val http = new Http1(whole(""))
       intercept[IllegalArgumentException]:
-        http.writeResponseHead(ResponseHead(StatusCode.Ok, Seq(Header("Location", "/a\r\nSet-Cookie: stolen"))))
+        http.writeResponseHead(ResponseHead(200, Seq(Header("Location", "/a\r\nSet-Cookie: stolen"))))
       intercept[IllegalArgumentException]:
-        http.writeResponseHead(ResponseHead(StatusCode.Ok, Seq(Header("Bad Name", "v"))))
-      intercept[IllegalArgumentException](http.writeRequestHead(RequestHead(Method.GET, "/a b", Nil)))
+        http.writeResponseHead(ResponseHead(200, Seq(Header("Bad Name", "v"))))
+      intercept[IllegalArgumentException](http.writeRequestHead(RequestHead("GET", "/a b", Nil)))
       intercept[java.io.IOException](http.writeBody(Http1.bytes("abc".getBytes(ISO_8859_1)), 5))
       intercept[java.io.IOException](http.writeBody(Http1.bytes("abc".getBytes(ISO_8859_1)), 2))
   }
