@@ -256,6 +256,29 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
       }
   }
 
+  test("a server of several names is to each client the one it asks for") {
+    Async.fromSync:
+      Tls.server(localhostAndOther).use { server =>
+        val asked = List("localhost" -> trusting, "other.test" -> trustingAnother, "OTHER.test" -> trustingAnother)
+        for (name, trusted) <- asked do
+          val (near, far) = pair()
+          Tls.client(trusted).use { client =>
+            val serving = Future(server.secure(far).use(connection => string(connection.readOrNull())))
+            client.secure(near, name).use(_.write(text(name)))
+            assertEquals(serving.await, name)
+          }
+        // And not another: a client that asks for one is not given the other's certificate.
+        val (near, far) = pair()
+        Tls.client(trustingAnother).use { client =>
+          val serving = Future(server.secure(far).use(_ => ()))
+          intercept[TlsException](client.secure(near, "localhost").use(_ => ()))
+          near.endOfOutput()
+          val told = serving.awaitResult
+          assert(told.isFailure, told)
+        }
+      }
+  }
+
   test("a client that speaks none of a server's protocols is refused") {
     Async.fromSync:
       val (near, far) = pair()

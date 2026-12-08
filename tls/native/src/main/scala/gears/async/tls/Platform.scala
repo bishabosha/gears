@@ -30,6 +30,14 @@ private object glue:
       key: Ptr[Byte],
       keySize: CInt
   ): CInt = extern
+  def gears_tls_context_identity_for(
+      context: Ptr[Byte],
+      name: CString,
+      chain: Ptr[Byte],
+      chainSize: CInt,
+      key: Ptr[Byte],
+      keySize: CInt
+  ): CInt = extern
   def gears_tls_context_protocols(context: Ptr[Byte], protocols: Ptr[Byte], size: CInt): CInt = extern
   def gears_tls_context_require_peer(context: Ptr[Byte]): CInt = extern
 
@@ -151,6 +159,14 @@ private[tls] object Platform:
           throw new TlsException("A server needs a certificate and its key: the context has none")
         )
       )
+      settings.named.foreach { case (name, (certificateChain, privateKey)) =>
+        val chain = certificateChain.getBytes(StandardCharsets.US_ASCII)
+        val key = privateKey.getBytes(StandardCharsets.US_ASCII)
+        val taken = chain.nonEmpty && key.nonEmpty && Zone {
+          gears_tls_context_identity_for(context, toCString(name), chain.at(0), chain.length, key.at(0), key.length)
+        } >= 0
+        if !taken then throw failure(s"The certificate and its key for `$name` were not accepted")
+      }
       if requireClientCertificate then
         trust(context, settings)
         if gears_tls_context_require_peer(context) < 0 then

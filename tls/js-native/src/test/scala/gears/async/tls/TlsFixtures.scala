@@ -13,6 +13,9 @@ object TlsFixtures:
   /** A client that trusts another certificate, and not `localhost`'s. */
   val trustingAnother: TlsContext = TlsContext.trusting(otherCertificate)
 
+  /** A server that is `localhost`, and `other.test` to a client that asks for that. */
+  val localhostAndOther: TlsContext = localhost.identityFor("other.test", otherCertificate, otherKey)
+
   /** A client that trusts `localhost`'s certificate, and has that certificate as its own. */
   val clientWithCertificate: TlsContext = trusting.identity(localhostCertificate, localhostKey)
 

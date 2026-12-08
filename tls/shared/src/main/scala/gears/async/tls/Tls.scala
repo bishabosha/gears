@@ -78,6 +78,10 @@ object Tls:
     * preferred first, if any are given: a client that offers some, and none of these, is refused. Its buffers are as a
     * client's: `connections` of them can be secured at once.
     *
+    * Who it is may depend on the name a client asks for, where the context says so: see `TlsContext`. Its settings are
+    * read once, so a server whose certificate has been renewed is a new one made with it, for the connections accepted
+    * from then on, while this one is kept until those it secured have ended.
+    *
     * With `requireClientCertificate` it asks each client for a certificate, and refuses one that gives none, or one
     * that the context does not trust: the handshake fails with a `TlsException`. The client is told by TLS, which with
     * TLS 1.3 is after its own handshake is done: its next read fails.

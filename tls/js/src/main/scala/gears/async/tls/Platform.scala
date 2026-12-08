@@ -93,6 +93,12 @@ private[tls] object Platform:
         NodeSecured.resource(under, client = false, verifying = requireClientCertificate) { stream =>
           val accepting = options(protocols, context)
           accepting.isServer = true
+          if context.byName.nonEmpty then
+            // Who the server is to this client, by the name it asks for: nothing, for the context's own.
+            accepting.SNICallback = (
+                (name: String, chosen: js.Function2[js.Any, js.Any, Unit]) =>
+                  chosen(null, context.byName.get(name.toLowerCase).fold[js.Any](js.undefined)(identity))
+            ): js.Function2[String, js.Function2[js.Any, js.Any, Unit], Unit]
           if requireClientCertificate then
             // Node then refuses a client that gives no certificate. One that gives a certificate it does not trust it
             // lets through, for whoever made the socket to refuse: see `NodeSecured`.
