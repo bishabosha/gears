@@ -262,3 +262,18 @@ lazy val ioCapBench =
       nativeConfig ~= { _.withMultithreading(true).withMode(scala.scalanative.build.Mode.releaseFast) }
     )
     .dependsOn(ioPoller)
+
+// Gears' streams and Ox's flows, each as the other (`streams-ox`): for the platforms Ox is on, which have threads.
+lazy val streamsOx =
+  crossProject(JVMPlatform, NativePlatform)
+    .crossType(CrossType.Pure)
+    .in(file("streams-ox"))
+    .settings(
+      name := "gears-streams-ox",
+      publish / skip := true,
+      libraryDependencies ++= Seq("com.softwaremill.ox" %% "core" % "1.1.2", munit % Test),
+      testFrameworks += MUnitFramework
+    )
+    .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
+    .nativeSettings(nativeConfig ~= { _.withMultithreading(true) })
+    .dependsOn(root)
