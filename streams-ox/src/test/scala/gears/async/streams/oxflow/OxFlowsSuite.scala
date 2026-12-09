@@ -101,7 +101,7 @@ class OxFlowsSuite extends munit.FunSuite:
         1
       })
       .flatMap(x => Stream(x).repeat.evalMap { x => AsyncOperations.sleep(1.millis); x })
-    val timed = ox.timeoutOption(100.millis)(held.toFlow.runDrain())
+    val timed = ox.timeoutOption(100.millis)(held.toFlow(16).runDrain())
     assertEquals(timed, None)
     assertEquals(released.get, 1)
 
@@ -113,6 +113,122 @@ class OxFlowsSuite extends munit.FunSuite:
       running.cancel()
       assert(running.awaitResult.isFailure)
     assertEquals(finished.get, 1)
+  }
+
+  for buffer <- List(1, 16, 4096) do
+    test(s"with a buffer of $buffer, the same elements in the same order, each way") {
+      val stream = Stream(numbers*).parEvalMap(8)(x => x + 1)
+      assertEquals(stream.toFlow(buffer).mapPar(4)(_ * 2).runToList(), numbers.map(x => (x + 1) * 2))
+      Async.blocking:
+        val flow = Flow.fromIterable(numbers).buffer().mapPar(4)(_ * 2)
+        assertEquals(list(flow.toStream(buffer).evalMap(_ + 1)), numbers.map(_ * 2 + 1))
+        assertEquals(
+          list(Stream(numbers*).toFlow(buffer).map(_ + 1).toStream(buffer).evalMap(_ * 2)),
+          numbers.map(x => (x + 1) * 2)
+        )
+    }
+
+  test("with a buffer, one runs ahead of the other by no more than it, and is stopped there") {
+    val emitted = AtomicInteger()
+    val endless = Stream(1).repeat.evalMap { x =>
+      emitted.incrementAndGet()
+      x
+    }
+    assertEquals(endless.toFlow(16).take(10).runToList(), List.fill(10)(1))
+    // The ten taken, a buffer that was taken whole, one that filled behind it, and the element that found it full.
+    assert(emitted.get <= 10 + 16 + 16 + 1, emitted.get)
+
+    val produced = AtomicInteger()
+    val forever = Flow.repeat(1).tap(_ => produced.incrementAndGet().asInstanceOf[Unit])
+    Async.blocking:
+      assertEquals(list(forever.toStream(16).take(10)), List.fill(10)(1))
+    assert(produced.get <= 10 + 16 + 16 + 1, produced.get)
+  }
+
+  for buffer <- List(0, 16) do
+    test(s"with a buffer of $buffer, every element emitted is either taken or dropped, once") {
+      for _ <- 1 to 50 do
+        val emitted = java.util.concurrent.ConcurrentLinkedQueue[Int]()
+        val dropped = java.util.concurrent.ConcurrentLinkedQueue[Int]()
+        val counter = AtomicInteger()
+        val endless = Stream(1).repeat.evalMap { _ =>
+          val x = counter.incrementAndGet()
+          emitted.add(x)
+          x
+        }
+        val taken = endless.toFlow(buffer, x => dropped.add(x).asInstanceOf[Unit]).take(10).runToList()
+        assertEquals(taken, (1 to 10).toList)
+        assertEquals(taken ++ dropped.toArray(Array[Integer]()).map(_.toInt).sorted, (1 to emitted.size).toList)
+
+        val produced = java.util.concurrent.ConcurrentLinkedQueue[Int]()
+        val refused = java.util.concurrent.ConcurrentLinkedQueue[Int]()
+        val forever = Flow.iterate(1)(_ + 1).tap(x => produced.add(x).asInstanceOf[Unit])
+        val took = Async.blocking(list(forever.toStream(buffer, x => refused.add(x).asInstanceOf[Unit]).take(10)))
+        assertEquals(took, (1 to 10).toList)
+        assertEquals(took ++ refused.toArray(Array[Integer]()).map(_.toInt).sorted, (1 to produced.size).toList)
+    }
+
+  for buffer <- List(0, 16) do
+    test(s"with a buffer of $buffer, what a stream acquired for an element is kept until the flow is done with it") {
+      val open = java.util.concurrent.ConcurrentHashMap.newKeySet[Int]()
+      def held(i: Int) = Stream.resource(gears.async.streams.Resource {
+        open.add(i)
+        gears.async.streams.Resource.onRelease(open.remove(i))
+        i
+      })
+      val stream = Stream(numbers.take(200)*).flatMap(held)
+      val early = AtomicInteger()
+      val all = stream
+        .toFlow(buffer)
+        .tap { i =>
+          Thread.`yield`()
+          if !open.contains(i) then early.incrementAndGet()
+        }
+        .runToList()
+      assertEquals(all, numbers.take(200))
+      assertEquals(early.get, 0)
+      assert(open.isEmpty, open)
+
+      // And of those the flow did not take, as of those it did.
+      assertEquals(stream.toFlow(buffer).take(10).runToList(), numbers.take(10))
+      assert(open.isEmpty, open)
+    }
+
+  test("with a buffer, an element does not wait for others to fill it") {
+    // Each element is emitted only once the one before has come out of the other side.
+    val seen = java.util.concurrent.Semaphore(1)
+    val stepped = Stream(numbers.take(50)*).evalMap { x =>
+      seen.acquire()
+      x
+    }
+    assertEquals(stepped.toFlow(4096).tap(_ => seen.release()).runToList(), numbers.take(50))
+
+    val taken = java.util.concurrent.Semaphore(1)
+    val stepping = Flow.fromIterable(numbers.take(50)).tap(_ => taken.acquire())
+    Async.blocking:
+      assertEquals(list(stepping.toStream(4096).evalMap { x => taken.release(); x }), numbers.take(50))
+  }
+
+  test("with a buffer, what was emitted before a failure comes before it") {
+    val broken = new IllegalStateException("broken")
+    val seen = AtomicInteger()
+    val failing = Stream(numbers*).evalMap(x => if x == 500 then throw broken else x)
+    assertEquals(
+      intercept[IllegalStateException](
+        failing.toFlow(4096).tap(_ => seen.incrementAndGet().asInstanceOf[Unit]).runDrain()
+      ),
+      broken
+    )
+    assertEquals(seen.get, 499)
+
+    val took = AtomicInteger()
+    val flow = Flow.fromIterable(numbers).map(x => if x == 500 then throw broken else x)
+    Async.blocking:
+      assertEquals(
+        intercept[IllegalStateException](list(flow.toStream(4096).evalMap { x => took.incrementAndGet(); x })),
+        broken
+      )
+    assertEquals(took.get, 499)
   }
 
   test("a failure of one is the failure of the other") {
