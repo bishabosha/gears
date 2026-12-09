@@ -54,7 +54,9 @@ lazy val root =
     )
     .jvmSettings(
       Seq(
-        scalacOptions += "-release:21"
+        scalacOptions += "-release:21",
+        // Reactive Streams' verification of `Stream.toPublisher` and `Stream.fromPublisher`.
+        libraryDependencies += "org.reactivestreams" % "reactive-streams-tck-flow" % "1.0.4" % Test
       )
     )
     .nativeSettings(
@@ -277,3 +279,19 @@ lazy val streamsOx =
     .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
     .nativeSettings(nativeConfig ~= { _.withMultithreading(true) })
     .dependsOn(root)
+
+// Gears' streams as publishers of Reactive Streams' own interfaces, and those as streams (`streams-reactive`). The
+// interfaces are the JDK's `java.util.concurrent.Flow` under another name, which the core has: so this is only the
+// adapters between the two, for the JVM, where the library is.
+lazy val streamsReactive =
+  project
+    .in(file("streams-reactive"))
+    .settings(
+      name := "gears-streams-reactive",
+      publish / skip := true,
+      scalacOptions += "-release:21",
+      Test / fork := true,
+      libraryDependencies ++= Seq("org.reactivestreams" % "reactive-streams" % "1.0.4", munit % Test),
+      testFrameworks += MUnitFramework
+    )
+    .dependsOn(root.jvm)

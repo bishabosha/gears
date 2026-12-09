@@ -14,6 +14,7 @@ import gears.async.SyncChannel
 
 import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Flow
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -495,6 +496,19 @@ sealed trait Stream[+A]:
     run(Sink.emitter(x => buf += x))(using summon[Async], Scope.root)
     buf.result()
 
+  /** This stream as a publisher of the JDK's (`java.util.concurrent.Flow`), which is Reactive Streams'. Each subscriber
+    * has a run of the stream to itself, in a future of the given `Spawn`, which is where the subscriber is called from:
+    * the publisher is for use while that `Spawn` lasts. The stream emits an element when the subscriber has asked for
+    * it, and is stopped when the subscriber cancels.
+    *
+    * What the stream acquired for an element (`Stream.resource`) is kept until the subscriber's `onNext` of it returns,
+    * and no longer: a subscriber that keeps an element after that has it once it is released.
+    */
+  def toPublisher[B >: A](using Async.Spawn): Flow.Publisher[B] = new Flow.Publisher[B]:
+    def subscribe(subscriber: Flow.Subscriber[? >: B]): Unit =
+      if subscriber == null then throw NullPointerException()
+      Subscribed[B](Stream.this, subscriber).start()
+
 object Stream:
 
   private val Done: Try[Unit] = Success(())
@@ -751,6 +765,19 @@ object Stream:
         ended = true
       finally if !ended then ch.close()
     }
+
+  /** A publisher of the JDK's (`java.util.concurrent.Flow`) as a stream. Each run of the stream subscribes, asks for
+    * `buffer` elements, and for as many again as the stream has taken: so the publisher runs ahead of the stream by up
+    * to `buffer` elements. When the stream stops before the publisher has ended, the subscription is cancelled, and
+    * each element the publisher sent that the stream did not take is given to `dropped`, on whichever side holds it.
+    */
+  def fromPublisher[A](publisher: Flow.Publisher[A], buffer: Int = 64, dropped: A => Unit = (_: A) => ()): Stream[A] =
+    require(buffer > 0, "a publisher is asked for at least one element at a time")
+    withEmitter: emit =>
+      val inbox = Inbox[A](buffer, dropped)
+      publisher.subscribe(inbox)
+      try inbox.drain(emit(_))
+      finally inbox.cancel()
 
   /** The stream of what is read from `ch`, until `Stream.End` is read from it (`toChannel`), or it is closed. */
   def fromChannel[A](ch: ReadableChannel[A | End.type])(using NotGiven[End.type <:< A]): Stream[A] = reading:
