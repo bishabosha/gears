@@ -8,6 +8,7 @@ import gears.async.io.StreamSockets
 import gears.async.io.UnixAddress
 import gears.async.streams.Buffers
 import gears.async.streams.Resource
+import gears.async.streams.ScopedStream
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.uninterruptible
@@ -32,7 +33,7 @@ sealed trait StreamServer:
   /** The connections as they are accepted. A connection is closed when what is downstream is done with it: a stage that
     * works on it in a future of its own (`parEvalMap`, `parJoin`) keeps it open until that work ends.
     */
-  def accepts: Stream[Connection]
+  def accepts: ScopedStream[Connection]
 
 object StreamServer:
 
@@ -69,7 +70,7 @@ object StreamServer:
     new StreamServer:
       val buffers: Buffers = b
       def address: IpSocketAddress | UnixAddress = io.ops.localAddress(l)
-      def accepts: Stream[Connection] =
+      def accepts: ScopedStream[Connection] =
         Stream
           .withEmitter[Resource[Connection]] { emit =>
             val accepted = gears.async.io.Slot[Array[io.ops.Connection]]()
@@ -106,7 +107,7 @@ object StreamServer:
                   try uninterruptible(io.perform(io.ops.close(conn)))
                   catch case _: IOException | _: CancellationException => ()
           }
-          .flatMap(Stream.resource)
+          .scoped
 
   /** How many accepts may fail one after another before the server fails with the last of their failures, and how long
     * it pauses after the first of them: twice as long after each, up to the most.

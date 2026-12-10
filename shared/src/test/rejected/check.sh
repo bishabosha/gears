@@ -1,0 +1,28 @@
+#!/bin/sh
+# What capture checked code may not do with what is lent to it: each file here is to be rejected by the capture
+# checker, but those named `accepted*`, the same settings used as they may be, which are to compile, and those named
+# `uncaught*`: what leaks and compiles all the same, kept so that it is known when one of them no longer does.
+#
+# Run from the repository's root, after `sbt rootJVM/compile`. Needs `scala-cli`.
+classes=target/out/jvm/scala-3.10.1/gears/classes
+here=$(dirname "$0")
+[ -d "$classes" ] || { echo "no classes at $classes: run sbt rootJVM/compile first"; exit 2; }
+failed=0
+for file in "$here"/*.scala; do
+  name=$(basename "$file" .scala)
+  work=$(mktemp -d)
+  cp "$file" "$work/case.scala"
+  out=$(cd "$work" && scala-cli compile . --server=false --classpath "$OLDPWD/$classes" 2>&1)
+  status=$?
+  rm -rf "$work"
+  if [ "${name#accepted}" != "$name" ]; then
+    if [ $status -eq 0 ]; then echo "ok        $name compiles"; else echo "WRONG     $name does not compile"; echo "$out"; failed=1; fi
+  elif [ "${name#uncaught}" != "$name" ]; then
+    if [ $status -eq 0 ]; then echo "NOT CAUGHT $name compiles, as it did"; else echo "NEWS      $name is now rejected: it is no longer one of these"; fi
+  elif [ $status -ne 0 ] && echo "$out" | grep -q "outlives its scope\|cannot flow into capture set"; then
+    echo "ok        $name is rejected"
+  else
+    echo "WRONG     $name is not rejected by the capture checker"; echo "$out" | tail -5; failed=1
+  fi
+done
+exit $failed

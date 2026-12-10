@@ -116,6 +116,7 @@ object StreamClient:
               .resource(
                 Resource.bracket(socket(address))(s => if !won.get().contains(s) then io.perform(io.ops.close(s)))
               )
+              .unchecked // the one that wins is the caller's: it is not closed here
               .handleErrorWith {
                 case e: IOException =>
                   Stream.evalSink {

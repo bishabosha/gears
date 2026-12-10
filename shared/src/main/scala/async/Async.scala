@@ -45,13 +45,19 @@ trait Async private[async] (using val support: AsyncSupport, val scheduler: supp
   /** Returns an [[Async]] context of the same kind as this one, with a new cancellation group. */
   def withGroup(group: CompletionGroup): Async
 
+  /** What has been acquired with this context, released when the block it was lent to ends: `null` outside one. */
+  private[async] def region: Region | Null
+
+  /** This context, lent with `region`: of the same kind and group. */
+  private[async] def withRegion(region: Region | Null): Async
+
 object Async extends AsyncImpl:
   /** The [[Async]] implementation based on blocking locks.
     *
     * @note
     *   Does not currently work on Scala.js, due to locks and condvars not being available.
     */
-  private[async] class LockingAsync(val group: CompletionGroup)(using
+  private[async] class LockingAsync(val group: CompletionGroup, private[async] val region: Region | Null = null)(using
       support: AsyncSupport,
       scheduler: support.Scheduler
   ) extends Async(using support, scheduler):
@@ -79,7 +85,8 @@ object Async extends AsyncImpl:
           finally lock.unlock()
 
     /** An Async of the same kind as this one, with a new cancellation group */
-    override def withGroup(group: CompletionGroup): Async = Async.LockingAsync(group)
+    override def withGroup(group: CompletionGroup): Async = Async.LockingAsync(group, region)
+    private[async] def withRegion(region: Region | Null): Async = Async.LockingAsync(group, region)
 
   /** A way to introduce asynchronicity into a synchronous environment. */
   trait FromSync private[async] ():
