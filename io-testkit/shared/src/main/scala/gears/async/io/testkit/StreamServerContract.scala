@@ -66,14 +66,13 @@ trait StreamServerContract extends ContractSuite {
     val bound = Future.Promise[IpSocketAddress]()
     val server = Future {
       try
-        Stream
-          .resource(tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), connections)(using io))
-          .flatMap { server =>
-            bound.complete(Success(server.address.asInstanceOf[IpSocketAddress]))
-            val gated = Stream.evalSink(if gate != null then gate.await)
-            (gated ++ server.accepts.map(handler)).parJoin(parallelism)
-          }
-          .foreachDrop
+        tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), connections)(using io).use { server =>
+          bound.complete(Success(server.address.asInstanceOf[IpSocketAddress]))
+          val gated = Stream.evalSink(if gate != null then gate.await)
+          // Each connection is used by its handler's run, and closed when that has ended.
+          val handled = server.accepts.map(client => Stream.evalSink(client.use(handler(_).foreachDrop)))
+          (gated ++ handled).parJoin(parallelism).foreachDrop
+        }
       catch
         case e: Throwable =>
           bound.complete(Failure(e)) // if it never bound; ignored if it had
@@ -276,16 +275,13 @@ trait StreamServerContract extends ContractSuite {
       def watched(client: Connection): Stream[Nothing] =
         echo(client) ++ Stream.evalSink(closed.complete(Success(())))
       serving(io)(watched) { (address, _) =>
-        val replies = Stream
-          .resource(tcp.connect(address)(using io))
-          .flatMap { server =>
-            val requests = Stream("one", "", "x" * 20000).through(StreamFrames.encode).through(server.writes)
-            val replies = server.reads.through(StreamFrames.decode()).take(3)
-            replies.concurrently(requests)
-          }
-          .runToList
+        val replies = tcp.connect(address)(using io).use { server =>
+          val requests = Stream("one", "", "x" * 20000).through(StreamFrames.encode).through(server.writes)
+          val replies = server.reads.through(StreamFrames.decode()).take(3)
+          replies.concurrently(requests).runToList
+        }
         assertEquals(replies, List("one", "", "x" * 20000))
-        // The connection was released when its stream ended: the server saw its end.
+        // The connection was released when its use ended: the server saw its end.
         closed.asFuture.await
         // And directly, with no stream: a write, then reads to the reply.
         val reply = tcp.connect(address)(using io).use { server =>

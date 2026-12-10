@@ -50,13 +50,10 @@ trait StreamDatagramContract extends ContractSuite {
     val bound = Future.Promise[IpSocketAddress]()
     val server = Future {
       try
-        Stream
-          .resource(udp.bind(loopback)(using io))
-          .flatMap { socket =>
-            bound.complete(Success(socket.address))
-            socket.receives.through(socket.sends)
-          }
-          .foreachDrop
+        udp.bind(loopback)(using io).use { socket =>
+          bound.complete(Success(socket.address))
+          socket.receives.through(socket.sends).foreachDrop
+        }
       catch
         case e: Throwable =>
           bound.complete(Failure(e)) // if it never bound; ignored if it had
@@ -74,15 +71,11 @@ trait StreamDatagramContract extends ContractSuite {
       echoing(io) { address =>
         assert(address.port != 0, "the socket does not know the port it got")
         def exchange(messages: List[String])(using Async): List[String] =
-          Stream
-            .resource(udp.connect(address)(using io))
-            .flatMap { socket =>
-              assertEquals(socket.peer, address)
-              val sending = Stream(messages.map(packet)*).through(socket.sends)
-              socket.receives.take(messages.length).map(message).concurrently(sending)
-            }
-            .timeout(Limit)(using io)
-            .runToList
+          udp.connect(address)(using io).use { socket =>
+            assertEquals(socket.peer, address)
+            val sending = Stream(messages.map(packet)*).through(socket.sends)
+            socket.receives.take(messages.length).map(message).concurrently(sending).timeout(Limit)(using io).runToList
+          }
         val one = Future(exchange(List("a1", "a2", "a3")))
         val other = Future(exchange(List("b1", "b2", "b3")))
         // Each client hears its own packets alone, as many as it sent.
@@ -158,18 +151,14 @@ trait StreamDatagramContract extends ContractSuite {
         var local: IpSocketAddress | Null = null
         val outcome =
           try
-            Stream
-              .resource(udp.connect(silent.address)(using io))
-              .flatMap { socket =>
-                local = socket.address
-                socket.receives
-              }
-              .timeout(200.millis)(using io)
-              .runToList
+            udp.connect(silent.address)(using io).use { socket =>
+              local = socket.address
+              socket.receives.timeout(200.millis)(using io).runToList
+            }
             "ended"
           catch case _: TimeoutException => "timed out"
         assertEquals(outcome, "timed out")
-        // The socket was released as the stream failed: nothing holds its port.
+        // The socket was released as its use failed: nothing holds its port.
         val again = udp.bind(local.nn)(using io).use(_.address)
         assertEquals(again, local.nn)
       }

@@ -70,9 +70,7 @@ object GearsServerSocket {
     run(unix.bind(address, connections = 4))
 
   private def run(binding: Resource[StreamServer])(using Async, StreamApp.IoSupport): Unit =
-    Stream
-      .resource(binding)
-      .flatMap: server =>
-        server.accepts.parEvalSink(server.connections)(serve) // each closed when it has been served
-      .foreachDrop
+    binding.use: server =>
+      // Each connection is used by the future that serves it, and closed when it has been served.
+      server.accepts.parEvalSink(server.connections)(_.use(client => serve(client))).foreachDrop
 }

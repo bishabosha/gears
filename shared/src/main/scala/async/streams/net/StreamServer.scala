@@ -7,8 +7,8 @@ import gears.async.io.Slot
 import gears.async.io.StreamSockets
 import gears.async.io.UnixAddress
 import gears.async.streams.Buffers
+import gears.async.streams.Owned
 import gears.async.streams.Resource
-import gears.async.streams.ScopedStream
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.uninterruptible
@@ -30,10 +30,13 @@ sealed trait StreamServer:
   /** Where the server listens: with the port it got, if it asked for port 0. */
   def address: IpSocketAddress | UnixAddress
 
-  /** The connections as they are accepted. A connection is closed when what is downstream is done with it: a stage that
-    * works on it in a future of its own (`parEvalMap`, `parJoin`) keeps it open until that work ends.
+  /** The connections as they are accepted, each its taker's to `use`, once: it is closed when that is done. One that is
+    * never used is closed with the server.
+    * {{{
+    * server.accepts.parEvalSink(server.connections)(_.use(serve))
+    * }}}
     */
-  def accepts: ScopedStream[Connection]
+  def accepts: Stream[Owned[Connection]]
 
 object StreamServer:
 
@@ -67,12 +70,14 @@ object StreamServer:
     // Acquired first, so released last: once the listener is closed and no connection holds a buffer of them.
     val b = buffers.acquire()
     val l = listener.acquire()
+    // Where a connection that was accepted and never used is closed: with the server.
+    val home = summon[Async]
     new StreamServer:
       val buffers: Buffers = b
       def address: IpSocketAddress | UnixAddress = io.ops.localAddress(l)
-      def accepts: ScopedStream[Connection] =
+      def accepts: Stream[Owned[Connection]] =
         Stream
-          .withEmitter[Resource[Connection]] { emit =>
+          .withEmitter[Owned[Connection]] { emit =>
             val accepted = gears.async.io.Slot[Array[io.ops.Connection]]()
             val accept = io.ops.acceptAll(l, accepted, max = 64)
             var failures = 0 // accepts that have failed since one last succeeded
@@ -91,15 +96,20 @@ object StreamServer:
                     if failures > AcceptRetries then throw e
                     io.sleep(math.min(AcceptPauseMillis << (failures - 1), MaxAcceptPauseMillis))
                     null
-              // Each connection is its resource's once emitted, to be closed by whoever acquired it. If the stream
-              // ends before the rest of them are emitted, they are no one's: they are closed here.
+              // Each connection is its taker's once emitted, closed by its `use`, or with the server if it is never
+              // used. If the stream ends before the rest of them are emitted, they are no one's: they are closed here.
               var next = 0
               val length = if conns == null then 0 else conns.length
               try
                 while next < length do
                   val conn = conns(next)
                   next += 1
-                  emit(Connection.resource(buffers, Connection.closing(conn)))
+                  emit(
+                    Owned(Connection.resource(buffers, Connection.closing(conn)))(
+                      try io.perform(io.ops.close(conn))
+                      catch case _: IOException | _: CancellationException => ()
+                    )(using home)
+                  )
               finally
                 while next < length do
                   val conn = conns(next)
@@ -107,7 +117,6 @@ object StreamServer:
                   try uninterruptible(io.perform(io.ops.close(conn)))
                   catch case _: IOException | _: CancellationException => ()
           }
-          .scoped
 
   /** How many accepts may fail one after another before the server fails with the last of their failures, and how long
     * it pauses after the first of them: twice as long after each, up to the most.

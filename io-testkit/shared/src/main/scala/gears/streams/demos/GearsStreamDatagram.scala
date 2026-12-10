@@ -57,26 +57,25 @@ object GearsStreamDatagram {
       support: StreamApp.IoSupport
   ): Unit = {
     import support.console.printLine
-    Stream
-      .resource(connecting)
-      .flatMap { socket =>
-        val request = Text.encode(message, StandardCharsets.UTF_8)
-        val sending = report(s"Connected datagram socket to ${socket.peer}") ++
-          Stream(request).through(socket.sends) ++
-          report(s"Sent datagram of ${request.size} bytes.")
-        val receiving = socket.receives
-          .take(1)
-          .evalSink { reply =>
-            printLine(s"Received datagram of ${reply.size} bytes: `${Text.decode(reply, StandardCharsets.UTF_8)}`")
-          }
-        sending.merge(receiving) // the reply is awaited as the request goes out
-      }
-      .timeout(ReplyLimit)
-      .handleErrorWith {
-        case _: TimeoutException => throw new IOException(s"No reply within $ReplyLimit")
-        case e                   => throw e
-      }
-      .foreachDrop
+    connecting.use { socket =>
+      val request = Text.encode(message, StandardCharsets.UTF_8)
+      val sending = report(s"Connected datagram socket to ${socket.peer}") ++
+        Stream(request).through(socket.sends) ++
+        report(s"Sent datagram of ${request.size} bytes.")
+      val receiving = socket.receives
+        .take(1)
+        .evalSink { reply =>
+          printLine(s"Received datagram of ${reply.size} bytes: `${Text.decode(reply, StandardCharsets.UTF_8)}`")
+        }
+      sending
+        .merge(receiving) // the reply is awaited as the request goes out
+        .timeout(ReplyLimit)
+        .handleErrorWith {
+          case _: TimeoutException => throw new IOException(s"No reply within $ReplyLimit")
+          case e                   => throw e
+        }
+        .foreachDrop
+    }
   }
 
   // Server
@@ -95,18 +94,15 @@ object GearsStreamDatagram {
       support: StreamApp.IoSupport
   ): Unit = {
     import support.console.printLine
-    Stream
-      .resource(binding)
-      .flatMap { socket =>
-        val echoing = socket.receives
-          .evalMap { packet =>
-            val text = Text.decode(packet.bytes, StandardCharsets.UTF_8)
-            printLine(s"Received datagram of ${packet.bytes.size} bytes from ${packet.remote}: `$text`")
-            packet // back to its sender
-          }
-          .through(socket.sends)
-        report(s"Datagram socket ${socket.address} is now waiting for messages.") ++ echoing
-      }
-      .foreachDrop
+    binding.use { socket =>
+      val echoing = socket.receives
+        .evalMap { packet =>
+          val text = Text.decode(packet.bytes, StandardCharsets.UTF_8)
+          printLine(s"Received datagram of ${packet.bytes.size} bytes from ${packet.remote}: `$text`")
+          packet // back to its sender
+        }
+        .through(socket.sends)
+      (report(s"Datagram socket ${socket.address} is now waiting for messages.") ++ echoing).foreachDrop
+    }
   }
 }

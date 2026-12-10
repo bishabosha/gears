@@ -52,7 +52,7 @@ object Connection:
 
   /** `handle`, a socket that is open already, as a resource: closed gracefully when it is released. */
   private[net] def closing(using io: Io[StreamSockets])(handle: io.ops.Connection): Resource[io.ops.Connection] =
-    Resource.of(handle)(closeGracefully(_))
+    Resource.bracket(handle)(closeGracefully(_))
 
   /** How long a graceful close waits for the peer's end, by default. */
   private val Linger: scala.concurrent.duration.FiniteDuration = scala.concurrent.duration.FiniteDuration(2, "s")

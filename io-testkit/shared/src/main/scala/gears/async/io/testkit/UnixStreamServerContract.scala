@@ -38,14 +38,11 @@ trait UnixStreamServerContract extends FileSystemFixture {
     val bound = Future.Promise[Unit]()
     val server = Future {
       try
-        Stream
-          .resource(unix.bind(address)(using io))
-          .flatMap { server =>
-            assertEquals(server.address, address)
-            bound.complete(Success(()))
-            server.accepts.map(echo).parJoin(server.connections)
-          }
-          .foreachDrop
+        unix.bind(address)(using io).use { server =>
+          assertEquals(server.address, address)
+          bound.complete(Success(()))
+          server.accepts.parEvalSink(server.connections)(_.use(client => echo(client).foreachDrop)).foreachDrop
+        }
       catch
         case e: Throwable =>
           bound.complete(Failure(e)) // if it never bound; ignored if it had
@@ -62,13 +59,10 @@ trait UnixStreamServerContract extends FileSystemFixture {
 
   /** What an echo of `messages` over one connection of `connecting` gives. */
   private def exchange(connecting: Resource[Connection], messages: String*)(using Async): List[String] =
-    Stream
-      .resource(connecting)
-      .flatMap { server =>
-        val requests = Stream(messages*).through(StreamFrames.encode).through(server.writes)
-        server.reads.through(StreamFrames.decode()).take(messages.size).concurrently(requests)
-      }
-      .runToList
+    connecting.use { server =>
+      val requests = Stream(messages*).through(StreamFrames.encode).through(server.writes)
+      server.reads.through(StreamFrames.decode()).take(messages.size).concurrently(requests).runToList
+    }
 
   test("a server at a socket file is talked to by a client connected to the file") {
     withTempDir { dir =>

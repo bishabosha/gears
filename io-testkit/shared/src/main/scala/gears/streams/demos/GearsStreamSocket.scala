@@ -39,16 +39,13 @@ object GearsStreamSocket {
       support: StreamApp.IoSupport
   ): Unit = {
     import support.console.printLine
-    Stream
-      .resource(connecting)
-      .flatMap { server =>
-        val request = Stream(message).through(StreamFrames.encode).through(server.writes)
-        val reply = server.reads
-          .through(StreamFrames.decode())
-          .take(1)
-          .evalSink(reply => printLine(s"Received message: `$reply`"))
-        reply.concurrently(request) // the request goes out as the reply is awaited
-      }
-      .foreachDrop
+    connecting.use { server =>
+      val request = Stream(message).through(StreamFrames.encode).through(server.writes)
+      val reply = server.reads
+        .through(StreamFrames.decode())
+        .take(1)
+        .evalSink(reply => printLine(s"Received message: `$reply`"))
+      reply.concurrently(request).foreachDrop // the request goes out as the reply is awaited
+    }
   }
 }

@@ -76,13 +76,13 @@ object GearsStreamKeyValue {
 
   private def serve(binding: Resource[StreamServer])(using async: Async, support: StreamApp.IoSupport): Unit = {
     val store = new Store // shared by every session
-    Stream
-      .resource(binding)
-      .flatMap { server =>
-        val sessions = server.accepts.map(session(_, store))
-        (report("Key-value server is now listening for connections.") ++ sessions).parJoin(server.connections)
-      }
-      .foreachDrop
+    binding.use { server =>
+      // Each connection is used by its session, and closed when the session has ended.
+      val sessions = server.accepts.map(client => Stream.evalSink(client.use(session(_, store).foreachDrop)))
+      (report("Key-value server is now listening for connections.") ++ sessions)
+        .parJoin(server.connections)
+        .foreachDrop
+    }
   }
 
   /** Sets a counter, increments it `count` times, then reads it back, all pipelined: the commands go out as the replies
@@ -109,24 +109,21 @@ object GearsStreamKeyValue {
     require(count > 0, "count must be positive")
     val commands = "SET counter 0" +: Vector.fill(count)("INCR counter") :+ "GET counter"
     printLine(s"connection in progress to: $address")
-    Stream
-      .resource(connecting)
-      .flatMap { server =>
-        val sending = Stream(commands.grouped(Burst).toSeq*)
-          .through(StreamFrames.encodeBatch)
-          .through(server.writes) ++ report(s"Pipelined ${commands.length} commands.")
-        val receiving = Stream.evalSink {
-          var received = 0
-          var last = ""
-          for reply <- server.reads.through(StreamFrames.decode()).take(commands.length) do
-            received += 1
-            last = reply
-          if received < commands.length then
-            throw new IOException(s"Server closed the connection after $received replies")
-          printLine(s"Received $received replies; last reply: `$last`")
-        }
-        sending.merge(receiving) // both, to the end of each
+    connecting.use { server =>
+      val sending = Stream(commands.grouped(Burst).toSeq*)
+        .through(StreamFrames.encodeBatch)
+        .through(server.writes) ++ report(s"Pipelined ${commands.length} commands.")
+      val receiving = Stream.evalSink {
+        var received = 0
+        var last = ""
+        for reply <- server.reads.through(StreamFrames.decode()).take(commands.length) do
+          received += 1
+          last = reply
+        if received < commands.length then
+          throw new IOException(s"Server closed the connection after $received replies")
+        printLine(s"Received $received replies; last reply: `$last`")
       }
-      .foreachDrop
+      sending.merge(receiving).foreachDrop // both, to the end of each
+    }
   }
 }

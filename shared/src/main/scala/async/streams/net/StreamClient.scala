@@ -112,11 +112,13 @@ object StreamClient:
           pace.moveTo(System.nanoTime() + delay.toNanos)
           emit(
             Stream
-              // One that connected and still lost is just closed: nothing was said on it.
-              .resource(
-                Resource.bracket(socket(address))(s => if !won.get().contains(s) then io.perform(io.ops.close(s)))
-              )
-              .unchecked // the one that wins is the caller's: it is not closed here
+              .withEmitter[io.ops.Connection] { emit =>
+                val s = socket(address)
+                // One that connected and still lost is just closed: nothing was said on it. The one that wins is the
+                // caller's: it is not closed here.
+                try emit(s)
+                finally if !won.get().contains(s) then uninterruptible(io.perform(io.ops.close(s)))
+              }
               .handleErrorWith {
                 case e: IOException =>
                   Stream.evalSink {
