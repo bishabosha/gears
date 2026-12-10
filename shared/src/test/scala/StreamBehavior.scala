@@ -6,6 +6,7 @@ import gears.async.streams.ByteChunk
 import gears.async.streams.Resource
 import gears.async.streams.Stream
 import gears.async.streams.Text
+import gears.async.streams.UncheckedElements
 import gears.async.withTimeoutOption
 
 import java.nio.charset.StandardCharsets
@@ -28,7 +29,8 @@ class StreamBehavior extends munit.FunSuite {
     Async.fromSync:
       var log = List.empty[String]
       def res(n: Int) = Resource.bracket { log :+= s"open $n"; n }(_ => log :+= s"close $n")
-      val out = of(1, 2).flatMap(n => Stream.resource(res(n))).map { n => log :+= s"use $n"; n }.runToList
+      val out =
+        of(1, 2).flatMap(n => UncheckedElements.of(Stream.resource(res(n)))).map { n => log :+= s"use $n"; n }.runToList
       assertEquals(out, List(1, 2))
       assertEquals(log, List("open 1", "use 1", "close 1", "open 2", "use 2", "close 2"))
   }
@@ -37,10 +39,10 @@ class StreamBehavior extends munit.FunSuite {
     Async.fromSync:
       var closed = 0
       val res = Resource.bracket(1)(_ => closed += 1)
-      Stream.resource(res).foreachDrop
+      UncheckedElements.of(Stream.resource(res)).foreachDrop
       assertEquals(closed, 1)
       val failure = intercept[IllegalStateException]:
-        Stream.resource(res).map(_ => throw new IllegalStateException("boom")).foreachDrop
+        UncheckedElements.of(Stream.resource(res)).map(_ => throw new IllegalStateException("boom")).foreachDrop
       assertEquals(failure.getMessage, "boom")
       assertEquals(closed, 2)
   }
@@ -50,7 +52,10 @@ class StreamBehavior extends munit.FunSuite {
       val opened = AtomicInteger(0)
       val closed = AtomicInteger(0)
       val res = Resource.bracket(opened.incrementAndGet())(_ => closed.incrementAndGet())
-      val stream = Stream.resource(res).map { n => sleep(50); n } // every run holds its value while the others open
+      val stream =
+        UncheckedElements.of(Stream.resource(res)).map { n =>
+          sleep(50); n
+        } // every run holds its value while the others open
       val runs = (1 to 4).map(_ => Future(stream.runToList))
       assertEquals(runs.toList.flatMap(_.await).sorted, List(1, 2, 3, 4))
       assertEquals(closed.get(), 4)
@@ -130,7 +135,7 @@ class StreamBehavior extends munit.FunSuite {
       def note(s: String) = synchronized { log :+= s }
       def res(n: Int) = Resource.bracket(n)(_ => note(s"close $n"))
       of(1, 2)
-        .flatMap(n => Stream.resource(res(n)))
+        .flatMap(n => UncheckedElements.of(Stream.resource(res(n))))
         .parEvalMap(2) { n =>
           if n == 1 then sleep(100) // the second is ready long before the first
           note(s"worked $n")
@@ -161,10 +166,12 @@ class StreamBehavior extends munit.FunSuite {
       var log = Vector.empty[String]
       def note(s: String) = synchronized { log :+= s }
       def racer(n: Int, wait: Int) =
-        Stream.resource(Resource.bracket { note(s"open $n"); n }(_ => note(s"close $n"))).evalMap { n =>
-          sleep(wait)
-          n
-        }
+        UncheckedElements
+          .of(Stream.resource(Resource.bracket { note(s"open $n"); n }(_ => note(s"close $n"))))
+          .evalMap { n =>
+            sleep(wait)
+            n
+          }
       val out = of(racer(1, 60_000), racer(2, 50), racer(3, 60_000))
         .raceJoin(3)
         .flatMap(n => of(n, n * 10))
@@ -344,7 +351,7 @@ class StreamBehavior extends munit.FunSuite {
       }
       var seenClosed = false
       val out = of(1, 2, 3, 4)
-        .flatMap(n => Stream.resource(res(n)))
+        .flatMap(n => UncheckedElements.of(Stream.resource(res(n))))
         .parEvalMapUnordered(2) { n =>
           val before = closed.get()
           sleep(50)
@@ -390,7 +397,7 @@ class StreamBehavior extends munit.FunSuite {
       def note(s: String) = synchronized { log :+= s }
       def res(n: Int) = Resource.bracket { note(s"open $n"); n }(_ => note(s"close $n"))
       val out = of(1)
-        .flatMap(n => Stream.resource(res(n)))
+        .flatMap(n => UncheckedElements.of(Stream.resource(res(n))))
         .map(n => Stream.withEmitter[Int] { sink => sleep(50); note(s"emit $n"); sink(n) })
         .parJoin(2)
         .runToList
@@ -435,7 +442,7 @@ class StreamBehavior extends munit.FunSuite {
     Async.fromSync:
       val closed = AtomicInteger(0)
       def res(n: Int) = Resource.bracket(n)(_ => closed.incrementAndGet())
-      val ch = of(1, 2).flatMap(n => Stream.resource(res(n))).runToChannel
+      val ch = of(1, 2).flatMap(n => UncheckedElements.of(Stream.resource(res(n)))).runToChannel
       assertEquals(ch.read(), Right(1))
       sleep(50) // the reader has the first element: the stream has had time to go on, and must not have
       assertEquals(closed.get(), 0)
@@ -453,7 +460,7 @@ class StreamBehavior extends munit.FunSuite {
       val closed = AtomicInteger(0)
       val res = Resource.bracket(1)(_ => closed.incrementAndGet())
       Async.group:
-        val ch = Stream.resource(res).runToChannel
+        val ch = UncheckedElements.of(Stream.resource(res)).runToChannel
         assertEquals(ch.read(), Right(1))
         assertEquals(closed.get(), 0)
       assertEquals(closed.get(), 1)
@@ -554,7 +561,7 @@ class StreamBehavior extends munit.FunSuite {
     Async.fromSync:
       var log = Vector.empty[String]
       def note(s: String) = synchronized { log :+= s }
-      val source = Stream.resource(Resource.bracket { note("open"); 1 }(_ => note("close")))
+      val source = UncheckedElements.of(Stream.resource(Resource.bracket { note("open"); 1 }(_ => note("close"))))
       val stage = Stream.withEmitter[Int] { emit => for x <- source do emit(x * 10) }
       stage.parEvalMapUnordered(2) { x => sleep(100); note(s"used $x") }.foreachDrop
       assertEquals(log, Vector("open", "used 10", "close"))
@@ -569,7 +576,7 @@ class StreamBehavior extends munit.FunSuite {
           sleep(50) // what a release does that waits: a graceful close
           released = true
         }
-        val waiting = Stream.resource(res)
+        val waiting = UncheckedElements.of(Stream.resource(res))
         val stream =
           if parallel then waiting.parEvalMapUnordered(2) { _ => using0.complete(Success(())); sleep(60000) }
           else waiting.map { x => using0.complete(Success(())); x }.evalSink(_ => sleep(60000))
@@ -618,7 +625,7 @@ class StreamBehavior extends munit.FunSuite {
       val done = AtomicInteger(0)
       def res(n: Int) = Resource.bracket { open.incrementAndGet(); n }(_ => open.decrementAndGet())
       val out = of(1, 2, 3, 4, 5, 6)
-        .flatMap(n => Stream.resource(res(n)))
+        .flatMap(n => UncheckedElements.of(Stream.resource(res(n))))
         .parEvalSink(3) { n =>
           mostAtWork.accumulateAndGet(atWork.incrementAndGet(), math.max)
           sleep(50)
@@ -670,7 +677,10 @@ class StreamBehavior extends munit.FunSuite {
       var log = Vector.empty[String]
       def res(n: Int) = Resource.bracket { log :+= s"open $n"; n }(_ => log :+= s"close $n")
       val out =
-        of(1, 2).flatMap(n => Stream.resource(res(n))).evalMap { n => sleep(10); log :+= s"use $n"; n }.runToList
+        of(1, 2)
+          .flatMap(n => UncheckedElements.of(Stream.resource(res(n))))
+          .evalMap { n => sleep(10); log :+= s"use $n"; n }
+          .runToList
       assertEquals(out, List(1, 2))
       assertEquals(log, Vector("open 1", "use 1", "close 1", "open 2", "use 2", "close 2"))
       val e = intercept[IllegalStateException]:
@@ -845,7 +855,7 @@ class StreamBehavior extends munit.FunSuite {
   test("timeout fails a stream that has not ended in its time, and releases what it had acquired") {
     Async.fromSync:
       var log = Vector.empty[String]
-      val held = Stream.resource(Resource.bracket { log :+= "open"; 1 }(_ => log :+= "close"))
+      val held = UncheckedElements.of(Stream.resource(Resource.bracket { log :+= "open"; 1 }(_ => log :+= "close")))
       val failure =
         try
           held.evalMap { n => sleep(60_000); n }.timeout(100.millis).runToList
@@ -862,7 +872,7 @@ class StreamBehavior extends munit.FunSuite {
   test("takeWhile ends before the first element its test fails, and releases what upstream held") {
     Async.fromSync:
       var log = Vector.empty[String]
-      val held = Stream.resource(Resource.bracket { log :+= "open"; 0 }(_ => log :+= "close"))
+      val held = UncheckedElements.of(Stream.resource(Resource.bracket { log :+= "open"; 0 }(_ => log :+= "close")))
       val out = (held.flatMap(_ => of(1, 2, 3, 1)).takeWhile(_ < 3) ++ of(9)).runToList
       assertEquals(out, List(1, 2, 9))
       assertEquals(log, Vector("open", "close"))
@@ -928,7 +938,10 @@ class StreamBehavior extends munit.FunSuite {
     Async.fromSync:
       var log = Vector.empty[String]
       var runs = 0
-      val held = Stream.resource(Resource.bracket { runs += 1; log :+= s"open $runs"; runs }(n => log :+= s"close $n"))
+      val held =
+        UncheckedElements.of(Stream.resource(Resource.bracket {
+          runs += 1; log :+= s"open $runs"; runs
+        }(n => log :+= s"close $n")))
       val out = held.flatMap(n => of(n, n * 10)).repeat.take(5).runToList
       assertEquals(out, List(1, 10, 2, 20, 3))
       assertEquals(log, Vector("open 1", "close 1", "open 2", "close 2", "open 3", "close 3"))

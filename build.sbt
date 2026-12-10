@@ -2,7 +2,7 @@ import org.scalajs.jsenv.nodejs.*
 import org.scalajs.linker.interface.ESVersion
 import sbtcrossproject.CrossPlugin.autoImport.{CrossType, crossProject}
 
-scalaVersion := "3.9.0"
+scalaVersion := "3.10.1"
 
 // A Scala Native nightly, if one is asked for in project/plugins.sbt, brings its libraries from the snapshot repository.
 ThisBuild / resolvers ++= (if (sys.env.get("SCALA_NATIVE_NIGHTLY").contains("1")) Seq(Resolver.sonatypeCentralSnapshots)

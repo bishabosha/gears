@@ -171,11 +171,13 @@ class OxFlowsSuite extends munit.FunSuite:
   for buffer <- List(0, 16) do
     test(s"with a buffer of $buffer, what a stream acquired for an element is kept until the flow is done with it") {
       val open = java.util.concurrent.ConcurrentHashMap.newKeySet[Int]()
-      def held(i: Int) = Stream.resource(gears.async.streams.Resource {
-        open.add(i)
-        gears.async.streams.Resource.onRelease(open.remove(i))
-        i
-      })
+      def held(i: Int) = Stream
+        .resource(gears.async.streams.Resource {
+          open.add(i)
+          gears.async.streams.Resource.onRelease(open.remove(i))
+          i
+        })
+        .unchecked
       val stream = Stream(numbers.take(200)*).flatMap(held)
       val early = AtomicInteger()
       val all = stream

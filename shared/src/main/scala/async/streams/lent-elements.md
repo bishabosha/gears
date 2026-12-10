@@ -1,7 +1,66 @@
 # Lent elements: resource lifetimes of streams, checked by the compiler
 
-Status: a proposal, with a spike behind it (2026-12-09, Scala 3.9.0, `language.experimental.captureChecking`).
-Nothing of it is in the streams yet.
+Status: in the streams, on the branch `streams-regions` (2026-12-10, Scala 3.10.1,
+`language.experimental.captureChecking`). The sections after "What is in the streams" are the proposal and the first
+spike as they were written, on 3.9.0: where they differ from that section, that section is what was built.
+
+## What is in the streams
+
+**One lifetime, carried by `Async`.** `Scope` and `Resource.Owner` are gone. An `Async` may have a `Region`
+(`gears.async.Region`): what was acquired with it, released when the block it was lent to is done and every lease of
+it has ended. A context made of one that has a region has it too: a new group's (`withGroup` copies it), and a
+future's, which takes its spawner's. So no stream signature names a scope: a sink is `apply(x: A)(using Async^)`.
+
+- `Resource.use` and a `Resource` block each lend an `Async` with a region of its own; `acquire()` adds to the region
+  of the `Async` it is given, and throws where there is none.
+- `Stream.resource` emits its value on an `Async` with the element's region. A stage that keeps an element past its
+  emit (`parRun`, `raceJoin`, `runToChannel`, the Ox conversion) leases `async.region`, and gives its worker
+  `worker.withRegion(region)`.
+
+**What is capture checked.** `Stream.scala`, `Resource.scala` and `ScopedStream.scala`. Nothing else is: the rest of
+gears and of the streams (`net`, `files`, `Text`, `ByteSource`, `Publishers`) compiles against them unchanged and
+unchecked.
+
+- `Resource[A]`: `acquire()(using a: Async^): A^{a}`, `use[R](f: (x: A^) => R)`.
+- `Stream`: each stage's result names what it captures (`map[B](f: A => B): Stream[B]^{this, f}`), so a stream that
+  reads something lent cannot leave the block that lent it.
+- `ScopedStream[R]` (the `Lent` of the proposal below): a stream that lends its elements, whose stages are given the
+  element as `R^{a}` or `R^`, performed by the ordinary stream's stages. It is the only way a resource gets into a
+  stream: `Stream.resource(r)` gives one, and `scoped`, of a stream of resources. Its stages: `map`, `evalMap`,
+  `filter`, `flatMap`, `parFlatMap`, `parEvalMap`, `parEvalMapUnordered`, `evalSink`, `parEvalSink`. Each gives an
+  ordinary `Stream` of what it made, but `filter`. There is no way from it to an ordinary stream of its elements
+  outside the streams' own package (`unchecked` is `private[streams]`).
+- `StreamServer.accepts` is a `ScopedStream[Connection]`.
+
+**The callback type.** A stage's function of a lent element and an `Async` is written with the context first, and
+the element capturing it: `(a: Async^) ?=> R^{a} ->{a, caps.any} B`. A lambda `c => ...` is one. The direct form,
+`(x: R^) => Async^ ?=> B`, is an implementation restriction on 3.10.1, and on the nightly (3.11.0-RC1) its body
+cannot use `x`.
+
+**Checked by.** `ScopedStreamChecked` (run by `ScopedStreamBehavior` on JVM, Native and JS) is what such code may do.
+`shared/src/test/rejected` is what it may not, each case a file the checker is to reject, with controls that compile
+(`accepted*`), and what leaks and compiles all the same (`uncaught*`); `check.sh` there runs them with `scala-cli`,
+as a rejected case cannot be an sbt source.
+
+**Trusted.** Three `unsafeAssumePure` in `Resource.scala` (a block's value, a kept release, `bracket`'s value), and
+one with a cast in `Stream.merge`, whose result is taken to capture anything.
+
+**What leaks and compiles** (a server's connection, in `shared/src/test/rejected/uncaught*`):
+
+- Wrapped in an `Option` and kept in a variable outside its stage, where the stage's function takes an `Async`
+  (`evalSink`, `evalMap`, the parallel ones): Scala 3.10.1 compiles it. The nightly of 2026-12-10 (3.11.0-RC1) rejects
+  it, and a `List` likewise. With the plain form of function (`map`, `filter`, `flatMap`) 3.10.1 rejects it too.
+- Given to code that is not capture checked, which is taken on trust: sent to a gears channel, added to a Java
+  collection, read by a future of an outer group (an explicit `(using spawn, spawn)`; gears' own
+  `Spawn & async.type` check stops the plain spelling). Both compilers compile these.
+
+**Not done.**
+
+- `acquire()` where no block lends a region throws at run time; it is not a compile error.
+- `held`, for an element its consumer owns, is not built: `consume` needs separation checking.
+- `Async.fromSync` does not pass the checker (an inline method with a path-dependent result), so checked code is
+  called from an unchecked suite.
+- The formatter needs `runner.dialect = Scala3Future` for `(using Async^)`.
 
 ## The problem
 

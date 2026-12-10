@@ -3,7 +3,7 @@ package gears.async.streams.oxflow
 import gears.async.Async
 import gears.async.ChannelClosedException
 import gears.async.Future
-import gears.async.streams.Scope
+import gears.async.Region
 import gears.async.streams.Stream
 import gears.async.uninterruptible
 
@@ -33,7 +33,7 @@ private[oxflow] object Handoff:
   final class Ended(val cause: Throwable | Null)
 
   /** An element of a stream with what was acquired for it, leased until the other side is done with the element. */
-  final class Leased[+A](val value: A, val scope: Scope)
+  final class Leased[+A](val value: A, val region: Region)
 
 /** The elements on their way from one runner to one other, at most `buffer` waiting, or with `buffer` zero one that its
   * giver waits with. Either waits in the `Async` it is in.
@@ -196,26 +196,26 @@ extension [A](stream: Stream[A])
       Async.blocking:
         // What the stream acquired for an element is released when its emit returns, which here is as soon as the
         // element is handed over: so it is leased for as long as the flow has the element, or until it is dropped.
-        val root = Scope.root
         val handoff = Handoff[A | Leased[A]](
           buffer,
           {
             case leased: Leased[A] @unchecked =>
               try dropped(leased.value)
-              finally leased.scope.unlease()
+              finally leased.region.unlease()
             case x => dropped(x.asInstanceOf[A])
           }
         )
         Future:
+          val root = summon[Async].region // the run's own: an element with another has something acquired for it
           val cause =
             try
               stream.foreach { x =>
-                val scope = summon[Scope]
-                if scope eq root then handoff.give(x)
+                val region = summon[Async].region
+                if region == null || (region eq root) then handoff.give(x)
                 else
-                  scope.lease()
-                  handoff.give(Leased(x, scope))
-              }(using summon[Async], root)
+                  region.lease()
+                  handoff.give(Leased(x, region))
+              }
               null
             catch
               case e: (CancellationException | ChannelClosedException) => throw e
@@ -225,7 +225,7 @@ extension [A](stream: Stream[A])
           handoff.drain {
             case leased: Leased[A] @unchecked =>
               try emit(leased.value)
-              finally leased.scope.unlease()
+              finally leased.region.unlease()
             case x => emit(x.asInstanceOf[A])
           }
         finally handoff.close()

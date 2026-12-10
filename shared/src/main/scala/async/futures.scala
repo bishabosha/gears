@@ -134,8 +134,9 @@ object Future:
     private def checkCancellation(): Unit =
       if cancelRequest.get() then throw new GearsCancellationException()
 
-    private class FutureAsync(val group: CompletionGroup)(using label: ac.support.Label[Unit])
-        extends Async(using ac.support, ac.scheduler):
+    private class FutureAsync(val group: CompletionGroup, private[async] val region: Region | Null = null)(using
+        label: ac.support.Label[Unit]
+    ) extends Async(using ac.support, ac.scheduler):
 
       private class AwaitListener[T](src: Async.Source[T])
           extends Function[ac.support.Suspension[T | Null, Unit], Unit],
@@ -236,7 +237,8 @@ object Future:
             else
               res.asInstanceOf[U] // not cancelled -> result from Source -> type U (not U | Null, still could be null)
 
-      override def withGroup(group: CompletionGroup) = FutureAsync(group)
+      override def withGroup(group: CompletionGroup) = FutureAsync(group, region)
+      private[async] def withRegion(region: Region | Null): Async = FutureAsync(group, region)
 
     override def cancel(): Unit = if setCancelled() then this.innerGroup.cancel()
 
@@ -252,7 +254,7 @@ object Future:
         catch
           case _: InterruptedException | _: CancellationException => Failure(new GearsCancellationException())
           case NonFatal(e)                                        => Failure(e)
-      }(using FutureAsync(CompletionGroup.Unlinked))
+      }(using FutureAsync(CompletionGroup.Unlinked, ac.region))
       complete(result)
 
   end RunnableFuture

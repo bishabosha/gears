@@ -1,0 +1,11 @@
+//> using scala 3.10.1
+// NOT CAUGHT: a connection is added to a Java collection, which is not capture checked.
+import language.experimental.captureChecking
+
+import gears.async.*
+import gears.async.streams.Stream
+import gears.async.streams.net.{Connection, StreamServer}
+
+def serve(server: StreamServer)(using Async^): Unit =
+  val all = java.util.ArrayList[Connection]()
+  server.accepts.evalSink(c => { all.add(c); () }).foreachDrop
