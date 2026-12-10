@@ -1,0 +1,194 @@
+# Lent elements: resource lifetimes of streams, checked by the compiler
+
+Status: a proposal, with a spike behind it (2026-12-09, Scala 3.9.0, `language.experimental.captureChecking`).
+Nothing of it is in the streams yet.
+
+## The problem
+
+A stream keeps what it acquired for an element (`Stream.resource`, a borrowed buffer) until the element's emit
+returns. Nothing in the element's type says so: a `Stream[Connection]` of connections that are closed behind each
+emit is the same type as one of connections that are the consumer's to keep.
+
+Inside the streams this holds together by discipline. A stage that keeps an element for longer (`parEvalMap`,
+`parJoin`, `runToChannel`) leases the element's scope by hand. Nothing checks that it does, and nothing stops a
+program from keeping an element itself:
+
+```scala
+var kept: Connection = null
+Stream.resource(connection).evalMap(c => kept = c).foreachDrop
+kept.read() // released
+```
+
+At a boundary it does not hold together at all. A `Flow.Subscriber`, or a stage of Ox's that hands the element to
+another thread (`buffer`, `mapPar`), takes the element and returns at once, so the resource is released while it is
+still in use, silently. `toFlow` leases the scope until Ox's emit returns, which covers the stages that are done
+with the element by then and no others. `toPublisher` can do nothing.
+
+## The proposal
+
+A stream of what is acquired for each element is its own type, `Lent[R]`, and not a `Stream[R]`. Each of its
+operators hands its function an element that is tracked, and fresh for that call, so the function can use it and
+cannot let it out.
+
+```scala
+trait Stream[+A]:
+  def foreach(f: A => Unit): Unit
+  def map[B](f: A => B): Stream[B]^{this, f}
+  def toPublisher[B >: A]: Publisher[B]^{this}
+
+/** A stream of what is acquired for each element, and only lent to what is downstream. */
+trait Lent[+R]:
+  def foreach(f: (x: R^) => Unit): Unit
+  def map[B](f: (x: R^) => B): Stream[B]^{this, f}
+  def flatMap[B](f: (x: R^) => Stream[B]^{x}): Stream[B]^{this, f}
+  def filter(p: (x: R^) => Boolean): Lent[R]^{this, p}
+  def held: Stream[Held[R]]^{this}
+
+object Stream:
+  def resource[R](open: () => R^, release: (x: R^) => Unit): Lent[R]^{open, release}
+```
+
+Three things follow.
+
+- **An element cannot outlive its emit.** What a function makes of a lent element is a value that does not capture
+  it (`map`), or a stream that may, and is run while the element is still there (`flatMap`, whose function returns
+  `Stream[B]^{x}`).
+- **A lent stream cannot cross a boundary.** `Lent` has no `toPublisher`, `toFlow` or `runToChannel`. They are
+  `Stream`'s.
+- **To cross one, the element is made the consumer's own**, with `held`: a `Stream[Held[R]]`, an ordinary stream
+  of values. A `Held` is the element and the lease on what it needs, which whoever has it ends
+  (`AutoCloseable`). The boundaries need no resource handling of their own: `conns.held.toFlow(64, dropped =
+  _.close())`, `conns.held.toPublisher`.
+
+So one rule covers every consumer. A `Stream[A]`'s elements are values and may be kept. A `Lent[R]`'s elements are
+valid for the function they are given to. A `Held[R]` is valid until it is closed.
+
+## What the spike found
+
+Accepted, as they should be:
+
+```scala
+conns.foreach(c => println(c.read()))
+val n: Stream[Int] = conns.map(c => c.read())
+val all: Stream[String] = conns.flatMap(c => lines(c)) // lines(c: Connection^): Stream[String]^{c}
+val some: Stream[String] = conns.filter(c => c.read() > 0).flatMap(c => lines(c).map(_.trim))
+val p: Publisher[Held[Connection]] = conns.held.toPublisher
+// and keeping ordinary values from an ordinary stream:
+Stream.of[User](User("a")).foreach(x => all = x :: all)
+```
+
+Rejected by the compiler, each for the element outliving its scope:
+
+```scala
+conns.foreach(c => kept = c)                              // kept: Connection^
+conns.foreach(c => kept = c :: kept)                      // kept: List[Connection]
+conns.map(c => c)                                         // Stream[Connection]
+conns.map(c => () => c.read())                            // a closure over it
+conns.map(c => lines(c))                                  // a stream built from it, as an element
+conns.flatMap(c => Stream.of[Connection](c))              // carried out as an element
+conns.flatMap(c => Stream.of[() => Int](() => c.read()))  // or in a closure
+conns.foreach(c => kept = lines(c))                       // kept: Stream[String]^
+conns.toPublisher                                         // not a member of Lent
+```
+
+A small implementation, with the operators' bodies written out, compiles with no unsafe cast and runs. It is at
+the end of this document.
+
+## What does not work
+
+- **The lifetime in the element type of `Stream` itself**, `Stream[Connection^]`. A type variable cannot be
+  instantiated with a type that captures the root capability.
+- **Every operator of `Stream` handing out a tracked element**, `foreach(f: (x: A^) => Unit)` for every `A`. It
+  rejects the escapes, and also rejects keeping ordinary values: collecting a case class into a list no longer
+  compiles.
+- **Resources as capability classes**, `class Connection extends caps.SharedCapability`, in a `Stream[Connection]`.
+  That is one capability for the whole stream, not one per element, and the uses that should compile do not.
+- **Inferring the element type from the opener**: `Stream.resource(() => Connection())` fails on capture
+  variables, where `Stream.resource[Connection](() => Connection())` is accepted. Whether a different signature
+  avoids writing the type has not been looked at.
+
+## What it does not catch
+
+**An element handed to another thread or future.**
+
+```scala
+conns.foreach(c => new Thread(() => println(c.read())).start()) // compiles
+```
+
+Capture checking follows where a value may be referred to, not when. The closure does not outlive `c`'s scope as
+the compiler sees it, though it does in time. So stages that work on an element in a future of their own
+(`parEvalMap`, `parJoin`) still need the lease, taken at run time, and a program that starts a future of its own
+with a lent element is not stopped.
+
+The earlier spike on I/O handles found a way to close this for a handle opened in a block: a capture parameter on
+the spawner, `Spawn[C^]`, so that only a group made within the handle's scope may run what uses it. Whether that
+reaches a stream's elements has not been tried.
+
+## What it would cost
+
+- **It is checked only where capture checking is on.** That is an experimental language feature, enabled per
+  source file. A program compiled without it compiles as it does today, with nothing checked.
+- **Every operator says what it captures.** A stream holds the functions it was made with, so each result is
+  `Stream[B]^{this, f}`, across the whole of the streams.
+- **`Stream.resource` changes type**, which breaks what uses it as a `Stream`, and `Lent` repeats those of
+  `Stream`'s operators that make sense for it. Whether one definition can serve both has not been worked out.
+- **The spike is a toy.** It has no `Async`, no `Scope`, no concurrent stage, no cancellation.
+
+## Open questions
+
+1. What `Lent` looks like on the real `Stream`, with `Async`, `Scope` and `parEvalMap`: the next spike, with
+   capture checking on for the streams package.
+2. What a `Held` that is still open does when its stream's run ends. Proposed: on normal completion the run waits
+   for it to be closed, since a subscriber may still be working through what it was sent; on cancellation or
+   failure it is released at once, and reading it afterwards throws. The alternative, always releasing at the end
+   of the run, never hangs, and breaks a slow consumer that did nothing wrong.
+3. Where a `Held` is released. Releasing needs an `Async`, which a foreign thread does not have: so `close` would
+   say so to the stream's own run, which does it.
+4. Whether `Spawn[C^]` closes the hole above.
+5. Whether `Lent` and `Stream` can share their operators.
+
+## The implementation the spike ran
+
+With `scala-cli`, Scala 3.9.0. It prints `1` twice.
+
+```scala
+//> using scala 3.9.0
+import language.experimental.captureChecking
+
+class Connection:
+  def read(): Int = 1
+  def close(): Unit = ()
+
+trait Stream[+A]:
+  self =>
+  def run(sink: A => Unit): Unit
+  def foreach(f: A => Unit): Unit = run(f)
+  def map[B](f: A => B): Stream[B]^{this, f} = new Stream[B]:
+    def run(sink: B => Unit): Unit = self.run(x => sink(f(x)))
+
+trait Lent[+R]:
+  self =>
+  def run(sink: (x: R^) => Unit): Unit
+  def foreach(f: (x: R^) => Unit): Unit = run(f)
+  def map[B](f: (x: R^) => B): Stream[B]^{this, f} = new Stream[B]:
+    def run(sink: B => Unit): Unit = self.run(x => sink(f(x)))
+  def flatMap[B](f: (x: R^) => Stream[B]^{x}): Stream[B]^{this, f} = new Stream[B]:
+    def run(sink: B => Unit): Unit = self.run(x => f(x).run(sink))
+  def filter(p: (x: R^) => Boolean): Lent[R]^{this, p} = new Lent[R]:
+    def run(sink: (x: R^) => Unit): Unit = self.run(x => if p(x) then sink(x))
+
+object Stream:
+  def resource[R](open: () => R^, release: (x: R^) => Unit): Lent[R]^{open, release} = new Lent[R]:
+    def run(sink: (x: R^) => Unit): Unit =
+      val r = open()
+      try sink(r)
+      finally release(r)
+  def of[A](xs: A*): Stream[A] = new Stream[A]:
+    def run(sink: A => Unit): Unit = xs.foreach(sink)
+
+def lines(c: Connection^): Stream[String]^{c} = Stream.of[Int](1, 2).map(_ => c.read().toString)
+
+@main def demo(): Unit =
+  val conns = Stream.resource[Connection](() => Connection(), _.close())
+  conns.filter(_.read() > 0).flatMap(c => lines(c)).foreach(println)
+```
