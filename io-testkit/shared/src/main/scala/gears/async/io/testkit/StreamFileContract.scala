@@ -34,10 +34,10 @@ trait StreamFileContract extends FileSystemFixture {
         val path = dir.resolve("written.txt")
         HostFiles.write(path, Array.emptyByteArray)
         val parts = List("first ", "x" * 5000, " last")
-        Stream
-          .resource(file.open(path.toString, write = true, bufferSize = 1024)(using io))
-          .flatMap(out => Stream(parts.map(encoded)*).through(out.writes()) ++ Stream.evalSink(out.sync()))
-          .foreachDrop
+        file.open(path.toString, write = true, bufferSize = 1024)(using io).use { out =>
+          Stream(parts.map(encoded)*).through(out.writes()).foreachDrop
+          out.sync()
+        }
         assertEquals(HostFiles.readString(path), parts.mkString)
         file.open(path.toString, bufferSize = 1024)(using io).use { in =>
           val chunks = in.reads().runToList
@@ -91,14 +91,14 @@ trait StreamFileContract extends FileSystemFixture {
     }
   }
 
-  test("a file that is not there, or not a file, fails the stream that opens it") {
+  test("a file that is not there, or not a file, fails where it is used") {
     withTempDir { dir =>
       running { io ?=>
         intercept[java.io.IOException] {
-          Stream.resource(file.open(dir.resolve("missing").toString)(using io)).flatMap(_.reads()).foreachDrop
+          file.open(dir.resolve("missing").toString)(using io).use(_.reads().foreachDrop)
         }
         intercept[java.io.IOException] {
-          Stream.resource(file.open(dir.toString)(using io)).flatMap(_.reads()).foreachDrop
+          file.open(dir.toString)(using io).use(_.reads().foreachDrop)
         }
       }
     }

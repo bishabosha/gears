@@ -30,23 +30,20 @@ object GearsStreamFile {
   def read(path: String)(using io: Io[Fifos], async: Async, support: StreamApp.IoSupport): Unit = {
     import support.console.printLine
     printLine(s"attempt to open file $path")
-    Stream
-      .resource(fifo.reader(path, bufferSize = 1024))
-      .flatMap { source =>
-        // What one writer sent, to its end: nothing, while there is no writer.
-        val writer = Stream.evalSink {
-          var contents: Chunk[Byte] = Chunk.empty
-          for chunk <- source.reads do
-            printLine(s"actually read ${chunk.size} bytes")
-            contents ++= chunk
-          if contents.nonEmpty then
-            printLine(s"End of file reached. Contents are ${contents.size} long.")
-            printLine(s"File contents: `${Text.decode(contents, StandardCharsets.UTF_8)}`")
-        }
-        // Nothing says that a writer has opened the FIFO: it is looked at again shortly.
-        report("opened file; starting to read...") ++ (writer ++ Stream.sleep(50.millis)).repeat
+    fifo.reader(path, bufferSize = 1024).use { source =>
+      // What one writer sent, to its end: nothing, while there is no writer.
+      val writer = Stream.evalSink {
+        var contents: Chunk[Byte] = Chunk.empty
+        for chunk <- source.reads do
+          printLine(s"actually read ${chunk.size} bytes")
+          contents ++= chunk
+        if contents.nonEmpty then
+          printLine(s"End of file reached. Contents are ${contents.size} long.")
+          printLine(s"File contents: `${Text.decode(contents, StandardCharsets.UTF_8)}`")
       }
-      .foreachDrop
+      // Nothing says that a writer has opened the FIFO: it is looked at again shortly.
+      (report("opened file; starting to read...") ++ (writer ++ Stream.sleep(50.millis)).repeat).foreachDrop
+    }
   }
 
   /** Writes the message to a FIFO again and again, until its reader goes or the program is stopped. */
@@ -54,18 +51,16 @@ object GearsStreamFile {
     import support.console.printLine
     val bytes = Text.encode(message, StandardCharsets.UTF_8)
     printLine(s"attempt to open file $path")
-    Stream
-      .resource(fifo.writer(path))
-      .flatMap { sink =>
-        report("opened file; starting to write...") ++ Stream
-          .of(bytes)
-          .repeat
-          .evalSink { message =>
-            sink.write(message) // returns once the FIFO has taken all of it
-            printLine(s"actually wrote ${message.size} bytes")
-          }
-      }
-      .foreachDrop
+    fifo.writer(path).use { sink =>
+      val writing = Stream
+        .of(bytes)
+        .repeat
+        .evalSink { message =>
+          sink.write(message) // returns once the FIFO has taken all of it
+          printLine(s"actually wrote ${message.size} bytes")
+        }
+      (report("opened file; starting to write...") ++ writing).foreachDrop
+    }
   }
 
   /** How many bytes each of the reads made at once asks for. */
@@ -91,19 +86,18 @@ object GearsStreamFile {
       // Written a hundred lines at a time, each write where the last ended, then synced.
       var written = 0L
       var writtenSum = 0L
-      Stream
-        .resource(file.open(path.toString, write = true))
-        .flatMap { out =>
-          Stream((1 to lines).grouped(100).toSeq*)
-            .map(group => Text.encode(group.map(line(_) + "\n").mkString, StandardCharsets.UTF_8))
-            .map { chunk =>
-              written += chunk.size
-              writtenSum += sum(chunk)
-              chunk
-            }
-            .through(out.writes()) ++ Stream.evalSink(out.sync())
-        }
-        .foreachDrop
+      file.open(path.toString, write = true).use { out =>
+        Stream((1 to lines).grouped(100).toSeq*)
+          .map(group => Text.encode(group.map(line(_) + "\n").mkString, StandardCharsets.UTF_8))
+          .map { chunk =>
+            written += chunk.size
+            writtenSum += sum(chunk)
+            chunk
+          }
+          .through(out.writes())
+          .foreachDrop
+        out.sync()
+      }
       printLine(s"wrote $lines lines, $written bytes, to $path, and synced")
 
       file.open(path.toString, concurrency = parallelism).use { in =>

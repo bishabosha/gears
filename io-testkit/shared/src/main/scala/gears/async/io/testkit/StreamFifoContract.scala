@@ -44,10 +44,9 @@ trait StreamFifoContract extends FileSystemFixture {
           assertEquals(source.reads.runToList, Nil)
           assertEquals(source.read(), None)
           def send(parts: String*)(using Async): Unit =
-            Stream
-              .resource(fifo.writer(path.toString, bufferSize = 16)(using io))
-              .flatMap(sink => Stream(parts.map(encoded)*).through(sink.writes))
-              .foreachDrop
+            fifo
+              .writer(path.toString, bufferSize = 16)(using io)
+              .use(sink => Stream(parts.map(encoded)*).through(sink.writes).foreachDrop)
           def hear()(using Async): String = withTimeout(Limit) {
             var heard = List.empty[Chunk[Byte]]
             // Nothing says a writer has come: looked for until one has, then read to its end.
@@ -69,16 +68,15 @@ trait StreamFifoContract extends FileSystemFixture {
     }
   }
 
-  test("a FIFO with no reader cannot be opened for writing: the stream that opens it fails") {
+  test("a FIFO with no reader cannot be opened for writing: its use fails") {
     withTempDir { dir =>
       running { io ?=>
         val path = dir.resolve("fifo")
         mkfifo(path)
         intercept[java.io.IOException] {
-          Stream
-            .resource(fifo.writer(path.toString)(using io))
-            .flatMap(sink => Stream(encoded("unheard")).through(sink.writes))
-            .foreachDrop
+          fifo
+            .writer(path.toString)(using io)
+            .use(sink => Stream(encoded("unheard")).through(sink.writes).foreachDrop)
         }
       }
     }

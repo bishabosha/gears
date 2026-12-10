@@ -48,8 +48,8 @@ object GearsHappyEyeballs {
         pace.moveTo(System.nanoTime() + delay.toNanos)
         emit(
           Stream
-            .resource(client.connect(address))
-            .map(address -> _)
+            // The connection is open for as long as what is downstream has it, and closed after: the emit returns then.
+            .withEmitter[(IpSocketAddress, Connection)](emit => client.connect(address).use(c => emit(address -> c)))
             .handleErrorWith {
               case e: IOException =>
                 Stream.evalSink {
@@ -76,14 +76,15 @@ object GearsHappyEyeballs {
     val addresses = tcp.candidates(hosts.toList.flatMap(SimpleIO.resolve)).map(IpSocketAddress(_, port))
     say(s"resolved ${hosts.mkString(", ")} to ${addresses.mkString(", ")}")
     var connected = false
-    Stream
-      .resource(tcp.client(connections = addresses.size.max(1)))
-      .flatMap(client => attempts(client, addresses, delay)(say).raceJoin(addresses.size.max(1)))
-      .evalSink { (address, _) =>
-        connected = true
-        say(s"connected to $address: the other attempts are cancelled")
-      }
-      .foreachDrop
+    tcp.client(connections = addresses.size.max(1)).use { client =>
+      attempts(client, addresses, delay)(say)
+        .raceJoin(addresses.size.max(1))
+        .evalSink { (address, _) =>
+          connected = true
+          say(s"connected to $address: the other attempts are cancelled")
+        }
+        .foreachDrop
+    }
     if !connected then throw new IOException(s"None of ${addresses.mkString(", ")} connected")
     say("closed")
   }

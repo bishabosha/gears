@@ -25,8 +25,8 @@ import caps.unsafe.unsafeAssumePure
   */
 trait Resource[+A]:
 
-  /** Acquires the resource with `async`, which is to be one a block was lent (`use`, a `Resource` block, a stream's
-    * element): the value is that block's, released when it is done.
+  /** Acquires the resource with `async`, which is to be one a block was lent (`use`, a `Resource` block): the value is
+    * that block's, released when it is done.
     */
   protected def make()(using a: Async^): A^{a}
 
@@ -34,7 +34,7 @@ trait Resource[+A]:
     * one thrown, with the release's in it if that failed too.
     */
   final def use[R](f: (x: A^) => R)(using async: Async^): R =
-    val region = Region.within(async)
+    val region = Region()
     val lent: Async^ = async.withRegion(region)
     val result =
       try f(make()(using lent))
@@ -46,9 +46,9 @@ trait Resource[+A]:
     region.close()
     result
 
-  /** Acquires the resource for the block this is called in, a `Resource` block or the `use` of one, or what is
-    * performed for a stream's element (`Stream.resource`): it is released when that is done, after everything acquired
-    * there later. Outside any of them there is nothing to release it, and this throws.
+  /** Acquires the resource for the block this is called in, a `Resource` block or the `use` of one: it is released when
+    * that is done, after everything acquired there later. Outside any of them there is nothing to release it, and this
+    * throws.
     */
   final def acquire()(using a: Async^): A^{a} =
     if a.region == null then
@@ -64,10 +64,10 @@ object Resource:
     */
   def apply[A](body: (a: Async^) ?=> A^{a}): Resource[A]^{body} = new Resource[A]:
     protected def make()(using async: Async^): A^{async} =
-      // The block has a region of its own, within its acquirer's: if it fails, what it had acquired by then is
+      // The block has a region of its own, released with its acquirer's: if it fails, what it had acquired by then is
       // released at once, and not kept until its acquirer is done.
       val outer = async.region.nn
-      val own = Region.within(async)
+      val own = Region()
       // Trusted: the value is the block's own region's, which lasts as long as its acquirer's does.
       val value: A =
         try unsafeAssumePure(body(using async.withRegion(own)))
@@ -95,7 +95,34 @@ object Resource:
       onRelease(close(a))
       a
 
-  /** The resource of `a`, which there is already, released by `close`. */
-  def of[A](a: A)(close: (a: Async^) ?=> A^{a} ->{a, caps.any} Unit): Resource[A]^{close} = Resource:
-    onRelease(close(a))
-    a
+/** Something that is open already and is its holder's to use, once: a connection a server has accepted. `use` gives it
+  * to a block and closes it when the block is done. One that is never used is closed when the block it was made in is
+  * done, a server's when the server is closed, so none is left open.
+  *
+  * A second `use` throws, and so does one after that block is done: there is nothing open to use by then.
+  */
+final class Owned[+A] private (resource: Resource[A], entry: Region.Entry):
+
+  /** Has `f` use it, and closes it when `f` is done, however it ends. */
+  def use[R](f: (x: A^) => R)(using Async^): R =
+    if !entry.take() then throw IllegalStateException("Used already, or closed with the block it was made in")
+    resource.use(f)
+
+  /** Closes it unused. Nothing is done to one that was used, or closed, already. */
+  def discard()(using async: Async^): Unit =
+    if entry.take() then gears.async.uninterruptible(entry.release())(using async)
+
+object Owned:
+
+  /** What `resource` acquires of something open already, which `unused` closes if that is never done: when the block
+    * this is called in is done, a `Resource` block, or at `discard`. Outside such a block this throws.
+    */
+  def apply[A](resource: Resource[A]^)(unused: Async^ ?=> Unit)(using async: Async^): Owned[A] =
+    val region = async.region
+    if region == null then
+      throw IllegalStateException("Made within a block that releases it if it is never used: a `Resource` block")
+    // Trusted: both are kept for as long as the region lasts, and a use after that throws.
+    new Owned(
+      unsafeAssumePure(resource),
+      region.add(unsafeAssumePure(() => (closing: Async) ?=> unused(using closing)))
+    )

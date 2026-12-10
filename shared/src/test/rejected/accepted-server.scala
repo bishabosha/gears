@@ -7,9 +7,8 @@ import gears.async.streams.Stream
 import gears.async.streams.net.{Connection, StreamServer}
 
 def serve(server: StreamServer)(using Async^): Unit =
-  // Each read on its own future, four at once, and closed when its work is done.
-  val sizes: List[Int] = server.accepts.parEvalMap(4)(c => c.read().fold(0)(_.size)).take(8).runToList
+  // Each used by a future of its own, four at once, and closed when its work is done.
+  val sizes: List[Int] = server.accepts.parEvalMap(4)(_.use(c => c.read().fold(0)(_.size))).take(8).runToList
   println(sizes)
-  // Each as a stream of what it reads, four run at once, and closed when its stream has ended.
-  server.accepts.parFlatMap(4)(c => Stream.untilNull(c.readOrNull()).map(_.size)).take(8).foreachDrop
-  server.accepts.parEvalSink(4)(c => c.endOfOutput()).take(0).foreachDrop
+  // Each as a stream of what it reads, run within its use.
+  server.accepts.parEvalSink(4)(_.use(c => Stream.untilNull(c.readOrNull()).map(_.size).foreachDrop)).foreachDrop

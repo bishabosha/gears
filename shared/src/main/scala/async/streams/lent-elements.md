@@ -1,10 +1,57 @@
 # Lent elements: resource lifetimes of streams, checked by the compiler
 
-Status: in the streams, on the branch `streams-regions` (2026-12-10, Scala 3.10.1,
-`language.experimental.captureChecking`). The sections after "What is in the streams" are the proposal and the first
-spike as they were written, on 3.9.0: where they differ from that section, that section is what was built.
+Status: two models have been built (Scala 3.10.1, `language.experimental.captureChecking`). This branch,
+`streams-plain` (2026-12-11), has the plain one, described first. `streams-regions` has the scoped one, described
+after it as it was written there. The sections from "The problem" on are the proposal and the first spike as they
+were written, on 3.9.0.
 
-## What is in the streams
+## The plain model
+
+**A resource is never an element.** There is no `Stream.resource`, no `ScopedStream`, and no stage knows what an
+element owns. A resource is used with `use`, by whoever needs it, and a stream that reads it is run within that:
+
+```scala
+file.use(f => f.reads().through(Text.lines).evalSink(println).foreachDrop)       // around a run
+ids.parEvalMap(8)(id => open(id).use(c => work(c)))                              // for each element, in its stage
+Stream.withEmitter(emit => file.use(f => for chunk <- f.reads() do emit(chunk))) // a stream that holds one
+```
+
+**`Region`** is what a `Resource` block acquired, released when the block's resource is: nothing leases it, and it has
+no parent. A release can be taken out of it again (`Region.Entry.take`), in constant time. Something acquired with a
+region that has been released throws.
+
+**`Owned[A]`** is for what is open already when it is handed over: a connection a server has accepted. `use` gives it
+to a block and closes it after, once: a second `use` throws. One that is never used is closed with the block it was
+made in, the server's, and a `use` after that throws. `discard` closes one unused. Its release is taken out of the
+region by its `use`, so a server that runs for long holds none for the connections it has served.
+
+```scala
+binding.use: server =>
+  server.accepts.parEvalSink(server.connections)(_.use(serve)).foreachDrop
+```
+
+`StreamServer.accepts` is a `Stream[Owned[Connection]]`. `Resource.of` is gone: what is open already is an `Owned`.
+
+**What is capture checked.** `Stream.scala` and `Resource.scala` (with `Owned`). `use` is `use[R](f: (x: A^) => R)`,
+the plain form of function, which 3.10.1 checks: the `Option` that leaked from the scoped model's stages is rejected
+here. There is no callback type of the scoped model's kind.
+
+**Checked by.** `OwnedBehavior` and `StreamBehavior` on what happens, and `shared/src/test/rejected` on what does not
+compile: two controls, eleven cases rejected, three that leak and compile (`uncaught*`), each given to code that is
+not capture checked: a gears channel, a Java collection, a future of an outer group.
+
+**What it costs.**
+
+- A `use` that is forgotten leaves a connection open until the server is closed. It is not a use after free.
+- A connection cannot be looked at without being used: to filter the accepted by their peer, the address would be
+  beside the `Owned`.
+- A stream of streams of connections' work, joined with others, is the clumsiest: each is
+  `Stream.evalSink(owned.use(c => handler(c).foreachDrop))`. Of 36 sites in the testkit and demos, 29 became a `use`
+  around the run, 3 a server's `parEvalSink(n)(_.use(...))`, 3 this form, and 1 a `withEmitter` around a `use`.
+- Where a timeout was on a stream that also acquired, it is now within the `use`: the acquiring is not under it.
+- `use` gives its block no region: `acquire()`, and an `Owned`, are made in a `Resource` block.
+
+## The scoped model, as built on `streams-regions`
 
 **One lifetime, carried by `Async`.** `Scope` and `Resource.Owner` are gone. An `Async` may have a `Region`
 (`gears.async.Region`): what was acquired with it, released when the block it was lent to is done and every lease of

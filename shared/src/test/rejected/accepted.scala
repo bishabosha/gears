@@ -17,6 +17,7 @@ def test(using Async^): Unit =
   val server: Resource[Server] = Resource(Server(conn.acquire(), conn.acquire()))
   println(conn.use(c => c.read()))
   println(server.use(s => s.serve()))
-  println(Stream.resource(conn).parEvalMap(2)(c => c.read()).runToList)
-  println(Stream.resource(conn).flatMap(c => Stream(1, 2).map(i => c.read() + i)).runToList)
-  println(Stream.resource(conn).parFlatMap(2)(c => Stream(1, 2).map(i => c.read() + i)).runToList)
+  // A stream of what a resource reads, run within its use.
+  println(conn.use(c => Stream(1, 2).map(i => c.read() + i).runToList))
+  // And a resource used by a parallel stage's work, one for each element.
+  println(Stream(1, 2, 3).parEvalMap(2)(i => conn.use(c => c.read() + i)).runToList)

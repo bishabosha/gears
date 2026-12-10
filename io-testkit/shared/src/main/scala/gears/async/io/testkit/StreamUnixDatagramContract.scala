@@ -43,14 +43,11 @@ trait StreamUnixDatagramContract extends FileSystemFixture {
         val bound = Future.Promise[Unit]()
         val server = Future {
           try
-            Stream
-              .resource(unix.bindDatagram(address)(using io))
-              .flatMap { socket =>
-                assertEquals(socket.address, address)
-                bound.complete(Success(()))
-                socket.receives.through(socket.sends)
-              }
-              .foreachDrop
+            unix.bindDatagram(address)(using io).use { socket =>
+              assertEquals(socket.address, address)
+              bound.complete(Success(()))
+              socket.receives.through(socket.sends).foreachDrop
+            }
           catch
             case e: Throwable =>
               bound.complete(Failure(e))
@@ -73,14 +70,10 @@ trait StreamUnixDatagramContract extends FileSystemFixture {
           unix.datagramClient(sockets = 1, maxPacketSize = 256)(using io).use { client =>
             for i <- 1 to 3 do
               val local = UnixAddress(dir.resolve(s"client$i.sock").toString)
-              val replies = Stream
-                .resource(client.connect(address, local))
-                .flatMap { socket =>
-                  val sending = Stream(packet(s"a$i"), packet(s"b$i")).through(socket.sends)
-                  socket.receives.take(2).map(message).concurrently(sending)
-                }
-                .timeout(Limit)(using io)
-                .runToList
+              val replies = client.connect(address, local).use { socket =>
+                val sending = Stream(packet(s"a$i"), packet(s"b$i")).through(socket.sends)
+                socket.receives.take(2).map(message).concurrently(sending).timeout(Limit)(using io).runToList
+              }
               assertEquals(replies, List(s"a$i", s"b$i"))
           }
         } finally {

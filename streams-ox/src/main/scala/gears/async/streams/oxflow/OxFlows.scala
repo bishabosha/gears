@@ -3,7 +3,6 @@ package gears.async.streams.oxflow
 import gears.async.Async
 import gears.async.ChannelClosedException
 import gears.async.Future
-import gears.async.Region
 import gears.async.streams.Stream
 import gears.async.uninterruptible
 
@@ -31,9 +30,6 @@ import ox.flow.Flow
 private[oxflow] object Handoff:
   /** How a run ended, after its elements: with the failure that ended it, if one did. */
   final class Ended(val cause: Throwable | Null)
-
-  /** An element of a stream with what was acquired for it, leased until the other side is done with the element. */
-  final class Leased[+A](val value: A, val region: Region)
 
 /** The elements on their way from one runner to one other, at most `buffer` waiting, or with `buffer` zero one that its
   * giver waits with. Either waits in the `Async` it is in.
@@ -171,17 +167,13 @@ private[oxflow] final class Handoff[A](buffer: Int, dropped: A => Async ?=> Unit
           elements.clear()
           empty = elements
 
-import Handoff.Leased
-
 extension [A](stream: Stream[A])
 
   /** This stream as a flow of Ox's. Each run of the flow runs the stream, in a future of its own, for as long as the
     * flow is run.
     *
-    * What the stream acquired for an element (`Stream.resource`) is kept until the flow's emit of that element returns,
-    * and no longer: Ox's flows have no such notion to extend. A stage of Ox's that keeps an element after its emit has
-    * returned, handing it to another thread (`buffer`, `mapPar`), has it once it is released. For those, emit elements
-    * that own what they need, and let go of the ones not taken with `dropped`.
+    * An element that owns something open (`Owned`) is its taker's to use or discard: those the flow did not take are
+    * given to `dropped`.
     */
   def toFlow(using Async.FromSync.Blocking): Flow[A] = toFlow(0)
 
@@ -194,40 +186,17 @@ extension [A](stream: Stream[A])
       // On the thread that runs the flow, which is where its elements are to be emitted. The stream's future is
       // this block's: cancelled, and waited for, however the block is left.
       Async.blocking:
-        // What the stream acquired for an element is released when its emit returns, which here is as soon as the
-        // element is handed over: so it is leased for as long as the flow has the element, or until it is dropped.
-        val handoff = Handoff[A | Leased[A]](
-          buffer,
-          {
-            case leased: Leased[A] @unchecked =>
-              try dropped(leased.value)
-              finally leased.region.unlease()
-            case x => dropped(x.asInstanceOf[A])
-          }
-        )
+        val handoff = Handoff[A](buffer, x => dropped(x))
         Future:
-          val root = summon[Async].region // the run's own: an element with another has something acquired for it
           val cause =
             try
-              stream.foreach { x =>
-                val region = summon[Async].region
-                if region == null || (region eq root) then handoff.give(x)
-                else
-                  region.lease()
-                  handoff.give(Leased(x, region))
-              }
+              stream.foreach(handoff.give(_))
               null
             catch
               case e: (CancellationException | ChannelClosedException) => throw e
               case e: Throwable                                        => e
           handoff.end(cause)
-        try
-          handoff.drain {
-            case leased: Leased[A] @unchecked =>
-              try emit(leased.value)
-              finally leased.region.unlease()
-            case x => emit(x.asInstanceOf[A])
-          }
+        try handoff.drain(emit(_))
         finally handoff.close()
 
 extension [A](flow: Flow[A])

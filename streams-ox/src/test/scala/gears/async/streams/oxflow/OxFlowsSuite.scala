@@ -95,12 +95,13 @@ class OxFlowsSuite extends munit.FunSuite:
 
   test("one that is interrupted or cancelled stops the other, which is gone before it goes on") {
     val released = AtomicInteger()
-    val held = Stream
-      .resource(gears.async.streams.Resource {
-        gears.async.streams.Resource.onRelease(released.incrementAndGet())
-        1
-      })
-      .flatMap(x => Stream(x).repeat.evalMap { x => AsyncOperations.sleep(1.millis); x })
+    val holding = gears.async.streams.Resource {
+      gears.async.streams.Resource.onRelease(released.incrementAndGet())
+      1
+    }
+    val held = Stream.withEmitter[Int] { emit =>
+      holding.use(x => for y <- Stream(x).repeat.evalMap { x => AsyncOperations.sleep(1.millis); x } do emit(y))
+    }
     val timed = ox.timeoutOption(100.millis)(held.toFlow(16).runDrain())
     assertEquals(timed, None)
     assertEquals(released.get, 1)
@@ -169,31 +170,34 @@ class OxFlowsSuite extends munit.FunSuite:
     }
 
   for buffer <- List(0, 16) do
-    test(s"with a buffer of $buffer, what a stream acquired for an element is kept until the flow is done with it") {
+    test(s"with a buffer of $buffer, elements that own something are the flow's to use, and the rest are closed") {
+      import gears.async.streams.{Owned, Resource}
       val open = java.util.concurrent.ConcurrentHashMap.newKeySet[Int]()
-      def held(i: Int) = Stream
-        .resource(gears.async.streams.Resource {
-          open.add(i)
-          gears.async.streams.Resource.onRelease(open.remove(i))
-          i
-        })
-        .unchecked
-      val stream = Stream(numbers.take(200)*).flatMap(held)
       val early = AtomicInteger()
-      val all = stream
-        .toFlow(buffer)
-        .tap { i =>
+      def used(owned: Owned[Int]): Int = Async.blocking:
+        owned.use { i =>
           Thread.`yield`()
           if !open.contains(i) then early.incrementAndGet()
+          i
         }
-        .runToList()
-      assertEquals(all, numbers.take(200))
-      assertEquals(early.get, 0)
-      assert(open.isEmpty, open)
-
-      // And of those the flow did not take, as of those it did.
-      assertEquals(stream.toFlow(buffer).take(10).runToList(), numbers.take(10))
-      assert(open.isEmpty, open)
+      // As a server's connections are: each open from when it is emitted, closed by its use, and those never used
+      // closed with the block they were made in, which outlasts the stream.
+      def running(taken: Int) = Resource:
+        val home = summon[Async]
+        val stream = Stream.withEmitter[Owned[Int]] { emit =>
+          for i <- numbers.take(200) do
+            open.add(i)
+            emit(Owned(Resource.bracket(i)(_ => open.remove(i)))(open.remove(i))(using home))
+        }
+        assertEquals(stream.toFlow(buffer).take(taken).map(used).runToList(), numbers.take(taken))
+        open.size
+      Async.blocking:
+        assertEquals(running(200).use(left => left), 0)
+        assertEquals(early.get, 0)
+        // Those the flow did not take are closed with the block.
+        running(10).use(left => left)
+        assertEquals(early.get, 0)
+        assert(open.isEmpty, open)
     }
 
   test("with a buffer, an element does not wait for others to fill it") {
