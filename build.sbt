@@ -240,6 +240,183 @@ lazy val ioPollerDemos =
     )
     .dependsOn(ioPoller, ioTestkit)
 
+// TLS for the streams' connections (`gears.async.tls`): a connection secured is a connection, over the one it was made
+// of, so it needs no backend. The TLS itself is a library's, bound per platform: on the JVM the JDK's own, through
+// `SSLEngine`, on Node.js its `node:tls`, over a stream of ours, and on Scala Native OpenSSL 3 or 4, through C of its
+// own (`gears_tls.c`) that is compiled against the headers installed where the program is linked.
+//
+// Where those are is the machine's, and `opensslRoot` says: `OPENSSL_ROOT` if it is set, else where Homebrew keeps the
+// OpenSSL it has as its default, else nowhere, which leaves it to the compiler's own search path, as on a Linux
+// distribution. `tlsNativeLinking` is the setting that builds against it, for this project and for any that links it
+// into a program: its paths go before every other, Scala Native's own among them, which name Homebrew's shared
+// directories, where whichever OpenSSL was installed last is found.
+//
+// `tlsNativeOpenssl 3` and `tlsNativeOpenssl 4` run the Native tests against the OpenSSL of that major version, found
+// under `OPENSSL3_ROOT` or `OPENSSL4_ROOT`, or where Homebrew keeps `openssl@3` or `openssl@4`, or else on the
+// compiler's own path: the glue refuses to compile against any other major than the one it is told to expect.
+lazy val opensslRoot = settingKey[Option[File]]("Where the OpenSSL that Native TLS is built against is installed.")
+lazy val opensslMajor = settingKey[Option[Int]]("The major version of OpenSSL that Native TLS must be built against.")
+
+def opensslInstalled(names: String*): Option[File] =
+  (for (name <- names; prefix <- Seq("/opt/homebrew/opt", "/usr/local/opt")) yield file(prefix) / name)
+    .find(root => (root / "include" / "openssl" / "ssl.h").exists)
+
+lazy val defaultOpensslRoot: Option[File] =
+  sys.env.get("OPENSSL_ROOT").map(file).orElse(opensslInstalled("openssl", "openssl@4", "openssl@3"))
+
+def opensslOfMajor(major: Int): Option[File] =
+  sys.env.get(s"OPENSSL${major}_ROOT").map(file).orElse(opensslInstalled(s"openssl@$major"))
+
+ThisBuild / opensslRoot := defaultOpensslRoot
+ThisBuild / opensslMajor := None
+
+Global / commands += Command.single("tlsNativeOpenssl") { (state, version) =>
+  val major = version.trim.toInt
+  def written(root: Option[File]): String = root.map(root => s"""Some(file("$root"))""").getOrElse("None")
+  s"set ThisBuild / opensslRoot := ${written(opensslOfMajor(major))}" ::
+    s"set ThisBuild / opensslMajor := Some($major)" ::
+    "tlsNative/testFull" ::
+    s"set ThisBuild / opensslRoot := ${written(defaultOpensslRoot)}" ::
+    "set ThisBuild / opensslMajor := None" ::
+    state
+}
+
+lazy val tlsNativeLinking = nativeConfig := {
+  val config = nativeConfig.value
+  val root = (ThisBuild / opensslRoot).value
+  val expected = (ThisBuild / opensslMajor).value.map(major => s"-DGEARS_TLS_OPENSSL_MAJOR=$major")
+  config
+    .withMultithreading(true)
+    .withCompileOptions(root.map(root => s"-I${root / "include"}").toSeq ++ expected ++ config.compileOptions)
+    .withLinkingOptions(root.map(root => s"-L${root / "lib"}").toSeq ++ config.linkingOptions)
+}
+
+lazy val tls =
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+    .crossType(CrossType.Full)
+    .in(file("tls"))
+    .settings(
+      name := "gears-tls",
+      publish / skip := true,
+      libraryDependencies += munit % Test,
+      testFrameworks += MUnitFramework
+    )
+    .jsSettings(jsWasmSettings)
+    .jsSettings(Test / parallelExecution := false) // one event loop runs every suite
+    .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
+    .nativeSettings(tlsNativeLinking)
+    // Tested in memory, and over real sockets: a backend of the platform's, and the testkit's buffers.
+    .dependsOn(root, ioPoller % Test, ioTestkit % Test)
+
+// HTTP over the streams' connections, plain or secured (`http`): messages, HTTP/1.1, a server and a client, with
+// nothing of another library's. What follows it adapts it to sttp's client and tapir's server, which both take
+// gears' capability as their effect (`Async ?=> X`, in `http-direct`).
+lazy val http =
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+    .crossType(CrossType.Full)
+    .in(file("http"))
+    .settings(
+      name := "gears-http",
+      publish / skip := true,
+      libraryDependencies += munit % Test,
+      testFrameworks += MUnitFramework
+    )
+    .jsSettings(jsWasmSettings)
+    .jsSettings(Test / parallelExecution := false) // one event loop runs every suite
+    .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
+    .nativeSettings(tlsNativeLinking)
+    .dependsOn(tls % "compile->compile;test->test", ioPoller % Test, ioTestkit % Test)
+
+lazy val httpAdapter = Seq(
+  publish / skip := true,
+  libraryDependencies += munit % Test,
+  testFrameworks += MUnitFramework
+)
+
+lazy val httpDirect =
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+    .crossType(CrossType.Pure)
+    .in(file("http-direct"))
+    .settings(httpAdapter)
+    .settings(name := "gears-http-direct", libraryDependencies += "com.softwaremill.sttp.shared" %% "core" % "1.6.0")
+    .jsSettings(jsWasmSettings)
+    .jvmSettings(scalacOptions += "-release:21")
+    .dependsOn(root)
+
+lazy val httpTapir =
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+    .crossType(CrossType.Pure)
+    .in(file("http-tapir"))
+    .settings(httpAdapter)
+    .settings(
+      name := "gears-http-tapir",
+      libraryDependencies += "com.softwaremill.sttp.tapir" %% "tapir-server" % "1.14.2"
+    )
+    .jsSettings(jsWasmSettings)
+    .jsSettings(Test / parallelExecution := false)
+    .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
+    .nativeSettings(tlsNativeLinking)
+    .dependsOn(http % "compile->compile;test->test", httpDirect)
+
+lazy val httpSttp =
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+    .crossType(CrossType.Pure)
+    .in(file("http-sttp"))
+    .settings(httpAdapter)
+    .settings(
+      name := "gears-http-sttp",
+      libraryDependencies += "com.softwaremill.sttp.client4" %% "core" % "4.1.5"
+    )
+    .jsSettings(jsWasmSettings)
+    .jsSettings(Test / parallelExecution := false)
+    .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
+    .nativeSettings(tlsNativeLinking)
+    // Tested against tapir's server: a request sent with one is answered by the other.
+    .dependsOn(http % "compile->compile;test->test", httpDirect, httpTapir % Test)
+
+// The platforms' TLS against each other (`tls/interop`): one program, a TLS server or a client of one, built for each
+// platform, and a suite on the JVM that runs every pair of them as processes, which `tlsInteropJVM/testFull` does. The
+// suite is told how each is run by the build, which is what links them.
+lazy val tlsInterop =
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+    .crossType(CrossType.Full)
+    .in(file("tls/interop"))
+    .settings(
+      publish / skip := true,
+      Compile / mainClass := Some("gears.async.tls.interop.InteropMain")
+    )
+    .jsSettings(jsWasmSettings)
+    .jsSettings(scalaJSUseMainModuleInitializer := true)
+    .jvmSettings(
+      scalacOptions += "-release:21",
+      libraryDependencies += munit % Test,
+      testFrameworks += MUnitFramework,
+      Test / fork := true
+    )
+    .nativeSettings(scalacOptions += "-release:21", tlsNativeLinking)
+    // The tests' certificates and buffers are what the program uses, and a backend of each platform's.
+    .dependsOn(tls % "compile->test", ioPoller, ioTestkit)
+
+lazy val tlsInteropJVM = tlsInterop.jvm.settings(
+  Test / javaOptions ++= Def.uncached {
+    // Where the build's files really are: it names them from roots of its own.
+    val converter = fileConverter.value
+    def real(named: String): String =
+      converter.toPath(xsbti.VirtualFileRef.of(named.takeWhile(_ != '>'))).toString // a name may end in a hash
+    val classpath =
+      (Compile / fullClasspath).value.map(entry => real(entry.data.toString)).mkString(java.io.File.pathSeparator)
+    val binary = real((tlsInterop.native / Compile / nativeLink).value.toString)
+    val linked = file(real((tlsInterop.js / Compile / fastLinkJS / scalaJSLinkerOutputDirectory).value.toString))
+    (tlsInterop.js / Compile / fastLinkJS).value
+    Seq(
+      s"-Dinterop.jvm.classpath=$classpath",
+      s"-Dinterop.native.binary=$binary",
+      s"-Dinterop.js.main=${linked / "main.js"}",
+      s"-Dinterop.node=${sys.env.getOrElse("NODE", "node")}"
+    )
+  }
+)
+
 // The bench: scenarios over every capability (`io-bench/shared`), run over this branch's backends, the JVM's
 // (`ioCapBenchJVM/run`) and the native one (`ioCapBenchNative/nativeLink`), and by `io-bench/compare` over another branch's too.
 // With `SCALA_NATIVE_NIGHTLY=1` the native one is linked with a Scala Native nightly (see project/plugins.sbt).
