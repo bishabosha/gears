@@ -172,8 +172,7 @@ extension [A](stream: Stream[A])
   /** This stream as a flow of Ox's. Each run of the flow runs the stream, in a future of its own, for as long as the
     * flow is run.
     *
-    * An element that owns something open (`Owned`) is its taker's to use or discard: those the flow did not take are
-    * given to `dropped`.
+    * Elements the flow did not take are given to `dropped`.
     */
   def toFlow(using Async.FromSync.Blocking): Flow[A] = toFlow(0)
 

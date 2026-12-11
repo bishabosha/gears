@@ -9,7 +9,6 @@ import gears.async.streams.ByteChunk
 import gears.async.streams.ByteSink
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
-import gears.async.streams.Owned
 import gears.async.streams.Pipe
 import gears.async.streams.Resource
 import gears.async.streams.Stream
@@ -39,16 +38,6 @@ object Connection:
       io: Io[StreamSockets]
   )(buffers: Buffers, socket: Resource[io.ops.Connection]): Resource[Connection] =
     Resource:
-      // The socket first, so that it is closed whatever becomes of the rest, and after the buffers are given back.
-      over(buffers, socket.acquire())
-
-  /** A connection over `socket`, one a server accepted and owns: its taker's to use once as the socket is, and closed
-    * with it. Its buffers are held while it is used.
-    */
-  private[net] def accepted(using
-      io: Io[StreamSockets]
-  )(buffers: Buffers, socket: Owned[io.ops.Connection]): Owned[Connection] =
-    Owned:
       // The socket first, so that it is closed whatever becomes of the rest, and after the buffers are given back.
       over(buffers, socket.acquire())
 

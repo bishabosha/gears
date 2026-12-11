@@ -537,4 +537,41 @@ trait StreamServerContract extends ContractSuite {
       clients.foreach(close(io, _))
     }
   }
+
+  test("connections acquired at once, from several futures, are each another client's") {
+    running { io ?=>
+      tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), 8)(using io).use { server =>
+        val address = server.address.asInstanceOf[IpSocketAddress]
+        // All connected before any is acquired: the first to acquire accepts them together, and the others take theirs
+        // of what it accepted.
+        val clients = List.fill(3)(connect(io, address))
+        for (client, i) <- clients.zipWithIndex do writeAll(io, client, frames(s"client $i"))
+        val served = List.fill(3)(Future(server.accept.stream(echo).foreachDrop))
+        for (client, i) <- clients.zipWithIndex do assertEquals(readFrame(io, client), s"client $i")
+        clients.foreach(close(io, _))
+        served.foreach(_.await)
+      }
+    }
+  }
+
+  test("an acquiring that is cancelled while it waits for a client leaves the server to accept the next") {
+    running { io ?=>
+      tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), 8)(using io).use { server =>
+        val address = server.address.asInstanceOf[IpSocketAddress]
+        val waiting = Future(server.accept.use(_ => ()))
+        val behind = Future(server.accept.use(_ => ())) // waits for its turn, behind the first
+        settle(io)
+        waiting.cancel()
+        behind.cancel()
+        assert(waiting.awaitResult.isFailure)
+        assert(behind.awaitResult.isFailure)
+        val serving = Future(server.accept.stream(echo).foreachDrop)
+        val client = connect(io, address)
+        writeAll(io, client, frames("after"))
+        assertEquals(readFrame(io, client), "after")
+        close(io, client)
+        serving.await
+      }
+    }
+  }
 }

@@ -1,17 +1,16 @@
 package gears.async.streams.net
 
 import gears.async.Async
+import gears.async.Semaphore
 import gears.async.io.Io
 import gears.async.io.IpSocketAddress
 import gears.async.io.Slot
 import gears.async.io.StreamSockets
 import gears.async.io.UnixAddress
 import gears.async.streams.Buffers
-import gears.async.streams.Owned
 import gears.async.streams.Resource
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
-import gears.async.uninterruptible
 
 import java.io.IOException
 import java.util.concurrent.CancellationException
@@ -30,13 +29,23 @@ sealed trait StreamServer:
   /** Where the server listens: with the port it got, if it asked for port 0. */
   def address: IpSocketAddress | UnixAddress
 
-  /** The connections as they are accepted, each its taker's to `use`, once: it is closed when that is done. One that is
-    * never used is closed with the server.
+  /** A connection of the server's: accepted as it is acquired, a new one each time, and closed when it is released.
+    * Nothing is accepted for one that is never acquired, and what clients have connected meanwhile waits with the
+    * system. Any number may be acquired at once, from any future: they take the connections in turn.
     * {{{
+    * server.accept.use(serve) // serves one client
+    * }}}
+    */
+  def accept: Resource[Connection]
+
+  /** `accept`, again and again, without end: what a server that runs until it is stopped serves, each in a stage that
+    * runs them in parallel, which accepts as many at once as it runs.
+    * {{{
+    * server.accepts.map(_.stream(serve)).parJoin(server.connections)
     * server.accepts.parEvalSink(server.connections)(_.use(serve))
     * }}}
     */
-  def accepts: Stream[Owned[Connection]]
+  final def accepts: Stream[Resource[Connection]] = Stream(accept).repeat
 
 object StreamServer:
 
@@ -70,53 +79,62 @@ object StreamServer:
     // Acquired first, so released last: once the listener is closed and no connection holds a buffer of them.
     val b = buffers.acquire()
     val l = listener.acquire()
-    // Where a connection that was accepted and never used is closed: with the server.
-    val home = summon[Resource.Owner]
+    // The listener's connections are taken a batch at a time, in one op each time it is ready, which keeps its queue
+    // from filling under a burst. Those acquiring take turns at it: whose turn it is takes one that is waiting here,
+    // or accepts a batch, takes its first and leaves the rest here for the turns after. So `waiting`, the slot and the
+    // op are only ever used by whoever has the turn.
+    val turn = Semaphore(1)
+    val waiting = java.util.ArrayDeque[io.ops.Connection]()
+    val accepted = Slot[Array[io.ops.Connection]]()
+    val acceptAll = io.ops.acceptAll(l, accepted, max = 64)
+    // What was accepted and never taken is closed with the server, before its listener is.
+    Resource.onRelease:
+      var conn = waiting.poll()
+      while conn != null do
+        try io.perform(io.ops.close(conn))
+        catch case _: IOException | _: CancellationException => ()
+        conn = waiting.poll()
+
+    def keep(conns: Array[io.ops.Connection], from: Int): Unit =
+      var i = from
+      while i < conns.length do
+        waiting.add(conns(i))
+        i += 1
+
+    def next()(using Async): io.ops.Connection =
+      val mine = turn.acquire()
+      try
+        var conn = waiting.poll()
+        var failures = 0 // accepts that have failed since one last succeeded
+        while conn == null do
+          try
+            io.perform(acceptAll)
+            failures = 0
+            val conns = accepted.clear()
+            conn = conns(0)
+            keep(conns, from = 1)
+          catch
+            // A failed accept is most often of the moment: a connection that was gone before it was taken, or no
+            // descriptors left until some are closed. So it is tried again, after a pause that grows, and only one
+            // that keeps failing is the failure of whoever is acquiring.
+            case e: IOException =>
+              failures += 1
+              if failures > AcceptRetries then throw e
+              io.sleep(math.min(AcceptPauseMillis << (failures - 1), MaxAcceptPauseMillis))
+            // Cancelled, or failed otherwise: if the op had accepted all the same, those are kept for the next turn.
+            case e: Throwable =>
+              try keep(accepted.clear(), from = 0)
+              catch case _: IllegalStateException => ()
+              throw e
+        conn.nn
+      finally mine.release()
+
     new StreamServer:
       val buffers: Buffers = b
       def address: IpSocketAddress | UnixAddress = io.ops.localAddress(l)
-      def accepts: Stream[Owned[Connection]] =
-        Stream
-          .withEmitter[Owned[Connection]] { emit =>
-            val accepted = gears.async.io.Slot[Array[io.ops.Connection]]()
-            val accept = io.ops.acceptAll(l, accepted, max = 64)
-            var failures = 0 // accepts that have failed since one last succeeded
-            while true do // ended by its failure, or by cancellation
-              val conns: Array[io.ops.Connection] | Null =
-                try
-                  io.perform(accept)
-                  failures = 0
-                  accepted.clear()
-                catch
-                  // A failed accept is most often of the moment: a connection that was gone before it was taken, or
-                  // no descriptors left until some are closed. So it is tried again, after a pause that grows, and
-                  // only one that keeps failing is the server's failure.
-                  case e: IOException =>
-                    failures += 1
-                    if failures > AcceptRetries then throw e
-                    io.sleep(math.min(AcceptPauseMillis << (failures - 1), MaxAcceptPauseMillis))
-                    null
-              // Each connection is its taker's once emitted, closed by its `use`, or with the server if it is never
-              // used. If the stream ends before the rest of them are emitted, they are no one's: they are closed here.
-              var next = 0
-              val length = if conns == null then 0 else conns.length
-              try
-                while next < length do
-                  val conn = conns(next)
-                  next += 1
-                  // Closed gracefully after its use, and as it is if it is never used.
-                  val socket = Owned.opened(conn)(Connection.closeGracefully(conn))(
-                    try io.perform(io.ops.close(conn))
-                    catch case _: IOException | _: CancellationException => ()
-                  )(using home)
-                  emit(Connection.accepted(buffers, socket))
-              finally
-                while next < length do
-                  val conn = conns(next)
-                  next += 1
-                  try uninterruptible(io.perform(io.ops.close(conn)))
-                  catch case _: IOException | _: CancellationException => ()
-          }
+      // The socket first, so that it is closed whatever becomes of the rest, and after its buffers are given back.
+      val accept: Resource[Connection] =
+        Connection.resource(buffers, Resource.bracket(next())(Connection.closeGracefully(_)))
 
   /** How many accepts may fail one after another before the server fails with the last of their failures, and how long
     * it pauses after the first of them: twice as long after each, up to the most.
