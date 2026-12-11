@@ -3,7 +3,7 @@
 import language.experimental.captureChecking
 
 import gears.async.*
-import gears.async.streams.Stream
+import gears.async.streams.{Resource, Stream}
 import gears.async.streams.net.{Connection, StreamServer}
 
 def serve(server: StreamServer)(using Async^): Unit =
@@ -15,3 +15,5 @@ def serve(server: StreamServer)(using Async^): Unit =
   // Each as the stream of what it reads, beside another stream, four run at once by an ordinary parallel stage.
   val sizes2 = server.accepts.map(_.stream(c => Stream.untilNull(c.readOrNull()).map(_.size)))
   (Stream(0) ++ sizes2.parJoin(4)).take(8).foreachDrop
+  // Each taken into a resource of the caller's making, which closes it with whatever else it acquired.
+  server.accepts.parEvalSink(4)(accepted => Resource(accepted.acquire()).use(c => println(c.read()))).foreachDrop

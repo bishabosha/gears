@@ -52,6 +52,35 @@ class OwnedBehavior extends munit.FunSuite {
       assertEquals(log, Vector("unused 1"))
   }
 
+  test("one acquired in a block is the block's: closed when that is released, and taken once") {
+    Async.fromSync:
+      var log = Vector.empty[String]
+      within {
+        val owned = opened(1, log :+= _)
+        val taking = Resource { owned.acquire() + 1 } // nothing is taken until this is acquired
+        assertEquals(log, Vector.empty)
+        assertEquals(taking.use { n => log :+= s"use $n"; n }, 2)
+        assertEquals(log, Vector("use 2", "close 1"))
+        intercept[IllegalStateException](taking.use(identity))
+        intercept[IllegalStateException](owned.use(identity))
+      }
+      assertEquals(log, Vector("use 2", "close 1")) // and not again with the block it was made in
+  }
+
+  test("one that was used cannot be acquired, nor one whose block has ended") {
+    Async.fromSync:
+      var log = Vector.empty[String]
+      var kept: Owned[Int] | Null = null
+      within {
+        val owned = opened(1, log :+= _)
+        owned.use(identity)
+        intercept[IllegalStateException](Resource(owned.acquire()).use(identity))
+        kept = opened(2, log :+= _)
+      }
+      intercept[IllegalStateException](Resource(kept.nn.acquire()).use(identity))
+      assertEquals(log, Vector("close 1", "unused 2"))
+  }
+
   test("a failing use closes it, and its failure is the one thrown") {
     Async.fromSync:
       var log = Vector.empty[String]
