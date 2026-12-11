@@ -56,7 +56,9 @@ here. There is no callback type of the scoped model's kind.
 
 **Checked by.** `StreamBehavior` and the testkit's `StreamServerContract` on what happens, and `shared/src/test/rejected` on what does not
 compile: two controls, fifteen cases rejected, three that leak and compile (`uncaught*`), each given to code that is
-not capture checked: a gears channel, a Java collection, a future of an outer group.
+not capture checked: a gears channel, a Java collection, a future of an outer group. Where there is a TLS
+module the same script checks its cases too (`tls/shared/src/test/rejected`): one control, and three rejected, a
+secured connection kept, returned, or emitted by its own stream.
 
 **What it costs.**
 
