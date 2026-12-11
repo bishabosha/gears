@@ -114,6 +114,64 @@ abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams & 
       }
   }
 
+  test("an accepted connection is secured once: acquired again, while the first is open or after it, it fails") {
+    Io.run(using backend):
+      val message = Array.tabulate[Byte](50_000)(i => (i * 7 + i / 512).toByte)
+      tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0)).use { listener =>
+        Tls.server(TlsFixtures.localhost).use { server =>
+          val serving = Future {
+            listener.accepts
+              .take(1)
+              .foreach { accepted =>
+                val securing = server.secure(accepted) // made as often as wanted: it is acquiring it that takes
+                val again = server.secure(accepted)
+                securing.use { secure =>
+                  val whileOpen = intercept[IllegalStateException](again.use(_ => ()))
+                  assert(whileOpen.getMessage.nn.startsWith("Used already"), whileOpen)
+                  // The first is as it was: it is still what the client is talking to.
+                  secure.reads.through(secure.writes).foreachDrop
+                  secure.endOfOutput()
+                }
+                val after = intercept[IllegalStateException](securing.use(_ => ()))
+                assert(after.getMessage.nn.startsWith("Used already"), after)
+                val asStream = intercept[IllegalStateException](again.stream(_ => Stream[Int]()).foreachDrop)
+                assert(asStream.getMessage.nn.startsWith("Used already"), asStream)
+              }
+          }
+          val address = listener.address.asInstanceOf[IpSocketAddress]
+          Tls.client(TlsFixtures.trusting).use { client =>
+            client.secure(tcp.connect(address), "localhost").use { secure =>
+              val echoed = Future(all(secure))
+              secure.write(ByteChunk.wrap(message))
+              secure.endOfOutput()
+              val answer = echoed.await
+              assert(java.util.Arrays.equals(answer, message))
+            }
+          }
+          serving.await
+        }
+      }
+  }
+
+  test("an accepted connection that outlasts its listener unsecured is closed with it, and securing it then fails") {
+    Io.run(using backend):
+      Tls.server(TlsFixtures.localhost).use { server =>
+        var kept: Resource[SecureConnection] | Null = null
+        var seen: Future[Array[Byte]] | Null = null
+        tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0)).use { listener =>
+          val address = listener.address.asInstanceOf[IpSocketAddress]
+          // A client that says nothing, and reads until the server is done with it.
+          seen = Future(tcp.connect(address).use(all(_)))
+          listener.accepts.take(1).foreach(accepted => kept = server.secure(accepted))
+        }
+        // The listener closed what nobody took: the client sees the end, with nothing of a handshake before it.
+        val read = seen.nn.await
+        assertEquals(read.length, 0)
+        val late = intercept[IllegalStateException](kept.nn.use(_ => ()))
+        assert(late.getMessage.nn.contains("closed with the block it was made in"), late)
+      }
+  }
+
   /** Everything a connection gives until its end, read as it lends it. */
   private def allLent(connection: Connection)(using Async): Array[Byte] =
     val out = new java.io.ByteArrayOutputStream
