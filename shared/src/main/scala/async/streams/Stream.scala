@@ -44,7 +44,7 @@ object Sink:
     def apply(x: A)(using Async^): Unit = f(x)
 
 /** A stage between streams: what `Stream.through` takes. */
-type Pipe[-A, +B] = Stream[A]^ => Stream[B]^
+type Pipe[-A, +B] = (upstream: Stream[A]^{caps.any}) -> Stream[B]^{upstream}
 
 sealed trait Stream[+A]:
   this: Stream[A]^ =>
@@ -228,7 +228,7 @@ sealed trait Stream[+A]:
   }
 
   /** This stream as `pipe` makes of it: `s.through(p)` is `p(s)`, written in the order the elements take. */
-  def through[B](pipe: Stream[A]^{this} => Stream[B]^): Stream[B]^{this, pipe} = pipe(this)
+  def through[B, C^](pipe: (upstream: Stream[A]^) ->{C} Stream[B]^{upstream, C}): Stream[B]^{this, C} = pipe(this)
 
   /** The first `n` elements. Once downstream has taken the last of them upstream is stopped, where it is: it emits no
     * more, and what it acquired is released.
@@ -546,10 +546,8 @@ object Stream:
     * until every one of them has ended. If one fails the stream fails at once, and the others are stopped. Their
     * elements may be of different types: the stream's are of any of them.
     */
-  def merge[A](streams: (Stream[A]^)*): Stream[A]^ =
-    // Trusted: what the streams capture is not named, so the result is taken to capture anything.
-    val all = caps.unsafe.unsafeAssumePure(streams).asInstanceOf[Seq[Stream[A]]]
-    if all.isEmpty then empty else Stream[Stream[A]](all*).parJoin(all.length)
+  def merge[A, C^](streams: (Stream[A]^{C})*): Stream[A]^{C} =
+    if streams.isEmpty then empty else Stream[Stream[A]^{C}](streams*).parJoin(streams.length)
 
   /** The stream of this one element. */
   def of[A](a: A): Stream[A] = new Stream[A] {

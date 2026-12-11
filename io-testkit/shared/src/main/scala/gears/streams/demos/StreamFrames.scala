@@ -10,6 +10,8 @@ import gears.io.demos.DemoIO.{InvalidFrame, StreamProtocol}
 import java.io.EOFException
 import java.nio.charset.StandardCharsets
 
+import language.experimental.captureChecking
+
 /** The demos' framing (`DemoIO.StreamProtocol`: a four-byte length, then that many bytes of UTF-8) as stages of a
   * stream, for a connection's `reads` and `writes`. Decoding keeps what has arrived until it is a whole frame; encoding
   * is one chunk for each message.
@@ -20,14 +22,16 @@ object StreamFrames {
     * with `InvalidFrame` at a length that is negative or above `max`, and with an `EOFException` if the bytes end
     * within a frame.
     */
-  def decode(max: Int = StreamProtocol.MaxMessageLength): Pipe[Chunk[Byte], String] =
-    decodeBatches(max)(_).flatMap(batch => Stream(batch*))
+  def decode(max: Int = StreamProtocol.MaxMessageLength): (chunks: Stream[Chunk[Byte]]^) -> Stream[String]^{chunks} =
+    chunks => decodeBatches(max)(chunks).flatMap(batch => Stream(batch*))
 
   /** `decode`, with the messages that each chunk completed together, and nothing for a chunk that completed none: for a
     * peer that sends many at once, whose replies can then go back at once. Fails as `decode` does, after the messages
     * that came whole before the failure.
     */
-  def decodeBatches(max: Int = StreamProtocol.MaxMessageLength): Pipe[Chunk[Byte], Vector[String]] = chunks =>
+  def decodeBatches(
+      max: Int = StreamProtocol.MaxMessageLength
+  ): (chunks: Stream[Chunk[Byte]]^) -> Stream[Vector[String]]^{chunks} = chunks =>
     Stream.withEmitter[Vector[String]] { emit =>
       var pending: Chunk[Byte] = Chunk.empty // arrived, and not yet a whole frame: joined and cut, never copied
       var size = -1 // the frame `pending` begins with, header and all, once its header has arrived
@@ -59,10 +63,10 @@ object StreamFrames {
     Binary.encodeInt(body.size) ++ body
 
   /** Each message as one chunk: its frame. */
-  val encode: Pipe[String, Chunk[Byte]] =
-    for message <- _ yield frame(message)
+  val encode: (messages: Stream[String]^) -> Stream[Chunk[Byte]]^{messages} =
+    messages => for message <- messages yield frame(message)
 
   /** Each batch of messages as one chunk, their frames one after another: what goes out in one write. */
-  val encodeBatch: Pipe[Vector[String], Chunk[Byte]] =
-    for batch <- _ yield batch.foldLeft(Chunk.empty[Byte])(_ ++ frame(_))
+  val encodeBatch: (batches: Stream[Vector[String]]^) -> Stream[Chunk[Byte]]^{batches} =
+    batches => for batch <- batches yield batch.foldLeft(Chunk.empty[Byte])(_ ++ frame(_))
 }

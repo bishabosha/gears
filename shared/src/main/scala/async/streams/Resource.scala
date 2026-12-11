@@ -46,7 +46,7 @@ trait Resource[+A]:
   /** The stream `f` makes of the resource, which each run of it acquires, and releases when the run is over: the stream
     * of what a file reads, of a connection's work. Only what that stream emits comes out of it.
     */
-  final def stream[B](f: (x: A^) => Stream[B]^{x}): Stream[B]^{this, f} =
+  final def stream[B, C^](f: (x: A^) ->{C} Stream[B]^{x, C}): Stream[B]^{this, C} =
     Stream.withEmitter[B](emit => use(x => f(x).foreach(y => emit(y))))
 
   /** Within a `Resource` block: acquires the resource for the block's own, which releases it when it is released, after

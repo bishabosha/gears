@@ -5,6 +5,8 @@ import java.nio.CharBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 
+import language.experimental.captureChecking
+
 /** Text as chunks of bytes. */
 object Text:
 
@@ -21,7 +23,7 @@ object Text:
     * no character. Bytes that are no character, and a character the stream ends within, are each the replacement
     * character.
     */
-  def decoding(charset: Charset): Pipe[Chunk[Byte], String] = chunks =>
+  def decoding(charset: Charset): (chunks: Stream[Chunk[Byte]]^) -> Stream[String]^{chunks} = chunks =>
     Stream.withEmitter[String] { emit =>
       val decoder = charset
         .newDecoder()
@@ -47,7 +49,7 @@ object Text:
   /** The lines of a stream of text, which arrives cut anywhere: each without its ending, a line feed or a carriage
     * return and a line feed. What follows the last ending is a line too, unless it is empty.
     */
-  val lines: Pipe[String, String] = texts =>
+  val lines: (texts: Stream[String]^) -> Stream[String]^{texts} = texts =>
     Stream.withEmitter[String] { emit =>
       var pending = "" // arrived, and not yet ended
       for text <- texts do

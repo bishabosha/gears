@@ -18,6 +18,8 @@ import gears.io.demos.DemoIO.InvalidFrame
 import java.io.EOFException
 import java.io.IOException
 
+import language.experimental.captureChecking
+
 /** `GearsServerSocket`'s echo server with each connection a stream too: its bytes in, through the framing, to its bytes
   * out. Nothing here reads, writes, spawns or closes: the connections are joined, and each is closed when its stream
   * has ended.
@@ -28,7 +30,7 @@ object GearsStreamServerSocket {
   /** Replies to the first request with a framed response: whatever the client sent after its frame stays unread. A
     * connection that ends without sending anything is not replied to.
     */
-  private def serve(client: Connection)(using support: StreamApp.IoSupport): Stream[Nothing] =
+  private def serve(client: Connection^)(using support: StreamApp.IoSupport): Stream[Nothing]^{client} =
     import support.console.printLine
     // A stream that says something and emits nothing: what a failure's handler goes on with, since printing waits
     // and a handler only chooses the stream to go on with.
@@ -54,14 +56,14 @@ object GearsStreamServerSocket {
       }
 
   /** Serves on an IP address. */
-  def run(address: IpSocketAddress)(using io: Io[IpStreams], async: Async, support: StreamApp.IoSupport): Unit =
+  def run(address: IpSocketAddress)(using io: Io[IpStreams], async: Async^, support: StreamApp.IoSupport): Unit =
     run(tcp.bind(address, connections = 4))
 
   /** Serves on a Unix socket path: the same server, bound another way. */
-  def run(address: UnixAddress)(using io: Io[UnixStreams], async: Async, support: StreamApp.IoSupport): Unit =
+  def run(address: UnixAddress)(using io: Io[UnixStreams], async: Async^, support: StreamApp.IoSupport): Unit =
     run(unix.bind(address, connections = 4))
 
-  private def run(binding: Resource[StreamServer])(using Async, StreamApp.IoSupport): Unit =
+  private def run(binding: Resource[StreamServer]^)(using Async^, StreamApp.IoSupport): Unit =
     binding.use { server =>
       // Each connection as the stream that serves it: closed when that has ended.
       server.accepts.map(_.stream(serve)).parJoin(server.connections).foreachDrop

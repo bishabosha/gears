@@ -17,14 +17,17 @@ import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.*
 
+import language.experimental.captureChecking
+
 /** Happy Eyeballs (RFC 8305): a host has several addresses, of both families, and some may not answer, so they are
   * tried one after another without waiting for each to fail. An attempt is begun when the one before it has failed, or
   * has gone `delay` without connecting, whichever is first; the first to connect is the connection, and the others are
   * cancelled.
   *
-  * The attempts are a stream of streams, each one connection or nothing, begun at the pace the rule gives, and the race
-  * among them is `raceJoin`: nothing here spawns, cancels or closes. It is `StreamClient.connectFirst`, which is what a
-  * program calls (`tcp.connect(host, port)`), written out to say what each attempt does and when.
+  * The attempts are a stream of streams, each the address of one connection, held open, or nothing, begun at the pace
+  * the rule gives, and the race among them is `raceJoin`: nothing here spawns, cancels or closes. It is
+  * `StreamClient.connectFirst`, which is what a program calls (`tcp.connect(host, port)`), written out to say what each
+  * attempt does and when.
   */
 object GearsHappyEyeballs {
 
@@ -35,9 +38,9 @@ object GearsHappyEyeballs {
     * it has failed, or after `delay`. The pace is one timer with a deadline, set `delay` ahead as an attempt is begun
     * and brought to now by its failure: nothing is raced, and nothing cancelled.
     */
-  private def attempts(client: StreamClient[IpSocketAddress], addresses: List[IpSocketAddress], delay: FiniteDuration)(
-      say: String => Async ?=> Unit
-  )(using io: Io[IpStreams]): Stream[Stream[(IpSocketAddress, Connection)]] =
+  private def attempts(client: StreamClient[IpSocketAddress]^, addresses: List[IpSocketAddress], delay: FiniteDuration)(
+      say: String => Async^ ?=> Unit
+  )(using io: Io[IpStreams]): Stream[Stream[IpSocketAddress]^{client, say}]^{client, say} =
     Stream.withEmitter { emit =>
       val pace = io.ops.deadlineTimer(System.nanoTime())
       val latest = AtomicInteger(-1) // the attempt the pace is waiting on
@@ -47,9 +50,11 @@ object GearsHappyEyeballs {
         latest.set(index)
         pace.moveTo(System.nanoTime() + delay.toNanos)
         emit(
-          Stream
-            // The connection is open for as long as what is downstream has it, and closed after: the emit returns then.
-            .withEmitter[(IpSocketAddress, Connection)](emit => client.connect(address).use(c => emit(address -> c)))
+          client
+            .connect(address)
+            // The connection is open for as long as what is downstream has its address, and closed after. What is
+            // done with the connection itself would be done here, in the stream made of it.
+            .stream(_ => Stream(address))
             .handleErrorWith {
               case e: IOException =>
                 Stream.evalSink {
@@ -67,11 +72,11 @@ object GearsHappyEyeballs {
     */
   def run(hosts: Seq[String], port: Int, delay: FiniteDuration = AttemptDelay)(using
       io: Io[IpStreams & Resolving],
-      async: Async,
+      async: Async^,
       support: StreamApp.IoSupport
   ): Unit = {
     val start = System.nanoTime()
-    def say(what: String)(using Async): Unit =
+    def say(what: String)(using Async^): Unit =
       support.console.printLine(f"[${(System.nanoTime() - start) / 1e6}%7.1f ms] $what")
     val addresses = tcp.candidates(hosts.toList.flatMap(SimpleIO.resolve)).map(IpSocketAddress(_, port))
     say(s"resolved ${hosts.mkString(", ")} to ${addresses.mkString(", ")}")
@@ -79,7 +84,7 @@ object GearsHappyEyeballs {
     tcp.client(connections = addresses.size.max(1)).use { client =>
       attempts(client, addresses, delay)(say)
         .raceJoin(addresses.size.max(1))
-        .evalSink { (address, _) =>
+        .evalSink { address =>
           connected = true
           say(s"connected to $address: the other attempts are cancelled")
         }
