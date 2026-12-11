@@ -25,15 +25,13 @@ object HttpServer:
     */
   def serve(listener: StreamServer, handler: HttpHandler, tls: TlsServer | Null = null)(using Async): Unit =
     listener.accepts
-      .map { accepted =>
-        Stream.evalSink:
-          // What goes wrong with one connection is that connection's.
-          try
-            if tls == null then serve(accepted, secure = false, handler)
-            else tls.secure(accepted).use(serve(_, secure = true, handler))
-          catch case e: IOException => ()
+      .parEvalSink(listener.connections) { accepted =>
+        // What goes wrong with one connection is that connection's.
+        try
+          if tls == null then accepted.use(serve(_, secure = false, handler))
+          else tls.secure(accepted).use(serve(_, secure = true, handler))
+        catch case e: IOException => ()
       }
-      .parJoin(listener.connections)
       .foreachDrop
 
   /** Serves `connection` with `handler`, speaking HTTP/1.1: one request after another, until the client ends the

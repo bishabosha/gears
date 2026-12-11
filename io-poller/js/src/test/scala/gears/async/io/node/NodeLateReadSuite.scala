@@ -45,13 +45,12 @@ class NodeLateReadSuite extends munit.FunSuite {
           val serving = Future {
             listener.accepts
               .take(1)
-              .map { accepted =>
-                Stream.evalSink {
+              .parEvalSink(1) {
+                _.use { accepted =>
                   accepted.write(ByteChunk.wrap(Array.tabulate[Byte](size)(_.toByte)))
                   accepted.endOfOutput()
                 }
               }
-              .parJoin(1)
               .foreachDrop
           }
           tcp.connect(listener.address.asInstanceOf[IpSocketAddress]).use { connection =>

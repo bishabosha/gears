@@ -113,6 +113,13 @@ final class Owned[+A] private (resource: Resource[A], entry: Releases.Entry):
   def stream[B](f: (x: A^) => Stream[B]^{x}): Stream[B]^{f} =
     Stream.withEmitter[B](emit => use(x => f(x).foreach(y => emit(y))))
 
+  /** Within a `Resource` block: takes it for the block's own, which closes it when it is released. As a `use`, it is
+    * done once.
+    */
+  def acquire()(using o: Resource.Owner^, a: Async^): A^{o} =
+    if !entry.take() then throw IllegalStateException("Used already, or closed with the block it was made in")
+    resource.acquire()
+
   /** Closes it unused. Nothing is done to one that was used, or closed, already. */
   def discard()(using async: Async^): Unit =
     if entry.take() then gears.async.uninterruptible(entry.release())(using async)
