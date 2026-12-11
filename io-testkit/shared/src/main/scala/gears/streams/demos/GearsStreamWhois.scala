@@ -11,6 +11,8 @@ import gears.async.streams.net.tcp
 
 import java.nio.charset.StandardCharsets
 
+import language.experimental.captureChecking
+
 /** `GearsWhois` with the streams: the query is a stream into the connection, and the reply the connection's bytes as
   * lines of text, until the server closes. The host is connected to by its name: resolved, and its addresses raced
   * (`tcp.connect`).

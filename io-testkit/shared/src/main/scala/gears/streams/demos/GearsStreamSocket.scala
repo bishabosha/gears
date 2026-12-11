@@ -13,6 +13,8 @@ import gears.async.streams.net.Connection
 import gears.async.streams.net.tcp
 import gears.async.streams.net.unix
 
+import language.experimental.captureChecking
+
 /** `GearsStreamServerSocket`'s client, a stream too: it connects, sends one framed request and prints the framed reply.
   * The request goes out through the framing to the connection's bytes out, as the reply comes in from its bytes in
   * through the framing; the connection is closed when both are done.

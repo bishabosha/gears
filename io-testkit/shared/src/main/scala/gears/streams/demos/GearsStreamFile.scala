@@ -15,6 +15,8 @@ import gears.async.streams.files.file
 import java.nio.charset.StandardCharsets
 import scala.concurrent.duration.*
 
+import language.experimental.captureChecking
+
 /** `GearsFileRead` and `GearsFileWrite` with the streams: a FIFO's ends are a stream of bytes and a pipe for them. And
   * a regular file, which the plain demos have none for: written from a stream, then read back as one, and in pieces at
   * once.

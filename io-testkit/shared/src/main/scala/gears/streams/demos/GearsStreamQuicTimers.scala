@@ -20,6 +20,8 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import scala.concurrent.duration.*
 
+import language.experimental.captureChecking
+
 /** `GearsQuicTimers` with the streams: QUIC's acknowledgement-delay and idle timers, each connection keeping one
   * deadline, the earliest of its timers, moved after every packet.
   *
@@ -73,7 +75,7 @@ object GearsStreamQuicTimers {
   }
 
   /** A connection's state machine for the two timers: what it knows, and what it does about each event. */
-  private final class Connection(socket: DatagramSocket[IpSocketAddress], id: Long, counts: Counts)(using
+  private final class Connection(socket: DatagramSocket[IpSocketAddress]^, id: Long, counts: Counts)(using
       io: Io[IpDatagrams]
   ) {
     private val Never = Long.MaxValue
@@ -86,7 +88,7 @@ object GearsStreamQuicTimers {
     /** The one deadline: the earlier of the two timers. */
     val alarm: Alarm = Alarm(idleAt)
 
-    private def acknowledge(onTimer: Boolean)(using Async): Unit = {
+    private def acknowledge(onTimer: Boolean)(using Async^): Unit = {
       socket.send(Datagram(peer.nn, encode(id, largest)))
       (if onTimer then counts.acksOnTimer else counts.acksAtOnce).incrementAndGet()
       unacknowledged = 0
@@ -99,7 +101,7 @@ object GearsStreamQuicTimers {
     }
 
     /** Takes an event, and says whether the connection is still open. */
-    def handle(event: Event)(using Async): Boolean = {
+    def handle(event: Event)(using Async^): Boolean = {
       val now = System.nanoTime()
       event match {
         case Event.Packet(number, from) =>
@@ -129,9 +131,9 @@ object GearsStreamQuicTimers {
   /** The endpoint: each connection's packets to its state machine, the connections side by side, `limit` of them at
     * once. Its elements are the connections that have closed, each as it does.
     */
-  private def serve(socket: DatagramSocket[IpSocketAddress], limit: Int, counts: Counts)(using
+  private def serve(socket: DatagramSocket[IpSocketAddress]^, limit: Int, counts: Counts)(using
       io: Io[IpDatagrams]
-  ): Stream[Long] =
+  ): Stream[Long]^{socket} =
     socket.receives
       // No more connections than can be run: a packet for one beyond that is dropped, as an endpoint refuses it.
       .groupBy(packet => id(packet.bytes), buffer = 2 * Window, maxGroups = limit)
@@ -161,7 +163,7 @@ object GearsStreamQuicTimers {
     * QUIC's congestion window clocks sending by acknowledgements, until it has heard every one acknowledged.
     */
   private final class Client(
-      socket: ConnectedDatagramSocket[IpSocketAddress],
+      socket: ConnectedDatagramSocket[IpSocketAddress]^,
       id: Long,
       packets: Int,
       interval: FiniteDuration
@@ -177,7 +179,7 @@ object GearsStreamQuicTimers {
     val silence: Alarm = Alarm(System.nanoTime() + Silence.toNanos)
 
     /** Takes its turn, and says whether there is more to hear. */
-    def handle(turn: Turn)(using Async): Boolean = turn match {
+    def handle(turn: Turn)(using Async^): Boolean = turn match {
       case Turn.Acknowledged(largest) =>
         acknowledged = math.max(acknowledged, largest)
         silence.moveTo(System.nanoTime() + Silence.toNanos)
@@ -202,9 +204,9 @@ object GearsStreamQuicTimers {
     }
   }
 
-  private def client(connecting: Resource[ConnectedDatagramSocket[IpSocketAddress]], id: Long, packets: Int)(
+  private def client(connecting: Resource[ConnectedDatagramSocket[IpSocketAddress]]^, id: Long, packets: Int)(
       interval: FiniteDuration
-  )(using io: Io[IpDatagrams]): Stream[Nothing] =
+  )(using io: Io[IpDatagrams]): Stream[Nothing]^{connecting} =
     connecting.stream { socket =>
       val client = new Client(socket, id, packets, interval) // made for this socket: the run's own
       val hearing = socket.receives.map { ack =>
@@ -228,7 +230,7 @@ object GearsStreamQuicTimers {
     */
   def run(connections: Int, packets: Int, interval: FiniteDuration)(using
       io: Io[IpDatagrams],
-      async: Async,
+      async: Async^,
       support: StreamApp.IoSupport
   ): Unit = {
     require(connections > 0 && packets > 0, "connections and packets are positive")
