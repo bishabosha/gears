@@ -418,7 +418,7 @@ lazy val tlsInteropJVM = tlsInterop.jvm.settings(
 )
 
 // A chat over TLS (`tls/chat`): one program, a server that is a room or a client of it, built for each platform, as
-// `tlsChatJVM/run server` and `tlsChatJVM/run client <port>`, `tlsChatNative/run`, and for Node.js
+// `tlsChatJVM/run server [[host:]port]` and `tlsChatJVM/run client [host:]port`, `tlsChatNative/run`, and for Node.js
 // `tlsChatJS/fastLinkJS` and `node <linked>/main.js`.
 lazy val tlsChat =
   crossProject(JSPlatform, JVMPlatform, NativePlatform)

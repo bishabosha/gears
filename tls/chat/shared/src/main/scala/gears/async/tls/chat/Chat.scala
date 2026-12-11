@@ -7,6 +7,7 @@ import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
 import gears.async.io.IpStreams
+import gears.async.io.Resolving
 import gears.async.streams.Resource
 import gears.async.streams.Stream
 import gears.async.streams.Text
@@ -32,12 +33,16 @@ import language.experimental.captureChecking
   * (`ERROR ...`), and nobody hears it.
   *
   * As a program:
-  *   - `server [port]` listens on the loopback, on a port the system picks if none is given, prints `PORT` and the
+  *   - `server [[host:]port]` listens at that address of this machine, the loopback if no host is given (`0.0.0.0:7000`
+  *     is every IPv4 address it has), on a port the system picks if none is given or it is 0, prints `PORT` and the
   *     port, and serves until it is stopped.
-  *   - `client <port>` connects there, and says each line of its input until that ends, when it leaves.
-  *   - `client <port> <message>...` says those, and leaves.
+  *   - `client [host:]port` connects there, to the loopback if no host is given, and says each line of its input until
+  *     that ends, when it leaves.
+  *   - `client [host:]port <message>...` says those, and leaves.
   *
-  * The server is who the tests' certificate says it is, `localhost`, and the client trusts that certificate alone.
+  * A host is a name or an address, an IPv6 address in brackets: `[::1]:7000`. The server is who the tests' certificate
+  * says it is, `localhost`, at whatever host it is reached, and the client trusts that certificate alone: its key is in
+  * this repository, so this is not a server to leave listening where others can reach it.
   */
 object Chat extends TlsTestSupport:
 
@@ -158,22 +163,37 @@ object Chat extends TlsTestSupport:
     System.out.flush()
 
   /** The program: see `Chat`. `input` is the lines a client says when it is given no messages to say. */
-  def run(args: Seq[String], input: () => Stream[String])(using Io[IpStreams], Async.Spawn): Unit = args match
-    case Seq("server")                => server(0)
-    case Seq("server", port)          => server(port.toInt)
-    case Seq("client", port)          => connect(port.toInt, input())
-    case "client" +: port +: messages => connect(port.toInt, Stream(messages*))
-    case _ => throw new IllegalArgumentException(s"server [port], or client <port> [message...]: ${args.mkString(" ")}")
+  def run(args: Seq[String], input: () => Stream[String])(using Io[IpStreams & Resolving], Async.Spawn): Unit =
+    args match
+      case Seq("server")              => server("127.0.0.1", 0)
+      case Seq("server", at)          => server.tupled(endpoint(at))
+      case Seq("client", at)          => connect.tupled(endpoint(at))(input())
+      case "client" +: at +: messages => connect.tupled(endpoint(at))(Stream(messages*))
+      case _                          => throw new IllegalArgumentException(s"$Usage: ${args.mkString(" ")}")
 
-  private def server(port: Int)(using Io[IpStreams], Async.Spawn): Unit =
-    tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, port)).use { listener =>
+  private val Usage = "server [[host:]port], or client [host:]port [message...]"
+
+  /** The host and port of `host:port`, `[host]:port` for an IPv6 address, or a port alone, on the loopback. */
+  private[chat] def endpoint(text: String): (String, Int) =
+    val colon = text.lastIndexOf(':')
+    val host = if colon < 0 then "127.0.0.1" else text.take(colon).stripPrefix("[").stripSuffix("]")
+    text.drop(colon + 1).toIntOption match
+      case Some(port) if port >= 0 && port <= 65535 && host.nonEmpty => (host, port)
+      case _ => throw new IllegalArgumentException(s"$Usage: not a port, or a host and port, $text")
+
+  private def server(host: String, port: Int)(using Io[IpStreams & Resolving], Async.Spawn): Unit =
+    tcp.bind(tcp.resolve(host, port).head).use { listener =>
       Tls.server(TlsFixtures.localhost).use { tls =>
         say(s"PORT ${listener.address.asInstanceOf[IpSocketAddress].port}")
         serve(listener, tls)
       }
     }
 
-  private def connect(port: Int, input: Stream[String]^)(using Io[IpStreams], Async.Spawn): Unit =
+  // The server's name is the certificate's, whatever host it was reached at.
+  private def connect(host: String, port: Int)(input: Stream[String]^)(using
+      Io[IpStreams & Resolving],
+      Async.Spawn
+  ): Unit =
     Tls.client(TlsFixtures.trusting).use { tls =>
-      client(tls.secure(tcp.connect(IpSocketAddress(IpAddress.IPv4Loopback, port)), "localhost"), input, say)
+      client(tls.secure(tcp.connect(host, port), "localhost"), input, say)
     }
