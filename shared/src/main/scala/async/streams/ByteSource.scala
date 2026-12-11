@@ -8,6 +8,8 @@ import gears.async.io.Io
 import java.io.IOException
 import java.nio.ByteBuffer
 
+import language.experimental.captureChecking
+
 /** Something bytes are read from, as they come: a connection, or the read end of a FIFO. */
 trait ByteSource:
 
@@ -17,13 +19,13 @@ trait ByteSource:
     *
     * This is the read the others are made of: it allocates nothing for a chunk but the chunk.
     */
-  def readOrNull()(using Async): Chunk[Byte] | Null
+  def readOrNull()(using Async^): Chunk[Byte] | Null
 
   /** `readOrNull`, with `None` for the end. */
-  final def read()(using Async): Option[Chunk[Byte]] = Option(readOrNull())
+  final def read()(using Async^): Option[Chunk[Byte]] = Option(readOrNull())
 
   /** What comes, as it arrives, until the end: `readOrNull` as a stream, which fails as a read does. */
-  def reads: Stream[Chunk[Byte]] = Stream.untilNull(readOrNull())
+  def reads: Stream[Chunk[Byte]]^{this} = Stream.untilNull(readOrNull())
 
 /** Something bytes are written to, in order: a connection, or the write end of a FIFO. */
 trait ByteSink:
@@ -35,12 +37,12 @@ trait ByteSink:
     * A write that fails, or is cancelled before all of it has gone, leaves the output cut short within its chunk: every
     * write after it fails with an `IOException`, since nothing can follow half a chunk.
     */
-  def write(bytes: Chunk[Byte])(using Async): Unit
+  def write(bytes: Chunk[Byte])(using Async^): Unit
 
   /** Writes a stream's chunks, in order, and emits nothing: `write` for a stream, which fails as a write does. The
     * output is not ended when the stream is.
     */
-  def writes: Pipe[Chunk[Byte], Nothing] = _.evalSink(write)
+  def writes: (upstream: Stream[Chunk[Byte]]^) ->{this} Stream[Nothing]^{upstream, this} = _.evalSink(write)
 
 object ByteSource:
 
@@ -51,15 +53,15 @@ object ByteSource:
   private[streams] def reading(using
       io: Io[ByteStreams]
   )(
-      handle: io.ops.Readable,
-      buf: ByteBuffer,
+      handle: io.ops.Readable^,
+      buf: ByteBuffer^,
       endsOnce: Boolean
-  ): ByteSource =
+  ): ByteSource^{handle, buf} =
     val readOp = io.ops.read(handle, buf)
     val reading = Semaphore(1) // the op and its buffer are one reader's at a time
     var atEnd = false // under `reading`
     new ByteSource:
-      def readOrNull()(using Async): Chunk[Byte] | Null =
+      def readOrNull()(using Async^): Chunk[Byte] | Null =
         val turn = reading.acquire()
         try
           if atEnd then null
@@ -80,18 +82,20 @@ object ByteSink:
 
     /** Does `body` in a turn of its own, after the write that is under way, the first time it is asked and never again.
       */
-    def once(body: Async ?=> Unit)(using Async): Unit
+    def once(body: Async^ ?=> Unit)(using Async^): Unit
 
   /** What is written to `handle` from `buf`, which is this sink's for as long as it is used: one write op, performed by
     * one writer at a time, a buffer's worth at a time.
     */
-  private[streams] def writing(using io: Io[ByteStreams])(handle: io.ops.Writable, buf: ByteBuffer): Turns =
+  private[streams] def writing(using
+      io: Io[ByteStreams]
+  )(handle: io.ops.Writable^, buf: ByteBuffer^): Turns^{handle, buf} =
     val writeOp = io.ops.write(handle, buf)
     val writing = Semaphore(1) // the op and its buffer are one writer's at a time: whoever holds the turn
     var broken: IOException | Null = null // under `writing`: a write did not finish, so nothing can follow it
     var done = false // under `writing`
     new Turns:
-      def write(bytes: Chunk[Byte])(using Async): Unit =
+      def write(bytes: Chunk[Byte])(using Async^): Unit =
         val turn = writing.acquire()
         try
           val failed = broken
@@ -114,7 +118,7 @@ object ByteSink:
               throw e
         finally turn.release()
 
-      def once(body: Async ?=> Unit)(using Async): Unit =
+      def once(body: Async^ ?=> Unit)(using Async^): Unit =
         val turn = writing.acquire()
         try
           if !done then

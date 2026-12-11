@@ -27,7 +27,7 @@ trait Connection extends ByteSource with ByteSink:
   /** Ends the output: the peer reads what was written and then the end of the stream, while `reads` goes on. Done once,
     * however often it is asked for; the connection's close does it for one that did not. A write after it fails.
     */
-  def endOfOutput()(using Async): Unit
+  def endOfOutput()(using Async^): Unit
 
 object Connection:
 
@@ -52,9 +52,9 @@ object Connection:
     val reader = ByteSource.reading(sock, rbuf, endsOnce = true)
     val writer = ByteSink.writing(sock, wbuf)
     new Connection {
-      def readOrNull()(using Async): Chunk[Byte] | Null = reader.readOrNull()
-      def write(bytes: Chunk[Byte])(using Async): Unit = writer.write(bytes)
-      def endOfOutput()(using Async): Unit = writer.once(io.perform(io.ops.shutdownOutput(sock)))
+      def readOrNull()(using Async^): Chunk[Byte] | Null = reader.readOrNull()
+      def write(bytes: Chunk[Byte])(using Async^): Unit = writer.write(bytes)
+      def endOfOutput()(using Async^): Unit = writer.once(io.perform(io.ops.shutdownOutput(sock)))
     }
 
   /** How long a graceful close waits for the peer's end, by default. */
