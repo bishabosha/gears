@@ -1,0 +1,77 @@
+package gears.async.tls
+
+import gears.async.streams.Buffers
+import gears.async.streams.Resource
+import gears.async.streams.net.Connection
+
+import java.nio.ByteBuffer
+
+/** One connection's TLS, as a platform's library does it: bytes in, bytes out, and no I/O of its own. What the peer
+  * sent is given to it (`feed`), what it has for the peer is taken from it (`output`), and a call that can't go on
+  * without more from the peer says so, to be made again once more has been fed.
+  *
+  * Bytes go in and out in buffers, each between its position and its limit. Those it hands out are its own, made as the
+  * platform makes buffers for its backend (see `Tls`), so that what is read from the connection underneath and what is
+  * written to it are copied no more than the library itself copies them.
+  *
+  * Not for two threads at once: whoever drives it holds its monitor for each call (see `Secured`).
+  */
+private[tls] trait Engine:
+
+  /** One step of the handshake: whether it is done. If not, it wants more of what the peer sent. Fails with a
+    * `TlsException` if the peer is refused, having left what says so in `output`.
+    */
+  def handshake(): Boolean
+
+  /** Takes in what the peer sent, all of it, in the order it arrived. */
+  def feed(bytes: ByteBuffer): Unit
+
+  /** What it has for the peer, to be sent in the order it is taken, as much as its buffer holds: with nothing remaining
+    * if it has nothing. The buffer is the caller's until `output` is next called, whatever else is asked of the engine
+    * meanwhile.
+    */
+  def output(): ByteBuffer
+
+  /** What the peer wrote, as much as is ready, or why there is none. The buffer is the caller's until `read` is next
+    * called.
+    */
+  def read(): ByteBuffer | Engine.Signal
+
+  /** Takes bytes to be sent, from `bytes`' position, which they advance: what encrypts them is then in `output`. It
+    * takes what it has room for, which is nothing if it holds too much for the peer already: `output` makes room.
+    */
+  def write(bytes: ByteBuffer): Unit
+
+  /** Ends the output: the notice of it is then in `output`. */
+  def end(): Unit
+
+  /** The application protocol agreed on, once the handshake is done. */
+  def protocol: Option[String]
+
+  def version: String
+
+  def cipher: String
+
+  /** Gives back what it holds. Nothing is asked of it after. */
+  def free(): Unit
+
+private[tls] object Engine:
+
+  /** Why a read gave nothing. */
+  enum Signal:
+    /** Nothing is ready: more of what the peer sent is wanted. */
+    case WantsInput
+
+    /** The peer has ended its output. */
+    case Ended
+
+/** A context whose connections are each an engine's, driven by `Secured`, with `buffers` of the pool each. */
+private[tls] abstract class EngineContext(pool: Buffers, buffers: Int) extends Context:
+
+  /** A connection's engine, over `buffers` that are its own for as long as it is used: a client's to the server
+    * `serverName`, a server's with none.
+    */
+  def engine(serverName: String | Null, buffers: IndexedSeq[ByteBuffer]): Engine
+
+  final def secure(under: Connection, serverName: String | Null): Resource[SecureConnection] =
+    Secured.resource(under, pool, buffers)(engine(serverName, _))

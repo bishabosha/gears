@@ -1,0 +1,389 @@
+package gears.async.tls
+
+import gears.async.Async
+import gears.async.Future
+import gears.async.UnboundedChannel
+import gears.async.default.given
+import gears.async.streams.ByteChunk
+import gears.async.streams.Chunk
+import gears.async.streams.net.Connection
+
+import java.io.IOException
+import java.nio.charset.StandardCharsets
+
+/** TLS between a client and a server joined in memory: no socket, and so no backend. */
+class TlsSuite extends munit.FunSuite with TlsTestSupport:
+
+  import TlsFixtures.*
+
+  private def text(value: String): Chunk[Byte] = ByteChunk.wrap(value.getBytes(StandardCharsets.UTF_8))
+
+  private def string(bytes: Chunk[Byte] | Null): String =
+    new String(bytes.nn.toArray, StandardCharsets.UTF_8)
+
+  /** Everything a connection gives until its end. */
+  private def all(connection: Connection)(using Async): Array[Byte] =
+    val out = new java.io.ByteArrayOutputStream
+    var chunk = connection.readOrNull()
+    while chunk != null do
+      out.write(chunk.toArray)
+      chunk = connection.readOrNull()
+    out.toByteArray
+
+  test("the library says what it is") {
+    assert(Tls.library.nonEmpty)
+  }
+
+  test("a client and a server shake hands, agree on a protocol, and exchange bytes both ways") {
+    Async.fromSync:
+      val (near, far) = pair()
+      Tls.server(localhost.protocols("h2", "http/1.1")).use { server =>
+        Tls.client(trusting.protocols("http/1.1", "h2")).use { client =>
+          val serving = Future {
+            server.secure(far).use { connection =>
+              val heard = string(connection.readOrNull())
+              connection.write(text(heard.reverse))
+              (heard, connection.protocol, connection.version)
+            }
+          }
+          val (answer, protocol, version, cipher) = client.secure(near, "localhost").use { connection =>
+            connection.write(text("hello"))
+            (string(connection.readOrNull()), connection.protocol, connection.version, connection.cipher)
+          }
+          assertEquals(answer, "olleh")
+          assertEquals(serving.await, ("hello", Some("h2"), "TLSv1.3")) // the server's preference decides
+          assertEquals(protocol, Some("h2"))
+          assertEquals(version, "TLSv1.3")
+          assert(cipher.nonEmpty)
+        }
+      }
+  }
+
+  test("what is written is encrypted, and what is read is what was written, however much") {
+    Async.fromSync:
+      val (near, far) = pair()
+      val message = Array.tabulate[Byte](300_000)(i => (i * 31 + i / 1000).toByte)
+      Tls.server(localhost).use { server =>
+        Tls.client(trusting).use { client =>
+          val serving = Future(server.secure(far).use(all(_)))
+          client.secure(near, "localhost").use { connection =>
+            assertEquals(connection.protocol, None) // neither named any
+            connection.write(ByteChunk.wrap(message))
+            connection.endOfOutput()
+            assertEquals(connection.readOrNull(), null) // the server ends its own as it is released
+          }
+          assert(java.util.Arrays.equals(serving.await, message))
+          // More went underneath than was written, and not the bytes themselves.
+          assert(near.written > message.length, near.written)
+        }
+      }
+  }
+
+  test("an end of output is the end of the peer's reads, and the other direction goes on") {
+    Async.fromSync:
+      val (near, far) = pair()
+      Tls.server(localhost).use { server =>
+        Tls.client(trusting).use { client =>
+          val serving = Future {
+            server.secure(far).use { connection =>
+              val heard = new String(all(connection), StandardCharsets.UTF_8)
+              connection.write(text(s"heard $heard"))
+              connection.endOfOutput()
+              connection.endOfOutput() // once, however often
+              intercept[IOException](connection.write(text("more")))
+              heard
+            }
+          }
+          client.secure(near, "localhost").use { connection =>
+            connection.write(text("one "))
+            connection.write(text("two"))
+            connection.endOfOutput()
+            assertEquals(new String(all(connection), StandardCharsets.UTF_8), "heard one two")
+            assertEquals(connection.readOrNull(), null) // and again
+            // What the handshake settled is still said once both ends have ended.
+            assertEquals(connection.version, "TLSv1.3")
+            assert(connection.cipher.nonEmpty)
+            assertEquals(connection.protocol, None)
+          }
+          assertEquals(serving.await, "one two")
+        }
+      }
+  }
+
+  test("chunks written at once from several futures each arrive whole") {
+    Async.fromSync:
+      val (near, far) = pair()
+      val writers = 8
+      val size = 40_000 // more than a record each
+      Tls.server(localhost).use { server =>
+        Tls.client(trusting).use { client =>
+          val serving = Future(server.secure(far).use(all(_)))
+          client.secure(near, "localhost").use { connection =>
+            val writing = (1 to writers).map { w =>
+              Future(connection.write(ByteChunk.wrap(Array.fill[Byte](size)(w.toByte))))
+            }
+            writing.foreach(_.await)
+            connection.endOfOutput()
+          }
+          val received = serving.await
+          assertEquals(received.length, writers * size)
+          // Each writer's bytes are one run, of the whole of its chunk.
+          val runs = received.grouped(size).map(_.distinct.toList).toList
+          assert(runs.forall(_.length == 1), runs)
+          assertEquals(runs.flatten.map(_.toInt).sorted, (1 to writers).toList)
+        }
+      }
+  }
+
+  test("a server whose certificate is not trusted is refused") {
+    Async.fromSync:
+      val (near, far) = pair()
+      Tls.server(localhost).use { server =>
+        Tls.client(trustingAnother).use { client =>
+          val serving = Future(server.secure(far).use(_ => ()))
+          val refused = intercept[TlsException](client.secure(near, "localhost").use(_ => ()))
+          assert(refused.getMessage.contains("certificate"), refused.getMessage)
+          near.endOfOutput()
+          // The server is told: why, where the client's library leaves an alert, and else by the end.
+          val told = serving.awaitResult
+          assert(told.isFailure, told)
+          assert(told.failed.get.isInstanceOf[TlsException], told)
+        }
+      }
+  }
+
+  test("a server that is not the one asked for is refused") {
+    Async.fromSync:
+      val (near, far) = pair()
+      Tls.server(localhost).use { server =>
+        Tls.client(trusting).use { client =>
+          val serving = Future(server.secure(far).use(_ => ()))
+          val refused = intercept[TlsException](client.secure(near, "example.org").use(_ => ()))
+          assert(refused.getMessage.contains("certificate"), refused.getMessage)
+          near.endOfOutput()
+          assert(serving.awaitResult.isFailure)
+        }
+      }
+  }
+
+  test("a server that requires a certificate of its clients takes a client whose certificate it trusts") {
+    Async.fromSync:
+      val (near, far) = pair()
+      Tls.server(serverTrustingClients.requiringClientCertificate).use { server =>
+        Tls.client(clientWithCertificate).use { client =>
+          val serving = Future {
+            server.secure(far).use { connection =>
+              val heard = string(connection.readOrNull())
+              connection.write(text(heard.reverse))
+              heard
+            }
+          }
+          client.secure(near, "localhost").use { connection =>
+            connection.write(text("hello"))
+            assertEquals(string(connection.readOrNull()), "olleh")
+          }
+          assertEquals(serving.await, "hello")
+        }
+      }
+  }
+
+  /** What a client is told by a server that refused its certificate, or its lack of one: its handshake fails, or, as
+    * with TLS 1.3, its next read does.
+    */
+  private def refusedByServer(server: TlsContext, client: TlsContext)(using Async.Spawn): Unit =
+    val (near, far) = pair()
+    Tls.server(server.requiringClientCertificate).use { server =>
+      Tls.client(client).use { client =>
+        val serving = Future(server.secure(far).use(_ => ()))
+        val told = intercept[TlsException]:
+          client.secure(near, "localhost").use { connection =>
+            val refused = serving.awaitResult
+            assert(refused.isFailure, refused)
+            assert(refused.failed.get.isInstanceOf[TlsException], refused)
+            assert(refused.failed.get.getMessage.toLowerCase.contains("certificate"), refused)
+            // The end underneath, as of a server that closes what it refused: for a library that sent no alert.
+            far.endOfOutput()
+            connection.readOrNull()
+          }
+        assert(told.getMessage.nonEmpty)
+      }
+    }
+
+  // The helper is called within the test's own `Async.fromSync`, whose result is the test's: on Scala.js that is what
+  // the suite waits for, and a failure in one that was dropped would not be seen.
+  test("a server that requires a certificate of its clients refuses a client that has none") {
+    Async.fromSync:
+      refusedByServer(serverTrustingClients, trusting)
+  }
+
+  test("a server that requires a certificate of its clients refuses a client whose certificate it does not trust") {
+    Async.fromSync:
+      refusedByServer(serverTrustingOtherClients, clientWithCertificate)
+  }
+
+  test("a server that does not require a certificate takes a client that has one") {
+    Async.fromSync:
+      val (near, far) = pair()
+      Tls.server(localhost).use { server =>
+        Tls.client(clientWithCertificate).use { client =>
+          val serving = Future(server.secure(far).use(connection => string(connection.readOrNull())))
+          client.secure(near, "localhost").use(_.write(text("hello")))
+          assertEquals(serving.await, "hello")
+        }
+      }
+  }
+
+  test("with TLS 1.3 the end that hears the other's end of output goes on writing, whichever it is") {
+    Async.fromSync:
+      val (near, far) = pair()
+      Tls.server(localhost).use { server =>
+        Tls.client(trusting).use { client =>
+          val serving = Future {
+            server.secure(far).use { connection =>
+              connection.write(text("first"))
+              connection.endOfOutput()
+              new String(all(connection), StandardCharsets.UTF_8)
+            }
+          }
+          client.secure(near, "localhost").use { connection =>
+            assertEquals(new String(all(connection), StandardCharsets.UTF_8), "first")
+            connection.write(text("after the end"))
+            connection.endOfOutput()
+          }
+          assertEquals(serving.await, "after the end")
+        }
+      }
+  }
+
+  /** With TLS 1.2, what the end that hears the other's end of output can do: read to it, and write no more. `first` is
+    * the end that ends its output, of the two a server and a client that speaks nothing later make.
+    */
+  private def endedTogether(firstIsClient: Boolean)(using Async.Spawn): Unit =
+    val (near, far) = pair()
+    Tls.server(localhost).use { server =>
+      Tls.client(trustingOlder).use { client =>
+        def first(connection: SecureConnection): Unit =
+          assertEquals(connection.version, "TLSv1.2")
+          connection.write(text("first"))
+          connection.endOfOutput()
+          // The other's end answers, with nothing before it.
+          assertEquals(connection.readOrNull(), null)
+        def second(connection: SecureConnection): Unit =
+          assertEquals(connection.version, "TLSv1.2")
+          assertEquals(new String(all(connection), StandardCharsets.UTF_8), "first")
+          val refused = intercept[IOException](connection.write(text("after the end")))
+          assert(refused.getMessage.contains("TLS 1.2"), refused.getMessage)
+          connection.endOfOutput() // which is no failure, and ends what is underneath
+        val serving = Future(server.secure(far).use(if firstIsClient then second else first))
+        client.secure(near, "localhost").use(if firstIsClient then first else second)
+        serving.await
+      }
+    }
+
+  test("with TLS 1.2 a client's end of output ends the server's too") {
+    Async.fromSync:
+      endedTogether(firstIsClient = true)
+  }
+
+  test("with TLS 1.2 a server's end of output ends the client's too") {
+    Async.fromSync:
+      endedTogether(firstIsClient = false)
+  }
+
+  test("a server of several names is to each client the one it asks for") {
+    Async.fromSync:
+      Tls.server(localhostAndOther).use { server =>
+        val asked = List("localhost" -> trusting, "other.test" -> trustingAnother, "OTHER.test" -> trustingAnother)
+        for (name, trusted) <- asked do
+          val (near, far) = pair()
+          Tls.client(trusted).use { client =>
+            val serving = Future(server.secure(far).use(connection => string(connection.readOrNull())))
+            client.secure(near, name).use(_.write(text(name)))
+            assertEquals(serving.await, name)
+          }
+        // And not another: a client that asks for one is not given the other's certificate.
+        val (near, far) = pair()
+        Tls.client(trustingAnother).use { client =>
+          val serving = Future(server.secure(far).use(_ => ()))
+          intercept[TlsException](client.secure(near, "localhost").use(_ => ()))
+          near.endOfOutput()
+          val told = serving.awaitResult
+          assert(told.isFailure, told)
+        }
+      }
+  }
+
+  test("a client that speaks none of a server's protocols is refused") {
+    Async.fromSync:
+      val (near, far) = pair()
+      Tls.server(localhost.protocols("h2")).use { server =>
+        Tls.client(trusting.protocols("spdy/3")).use { client =>
+          val serving = Future(server.secure(far).use(_ => ()))
+          intercept[TlsException](client.secure(near, "localhost").use(_ => ()))
+          val refused = serving.awaitResult
+          assert(refused.failed.get.isInstanceOf[TlsException], refused)
+        }
+      }
+  }
+
+  test("a connection closed underneath, without TLS's notice, fails the read") {
+    Async.fromSync:
+      val (near, far) = pair()
+      Tls.server(localhost).use { server =>
+        Tls.client(trusting).use { client =>
+          val serving = Future {
+            server.secure(far).use { connection =>
+              connection.write(text("part"))
+              far.endOfOutput() // the transport's end, with nothing of TLS's before it
+              connection.readOrNull() // until the client has gone
+            }
+          }
+          client.secure(near, "localhost").use { connection =>
+            assertEquals(string(connection.readOrNull()), "part")
+            val cut = intercept[TlsException](connection.readOrNull())
+            assert(cut.getMessage.contains("cut short"), cut.getMessage)
+          }
+          serving.awaitResult
+        }
+      }
+  }
+
+  test("a peer that does not speak TLS is refused") {
+    Async.fromSync:
+      val (near, far) = pair()
+      Tls.client(trusting).use { client =>
+        far.write(text("HTTP/1.1 400 Bad Request\r\n\r\n"))
+        intercept[TlsException](client.secure(near, "localhost").use(_ => ()))
+      }
+  }
+
+  test(
+    "bytes written from a buffer and read as they are lent are what was written, over a connection that has no buffers"
+  ) {
+    Async.fromSync:
+      val (near, far) = pair()
+      val message = Array.tabulate[Byte](100_000)(i => (i * 7 + i / 300).toByte)
+      Tls.server(localhost).use { server =>
+        Tls.client(trusting).use { client =>
+          val serving = Future {
+            server.secure(far).use { connection =>
+              val out = new java.io.ByteArrayOutputStream
+              val keeping: java.nio.ByteBuffer => Unit = lent =>
+                val bytes = new Array[Byte](lent.remaining)
+                lent.get(bytes)
+                out.write(bytes)
+              while connection.readBuffer(keeping) do ()
+              out.toByteArray
+            }
+          }
+          client.secure(near, "localhost").use { connection =>
+            val src =
+              java.nio.ByteBuffer.wrap(message, 10, message.length - 10) // from a position that is not its start
+            connection.writeBuffer(src)
+            assertEquals(src.remaining, 0)
+            connection.endOfOutput()
+          }
+          assert(java.util.Arrays.equals(serving.await, message.drop(10)))
+        }
+      }
+  }

@@ -54,6 +54,8 @@ object Connection:
     new Connection {
       def readOrNull()(using Async): Chunk[Byte] | Null = reader.readOrNull()
       def write(bytes: Chunk[Byte])(using Async): Unit = writer.write(bytes)
+      override private[async] def readBuffer(f: ByteBuffer => Unit)(using Async): Boolean = reader.readBuffer(f)
+      override private[async] def writeBuffer(src: ByteBuffer)(using Async): Unit = writer.writeBuffer(src)
       def endOfOutput()(using Async): Unit = writer.once(io.perform(io.ops.shutdownOutput(sock)))
     }
 

@@ -1,0 +1,45 @@
+package gears.async.tls
+
+import gears.async.Async
+import gears.async.UnboundedChannel
+import gears.async.io.testkit.BufferArena
+import gears.async.streams.Chunk
+import gears.async.streams.Resource
+import gears.async.streams.StreamApp
+import gears.async.streams.net.Connection
+
+import java.nio.ByteBuffer
+
+/** What the suites make their buffers with: the testkit's arena, which is each platform's own kind. */
+trait TlsTestSupport:
+  protected given StreamApp.IoSupport:
+    object console extends Console:
+      def printLine(msg: String)(using Async): Unit = ()
+    def buffers: Resource[Int => ByteBuffer] = Resource:
+      val arena = BufferArena.open()
+      Resource.onRelease(arena.close())
+      arena.allocate
+
+  /** One end of a connection in memory: what it writes the other reads, in order, and an empty chunk is the end. */
+  protected final class MemoryConnection(in: UnboundedChannel[Chunk[Byte]], out: UnboundedChannel[Chunk[Byte]])
+      extends Connection:
+    private var ended = false
+    @volatile var written = 0L
+    def readOrNull()(using Async): Chunk[Byte] | Null =
+      if ended then null
+      else
+        val chunk = in.read().toOption.get
+        if chunk.isEmpty then
+          ended = true
+          null
+        else chunk
+    def write(bytes: Chunk[Byte])(using Async): Unit =
+      written += bytes.size
+      if bytes.nonEmpty then out.sendImmediately(bytes)
+    def endOfOutput()(using Async): Unit = out.sendImmediately(Chunk.empty)
+
+  /** The two ends of a connection in memory. */
+  protected def pair(): (MemoryConnection, MemoryConnection) =
+    val one = UnboundedChannel[Chunk[Byte]]()
+    val other = UnboundedChannel[Chunk[Byte]]()
+    (MemoryConnection(one, other), MemoryConnection(other, one))

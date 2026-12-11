@@ -164,3 +164,65 @@ jobs:
     - uses: sbt/setup-sbt@v1
     - name: Test
       run: sbt 'ioPollerJS/testFull; ioPollerDemosJS/fastLinkJS; ioCapBenchJS/fastLinkJS'
+
+  # TLS (`tls`) on the JVM, over the JDK's own, and on Node.js, over Node's.
+  test-tls:
+    strategy:
+      fail-fast: false
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+        fetch-depth: 0
+    - uses: coursier/cache-action@v6
+    - uses: actions/setup-java@v3
+      with:
+        distribution: temurin
+        java-version: 21
+    - uses: actions/setup-node@v4
+      with:
+          node-version: '26'
+    - uses: sbt/setup-sbt@v1
+    - name: Test
+      run: sbt 'tlsJVM/testFull; tlsJS/testFull'
+
+  # TLS on Scala Native, against each major version of OpenSSL it is built for: what the distribution has on Linux,
+  # and Homebrew's two on macOS, where the platforms' TLS are also run against each other (`tlsInterop`).
+  test-tls-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            openssl: 3
+          - os: macos-latest
+            openssl: 3
+          - os: macos-latest
+            openssl: 4
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+        fetch-depth: 0
+    - uses: coursier/cache-action@v6
+    - uses: actions/setup-java@v3
+      with:
+        distribution: temurin
+        java-version: 21
+    - uses: actions/setup-node@v4
+      with:
+          node-version: '26'
+    - uses: sbt/setup-sbt@v1
+    - name: Install scala-native dependencies and OpenSSL
+      if: runner.os == 'Linux'
+      run: sudo apt-get install clang libstdc++-12-dev libssl-dev
+    - name: Install OpenSSL
+      if: runner.os == 'macOS'
+      run: brew install openssl@${{ matrix.openssl }}
+    - name: Test
+      run: sbt 'tlsNativeOpenssl ${{ matrix.openssl }}'
+    - name: Test the platforms against each other
+      if: runner.os == 'macOS'
+      run: env OPENSSL_ROOT="$(brew --prefix openssl@${{ matrix.openssl }})" sbt 'tlsInteropJVM/testFull'
