@@ -892,7 +892,7 @@ class StreamBehavior extends munit.FunSuite {
       val took = (System.nanoTime() - start) / 1_000_000
       assertEquals(out, List("two", 3, 1))
       assert(took < 290, s"they ran one after another: $took ms")
-      assertEquals(Stream.merge[Int]().runToList, Nil)
+      assertEquals(Stream.merge(List.empty[Stream[Int]]*).runToList, Nil)
       val failure = intercept[IllegalStateException]:
         Stream.merge(after(60_000, 1), Stream.eval(throw new IllegalStateException("boom"))).runToList
       assertEquals(failure.getMessage, "boom")

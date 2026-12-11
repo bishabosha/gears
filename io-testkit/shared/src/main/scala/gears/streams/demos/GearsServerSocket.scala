@@ -22,6 +22,7 @@ import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 
+import language.experimental.captureChecking
 import DemoIO.FrameParser
 
 /** An echo server. The acceptor is a loop, and each connection is its own future whose state machine is now plain
@@ -33,7 +34,7 @@ object GearsServerSocket {
   /** Reads a length-framed request, a read at a time, and replies with a framed response. The connection is closed
     * gracefully once this returns, so that the client reads the whole reply however the request ended.
     */
-  private def serve(client: Connection)(using async: Async, support: StreamApp.IoSupport): Unit = {
+  private def serve(client: Connection^)(using async: Async^, support: StreamApp.IoSupport): Unit = {
     import support.console.printLine
     try {
       // The request, read exactly to its frame's end: whatever the client sent after it stays unread.
@@ -62,14 +63,14 @@ object GearsServerSocket {
   }
 
   /** Serves on an IP address. */
-  def run(address: IpSocketAddress)(using io: Io[IpStreams], async: Async, support: StreamApp.IoSupport): Unit =
+  def run(address: IpSocketAddress)(using io: Io[IpStreams], async: Async^, support: StreamApp.IoSupport): Unit =
     run(tcp.bind(address, connections = 4))
 
   /** Serves on a Unix socket path: the same server, bound another way. */
-  def run(address: UnixAddress)(using io: Io[UnixStreams], async: Async, support: StreamApp.IoSupport): Unit =
+  def run(address: UnixAddress)(using io: Io[UnixStreams], async: Async^, support: StreamApp.IoSupport): Unit =
     run(unix.bind(address, connections = 4))
 
-  private def run(binding: Resource[StreamServer])(using Async, StreamApp.IoSupport): Unit =
+  private def run(binding: Resource[StreamServer]^)(using Async^, StreamApp.IoSupport): Unit =
     binding.use: server =>
       // Each connection is used by the future that serves it, and closed when it has been served.
       server.accepts.parEvalSink(server.connections)(_.use(client => serve(client))).foreachDrop
