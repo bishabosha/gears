@@ -20,6 +20,8 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeoutException
 import scala.concurrent.duration.*
 
+import language.experimental.captureChecking
+
 /** `GearsDatagram` with the streams: a bound socket's packets are a stream, each with its sender, and sending is a
   * pipe, so that an echo server is the one put through the other.
   */
@@ -60,7 +62,7 @@ object GearsStreamDatagram {
     connecting.use { socket =>
       val request = Text.encode(message, StandardCharsets.UTF_8)
       val sending = report(s"Connected datagram socket to ${socket.peer}") ++
-        Stream(request).through(socket.sends) ++
+        Stream(request).evalSink(socket.send(_)) ++
         report(s"Sent datagram of ${request.size} bytes.")
       val receiving = socket.receives
         .take(1)
@@ -101,7 +103,7 @@ object GearsStreamDatagram {
           printLine(s"Received datagram of ${packet.bytes.size} bytes from ${packet.remote}: `$text`")
           packet // back to its sender
         }
-        .through(socket.sends)
+        .evalSink(socket.send(_))
       (report(s"Datagram socket ${socket.address} is now waiting for messages.") ++ echoing).foreachDrop
     }
   }

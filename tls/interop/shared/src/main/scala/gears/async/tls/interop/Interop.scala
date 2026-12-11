@@ -14,6 +14,8 @@ import gears.async.tls.Tls
 import gears.async.tls.TlsFixtures
 import gears.async.tls.TlsTestSupport
 
+import language.experimental.captureChecking
+
 /** One end of a TLS connection, as a program: what the platforms' TLS are checked against each other with, each run as
   * a process of its own (see `InteropSuite`).
   *
@@ -65,7 +67,7 @@ object Interop extends TlsTestSupport:
       }
     }
 
-  private def all(connection: Connection)(using Async): Array[Byte] =
+  private def all(connection: Connection^)(using Async^): Array[Byte] =
     val out = new java.io.ByteArrayOutputStream
     var chunk = connection.readOrNull()
     while chunk != null do
