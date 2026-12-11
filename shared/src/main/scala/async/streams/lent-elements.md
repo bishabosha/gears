@@ -41,6 +41,17 @@ binding.use: server =>
   server.accepts.parEvalSink(server.connections)(_.use(serve)).foreachDrop
 ```
 
+`acquire()`, within a `Resource` block, takes it for the block's own instead: what the block makes is then closed
+together with it. That is how a layer over a connection takes the one it is over, where that was accepted:
+
+```scala
+def secure(accepted: Owned[Connection]): Resource[SecureConnection] = Resource:
+  secure(accepted.acquire()).acquire()
+```
+
+It is taken when that resource is acquired and not when it is made, and, as a `use`, once: a second acquiring of the
+resource throws, while the first is open or after it, and so does one after the server has closed.
+
 `StreamServer.accepts` is a `Stream[Owned[Connection]]`. `Resource.of` is gone: what is open already is an `Owned`.
 
 **What is capture checked.** `Stream.scala` and `Resource.scala` (with `Owned`). `use` is `use[R](f: (x: A^) => R)`,
@@ -48,7 +59,7 @@ the plain form of function, which 3.10.1 checks: the `Option` that leaked from t
 here. There is no callback type of the scoped model's kind.
 
 **Checked by.** `OwnedBehavior` and `StreamBehavior` on what happens, and `shared/src/test/rejected` on what does not
-compile: two controls, fifteen cases rejected, three that leak and compile (`uncaught*`), each given to code that is
+compile: two controls, eighteen cases rejected, three that leak and compile (`uncaught*`), each given to code that is
 not capture checked: a gears channel, a Java collection, a future of an outer group.
 
 **What it costs.**
