@@ -417,6 +417,30 @@ lazy val tlsInteropJVM = tlsInterop.jvm.settings(
   }
 )
 
+// A chat over TLS (`tls/chat`): one program, a server that is a room or a client of it, built for each platform, as
+// `tlsChatJVM/run server` and `tlsChatJVM/run client <port>`, `tlsChatNative/run`, and for Node.js
+// `tlsChatJS/fastLinkJS` and `node <linked>/main.js`.
+lazy val tlsChat =
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+    .crossType(CrossType.Full)
+    .in(file("tls/chat"))
+    .settings(
+      publish / skip := true,
+      Compile / mainClass := Some("gears.async.tls.chat.ChatMain")
+    )
+    .jsSettings(jsWasmSettings)
+    .jsSettings(scalaJSUseMainModuleInitializer := true)
+    .jvmSettings(
+      scalacOptions += "-release:21",
+      libraryDependencies += munit % Test,
+      testFrameworks += MUnitFramework,
+      Compile / run / fork := true,
+      Compile / run / connectInput := true
+    )
+    .nativeSettings(scalacOptions += "-release:21", tlsNativeLinking)
+    // The tests' certificate and buffers are what the program uses, and a backend of each platform's.
+    .dependsOn(tls % "compile->test", ioPoller, ioTestkit)
+
 // The bench: scenarios over every capability (`io-bench/shared`), run over this branch's backends, the JVM's
 // (`ioCapBenchJVM/run`) and the native one (`ioCapBenchNative/nativeLink`), and by `io-bench/compare` over another branch's too.
 // With `SCALA_NATIVE_NIGHTLY=1` the native one is linked with a Scala Native nightly (see project/plugins.sbt).
