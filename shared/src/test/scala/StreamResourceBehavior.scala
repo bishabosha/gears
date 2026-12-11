@@ -1,6 +1,7 @@
 import gears.async.Async
 import gears.async.default.given
 import gears.async.streams.Resource
+import gears.async.streams.Stream
 
 class StreamResourceBehavior extends munit.FunSuite {
 
@@ -61,5 +62,21 @@ class StreamResourceBehavior extends munit.FunSuite {
       val used = intercept[IllegalStateException](all.use(_ => throw new IllegalStateException("use")))
       assertEquals(used.getMessage, "use")
       assertEquals(used.getSuppressed.toList.map(_.getMessage), List("close c"))
+  }
+
+  test("the stream made of a resource acquires it for each run, and releases it when the run is over") {
+    Async.fromSync:
+      var log = Vector.empty[String]
+      val res = Resource.bracket { log :+= "open"; 1 }(_ => log :+= "close")
+      val stream = Stream(0) ++ res.stream(n => Stream(n, n + 1).map { x => log :+= s"emit $x"; x })
+      assertEquals(stream.runToList, List(0, 1, 2))
+      assertEquals(log, Vector("open", "emit 1", "emit 2", "close"))
+      assertEquals(stream.take(2).runToList, List(0, 1))
+      assertEquals(log.drop(4), Vector("open", "emit 1", "close"))
+      val e = intercept[IllegalStateException](
+        res.stream(_ => Stream.withEmitter[Int](_ => throw IllegalStateException("boom"))).runToList
+      )
+      assertEquals(e.getMessage, "boom")
+      assertEquals(log.drop(7), Vector("open", "close"))
   }
 }

@@ -77,8 +77,8 @@ object GearsStreamKeyValue {
   private def serve(binding: Resource[StreamServer])(using async: Async, support: StreamApp.IoSupport): Unit = {
     val store = new Store // shared by every session
     binding.use { server =>
-      // Each connection is used by its session, and closed when the session has ended.
-      val sessions = server.accepts.map(client => Stream.evalSink(client.use(session(_, store).foreachDrop)))
+      // Each connection as the stream of its session: closed when the session has ended.
+      val sessions = server.accepts.map(_.stream(session(_, store)))
       (report("Key-value server is now listening for connections.") ++ sessions)
         .parJoin(server.connections)
         .foreachDrop

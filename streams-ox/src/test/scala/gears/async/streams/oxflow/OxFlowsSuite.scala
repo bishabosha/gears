@@ -183,7 +183,7 @@ class OxFlowsSuite extends munit.FunSuite:
       // As a server's connections are: each open from when it is emitted, closed by its use, and those never used
       // closed with the block they were made in, which outlasts the stream.
       def running(taken: Int) = Resource:
-        val home = summon[Async]
+        val home = summon[Resource.Owner]
         val stream = Stream.withEmitter[Owned[Int]] { emit =>
           for i <- numbers.take(200) do
             open.add(i)

@@ -71,7 +71,7 @@ object StreamServer:
     val b = buffers.acquire()
     val l = listener.acquire()
     // Where a connection that was accepted and never used is closed: with the server.
-    val home = summon[Async]
+    val home = summon[Resource.Owner]
     new StreamServer:
       val buffers: Buffers = b
       def address: IpSocketAddress | UnixAddress = io.ops.localAddress(l)

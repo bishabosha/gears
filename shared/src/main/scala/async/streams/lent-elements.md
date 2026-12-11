@@ -13,17 +13,28 @@ element owns. A resource is used with `use`, by whoever needs it, and a stream t
 ```scala
 file.use(f => f.reads().through(Text.lines).evalSink(println).foreachDrop)       // around a run
 ids.parEvalMap(8)(id => open(id).use(c => work(c)))                              // for each element, in its stage
-Stream.withEmitter(emit => file.use(f => for chunk <- f.reads() do emit(chunk))) // a stream that holds one
+file.stream(f => f.reads().through(Text.lines))                                  // a stream that holds one
 ```
 
-**`Region`** is what a `Resource` block acquired, released when the block's resource is: nothing leases it, and it has
-no parent. A release can be taken out of it again (`Region.Entry.take`), in constant time. Something acquired with a
-region that has been released throws.
+**`stream`**, of a `Resource` and of an `Owned`, is the stream its function makes of the value, which a run of it
+uses for as long as the run lasts: `stream[B](f: (x: A^) => Stream[B]^{x}): Stream[B]`. Only what that stream emits
+comes out, and `B` cannot name the value, so it is an ordinary stream, for any stage:
+`(listening ++ server.accepts.map(_.stream(session))).parJoin(n)`.
+
+**`Async` is as it was.** Nothing of this is carried by it: no region, and a future takes nothing from its spawner.
+What a `Resource` block acquired is its `Resource.Owner`'s, which the block is given implicitly, with the `Async`:
+`acquire()(using Resource.Owner, Async)`, `onRelease(...)(using Resource.Owner)`. So an `acquire()` where no block is
+there to release it does not compile. The owner appears in the signature of a method that acquires for its caller's
+block, and in no stream stage. A release can be taken out of an owner again, in constant time, and something acquired
+for an owner that has been released throws.
+
+To capture checked code, what is acquired is typed by its owner (`A^{o}`).
 
 **`Owned[A]`** is for what is open already when it is handed over: a connection a server has accepted. `use` gives it
-to a block and closes it after, once: a second `use` throws. One that is never used is closed with the block it was
-made in, the server's, and a `use` after that throws. `discard` closes one unused. Its release is taken out of the
-region by its `use`, so a server that runs for long holds none for the connections it has served.
+to a block and closes it after, once: a second `use` throws. One that is never used is closed with the owner it was
+made for, the server's, which the server keeps, and a `use` after that throws. `discard` closes one unused. Its
+release is taken out of the owner by its `use`, so a server that runs for long holds none for the connections it has
+served.
 
 ```scala
 binding.use: server =>
@@ -37,7 +48,7 @@ the plain form of function, which 3.10.1 checks: the `Option` that leaked from t
 here. There is no callback type of the scoped model's kind.
 
 **Checked by.** `OwnedBehavior` and `StreamBehavior` on what happens, and `shared/src/test/rejected` on what does not
-compile: two controls, eleven cases rejected, three that leak and compile (`uncaught*`), each given to code that is
+compile: two controls, fifteen cases rejected, three that leak and compile (`uncaught*`), each given to code that is
 not capture checked: a gears channel, a Java collection, a future of an outer group.
 
 **What it costs.**
@@ -45,11 +56,11 @@ not capture checked: a gears channel, a Java collection, a future of an outer gr
 - A `use` that is forgotten leaves a connection open until the server is closed. It is not a use after free.
 - A connection cannot be looked at without being used: to filter the accepted by their peer, the address would be
   beside the `Owned`.
-- A stream of streams of connections' work, joined with others, is the clumsiest: each is
-  `Stream.evalSink(owned.use(c => handler(c).foreachDrop))`. Of 36 sites in the testkit and demos, 29 became a `use`
-  around the run, 3 a server's `parEvalSink(n)(_.use(...))`, 3 this form, and 1 a `withEmitter` around a `use`.
+- Of 36 sites in the testkit and demos, 29 became a `use` around the run, 5 a `stream`, 1 a server's
+  `parEvalSink(n)(_.use(...))`, and 1 a `withEmitter` around a `use`, where the element is the connection itself (the
+  race of connection attempts, which is not capture checked).
 - Where a timeout was on a stream that also acquired, it is now within the `use`: the acquiring is not under it.
-- `use` gives its block no region: `acquire()`, and an `Owned`, are made in a `Resource` block.
+- `use` gives its block no owner: `acquire()`, and an `Owned`, are made in a `Resource` block.
 
 ## The scoped model, as built on `streams-regions`
 
