@@ -80,15 +80,18 @@ trait TlsServer:
     */
   def secure(connection: Connection): Resource[SecureConnection]
 
-  /** `connection` secured, as a stream of the one secured connection, for a server that works on what it accepts in
+  /** The connection `connecting` makes, one a listener accepts, secured as `secure` does, as one resource: releasing it
+    * ends the secured connection, and then releases the one underneath. For a server that works on what it accepts in
     * streams:
     * {{{
-    * listener.accepts.map(server.secured(_).flatMap(serve)).parJoin(listener.connections)
+    * listener.accepts.map(server.secure(_).stream(serve)).parJoin(listener.connections)
     * }}}
-    * The handshake is done where the stream is run, and not where it is made: beside the others', in a stage that runs
-    * its streams in parallel, so that a client that is slow about its own keeps no other waiting.
+    * The connection is accepted and the handshake done where the stream is run, and not where it is made: beside the
+    * others', in a stage that runs its streams in parallel, so that a client that is slow about its own keeps no other
+    * waiting.
     */
-  final def secured(connection: Connection): Stream[SecureConnection] = Stream.resource(secure(connection))
+  final def secure(connecting: Resource[Connection]): Resource[SecureConnection] = Resource:
+    secure(connecting.acquire()).acquire()
 
 /** TLS over the streams' connections. What a client or a server is set up with is a `TlsContext`, made of PEM text the
   * same way on every platform.

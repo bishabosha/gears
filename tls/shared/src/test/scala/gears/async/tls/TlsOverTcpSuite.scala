@@ -85,7 +85,7 @@ abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams & 
             listener.accepts
               .take(names.length)
               .map { accepted =>
-                server.secured(accepted).flatMap { secure =>
+                server.secure(accepted).stream { secure =>
                   secure.reads.through(secure.writes) ++ Stream.evalSink(secure.endOfOutput())
                 }
               }
@@ -141,8 +141,8 @@ abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams & 
                 listener.accepts
                   .take(1)
                   .map { accepted =>
-                    if secured then Stream.resource(securing.secure(accepted)).flatMap(s => Stream.evalSink(echo(s)))
-                    else Stream.evalSink(echo(accepted))
+                    if secured then securing.secure(accepted).stream(s => Stream.evalSink(echo(s)))
+                    else accepted.stream(c => Stream.evalSink(echo(c)))
                   }
                   .parJoin(1)
                   .foreachDrop
@@ -195,8 +195,8 @@ abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams & 
               listener.accepts
                 .take(1)
                 .map { accepted =>
-                  if secured then Stream.resource(securing.secure(accepted)).flatMap(s => Stream.evalSink(serve(s)))
-                  else Stream.evalSink(serve(accepted))
+                  if secured then securing.secure(accepted).stream(s => Stream.evalSink(serve(s)))
+                  else accepted.stream(c => Stream.evalSink(serve(c)))
                 }
                 .parJoin(1)
                 .foreachDrop

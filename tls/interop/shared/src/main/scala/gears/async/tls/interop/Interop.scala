@@ -56,7 +56,7 @@ object Interop extends TlsTestSupport:
         listener.accepts
           .take(1)
           .map { accepted =>
-            server.secured(accepted).flatMap { secure =>
+            server.secure(accepted).stream { secure =>
               secure.reads.through(secure.writes) ++ Stream.evalSink(secure.endOfOutput())
             }
           }
