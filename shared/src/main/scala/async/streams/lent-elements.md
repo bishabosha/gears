@@ -50,12 +50,25 @@ accepts all that are pending in one op (at most 64), takes the first and leaves 
 listener's queue is emptied in bursts, as it was. What was accepted and never taken is closed with the server. If an
 acquiring is cancelled as its accept completes, what it accepted is kept for the next.
 
-**What is capture checked.** `Stream.scala`, `Resource.scala` and `net/Connection.scala`. `use` is `use[R](f: (x: A^) => R)`,
+**What is capture checked.** `Stream.scala`, `Resource.scala`, `ByteSource.scala`, `Text.scala`, `files/file.scala`
+and `net/Connection.scala`; and, as code that uses them, the stream demos of the testkit (`gears.streams.demos`) and
+the TLS interop program. What that took of the library:
+
+- A stage is typed by what it does with its input: `(upstream: Stream[A]^) -> Stream[B]^{upstream}`, or `->{this}`
+  with `this` in the result for one that belongs to something, as a connection's `writes` does. `through` takes that
+  and gives a stream that captures both. The alias `Pipe` cannot be used for this from checked code on 3.10.1: the
+  root capability in an alias is its own, and no stream that captures something local fits it. So the library's
+  stages have their types written out, and `Pipe` is left for code that is not checked.
+- A connection's `reads` captures the connection (`Stream[Chunk[Byte]]^{this}`): it cannot leave the connection's use.
+- `Stream.merge` of several is typed by what they capture, as `parJoin` is.
+- `net/DatagramSocket.scala` is not checked: its resources are of values that capture what their block closed over,
+  which a `Resource` block's type does not allow. Its `sends` is still a `Pipe`, so a checked demo writes
+  `evalSink(socket.send(_))`. `use` is `use[R](f: (x: A^) => R)`,
 the plain form of function, which 3.10.1 checks: the `Option` that leaked from the scoped model's stages is rejected
 here. There is no callback type of the scoped model's kind.
 
 **Checked by.** `StreamBehavior` and the testkit's `StreamServerContract` on what happens, and `shared/src/test/rejected` on what does not
-compile: two controls, fifteen cases rejected, three that leak and compile (`uncaught*`), each given to code that is
+compile: two controls, seventeen cases rejected, three that leak and compile (`uncaught*`), each given to code that is
 not capture checked: a gears channel, a Java collection, a future of an outer group. Where there is a TLS
 module the same script checks its cases too (`tls/shared/src/test/rejected`): one control, and three rejected, a
 secured connection kept, returned, or emitted by its own stream.
