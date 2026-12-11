@@ -1,7 +1,8 @@
 # Lent elements: resource lifetimes of streams, checked by the compiler
 
 Status: two models have been built (Scala 3.10.1, `language.experimental.captureChecking`). This branch,
-`streams-plain` (2026-12-11), has the plain one, described first. `streams-regions` has the scoped one, described
+`streams-accept` (2026-12-11), has the plain one with accepting as a resource, described first; `streams-plain` has
+it with an `Owned` for each accepted connection, which is gone here. `streams-regions` has the scoped one, described
 after it as it was written there. The sections from "The problem" on are the proposal and the first spike as they
 were written, on 3.9.0.
 
@@ -16,7 +17,7 @@ ids.parEvalMap(8)(id => open(id).use(c => work(c)))                             
 file.stream(f => f.reads().through(Text.lines))                                  // a stream that holds one
 ```
 
-**`stream`**, of a `Resource` and of an `Owned`, is the stream its function makes of the value, which a run of it
+**`stream`**, of a `Resource`, is the stream its function makes of the value, which a run of it
 uses for as long as the run lasts: `stream[B](f: (x: A^) => Stream[B]^{x}): Stream[B]`. Only what that stream emits
 comes out, and `B` cannot name the value, so it is an ordinary stream, for any stage:
 `(listening ++ server.accepts.map(_.stream(session))).parJoin(n)`.
@@ -25,62 +26,49 @@ comes out, and `B` cannot name the value, so it is an ordinary stream, for any s
 What a `Resource` block acquired is its `Resource.Owner`'s, which the block is given implicitly, with the `Async`:
 `acquire()(using Resource.Owner, Async)`, `onRelease(...)(using Resource.Owner)`. So an `acquire()` where no block is
 there to release it does not compile. The owner appears in the signature of a method that acquires for its caller's
-block, and in no stream stage. A release can be taken out of an owner again, in constant time, and something acquired
-for an owner that has been released throws.
+block, and in no stream stage. Something acquired for an owner that has been released throws.
 
 To capture checked code, what is acquired is typed by its owner (`A^{o}`).
 
-**`Owned[A]`** is for what is open already when it is handed over: a connection a server has accepted. `use` gives it
-to a block and closes it after, once: a second `use` throws. One that is never used is closed with the owner it was
-made for, the server's, which the server keeps, and a `use` after that throws. Its
-release is taken out of the owner by its `use`, so a server that runs for long holds none for the connections it has
-served.
+**Accepting is a resource.** `StreamServer.accept` is a `Resource[Connection]`: a connection is accepted as it is
+acquired, a new one each time, and closed when it is released. Nothing is ever handed over open, so there is no type
+for that (`Owned`, of `streams-plain`), no rule that something is used once, and nothing that is closed if it is
+forgotten. A resource of something that is open already (`Resource.of`) is gone too.
 
 ```scala
 binding.use: server =>
-  server.accepts.parEvalSink(server.connections)(_.use(serve)).foreachDrop
+  server.accepts.map(_.stream(serve)).parJoin(server.connections).foreachDrop
 ```
 
-One is made of the open value and its two closes, and of no `Resource`: there is no resource of something that is
-open already, to be acquired twice.
+`accepts` is `Stream(accept).repeat`, a `Stream[Resource[Connection]]`: its elements are how to get a connection,
+and not connections, so they are ordinary elements. A stage that runs `n` of them at once has `n` acquiring at once.
+A layer over a connection takes the resource and gives one, for a server as for a client:
+`tls.secure(server.accept)`.
 
-```scala
-Owned.opened(socket)(closeGracefully(socket))(close(socket))   // after its use; or unused, with the owner
-```
+Inside the server those acquiring take turns. Whose turn it is takes a connection that was accepted already, or
+accepts all that are pending in one op (at most 64), takes the first and leaves the rest for the turns after: the
+listener's queue is emptied in bursts, as it was. What was accepted and never taken is closed with the server. If an
+acquiring is cancelled as its accept completes, what it accepted is kept for the next.
 
-What is made over one is an `Owned` too, made in a block, in direct style, as a `Resource` is. `acquire()` takes one
-for the block's own, so what the block makes is closed together with it:
-
-```scala
-def secure(accepted: Owned[Connection]): Owned[SecureConnection] = Owned:
-  handshake(accepted.acquire())
-```
-
-The block is run by the use, and not where it is written: until then the connection is still the server's, and closed
-with it. It is used once, whatever it acquires. To capture checked code an `Owned` block has the captures of its
-body (`Owned[A]^{body}`), so one made over what a `use` lent cannot be returned from that `use`. `acquire()` takes
-one into a `Resource` block the same way. There is no `discard`: one that is not wanted is left to its owner.
-
-`StreamServer.accepts` is a `Stream[Owned[Connection]]`. `Resource.of` is gone: what is open already is an `Owned`.
-
-**What is capture checked.** `Stream.scala` and `Resource.scala` (with `Owned`). `use` is `use[R](f: (x: A^) => R)`,
+**What is capture checked.** `Stream.scala`, `Resource.scala` and `net/Connection.scala`. `use` is `use[R](f: (x: A^) => R)`,
 the plain form of function, which 3.10.1 checks: the `Option` that leaked from the scoped model's stages is rejected
 here. There is no callback type of the scoped model's kind.
 
-**Checked by.** `OwnedBehavior` and `StreamBehavior` on what happens, and `shared/src/test/rejected` on what does not
-compile: two controls, twenty-one cases rejected, three that leak and compile (`uncaught*`), each given to code that is
+**Checked by.** `StreamBehavior` and the testkit's `StreamServerContract` on what happens, and `shared/src/test/rejected` on what does not
+compile: two controls, fifteen cases rejected, three that leak and compile (`uncaught*`), each given to code that is
 not capture checked: a gears channel, a Java collection, a future of an outer group.
 
 **What it costs.**
 
-- A `use` that is forgotten leaves a connection open until the server is closed. It is not a use after free.
-- A connection cannot be looked at without being used: to filter the accepted by their peer, the address would be
-  beside the `Owned`.
+- A connection cannot be looked at without being used. To refuse a peer cheaply, with no buffers and no graceful
+  close, `accept` would take a filter, applied before the connection is made. That is not built.
+- A client that connects while every one of the stage's futures is busy waits in the system's queue, and not in the
+  server: as before, but it is now only ever accepted for a future that is free, or in a batch with one that was.
 - Of 36 sites in the testkit and demos, 29 became a `use` around the run, 5 a `stream`, 1 a server's
   `parEvalSink(n)(_.use(...))`, and 1 a `withEmitter` around a `use`, where the element is the connection itself (the
   race of connection attempts, which is not capture checked).
 - Where a timeout was on a stream that also acquired, it is now within the `use`: the acquiring is not under it.
-- `use` gives its block no owner: `acquire()`, and an `Owned`, are made in a `Resource` block.
+- `use` gives its block no owner: `acquire()` is for a `Resource` block.
 
 ## The scoped model, as built on `streams-regions`
 

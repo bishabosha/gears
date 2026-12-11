@@ -169,37 +169,6 @@ class OxFlowsSuite extends munit.FunSuite:
         assertEquals(took ++ refused.toArray(Array[Integer]()).map(_.toInt).sorted, (1 to produced.size).toList)
     }
 
-  for buffer <- List(0, 16) do
-    test(s"with a buffer of $buffer, elements that own something are the flow's to use, and the rest are closed") {
-      import gears.async.streams.{Owned, Resource}
-      val open = java.util.concurrent.ConcurrentHashMap.newKeySet[Int]()
-      val early = AtomicInteger()
-      def used(owned: Owned[Int]): Int = Async.blocking:
-        owned.use { i =>
-          Thread.`yield`()
-          if !open.contains(i) then early.incrementAndGet()
-          i
-        }
-      // As a server's connections are: each open from when it is emitted, closed by its use, and those never used
-      // closed with the block they were made in, which outlasts the stream.
-      def running(taken: Int) = Resource:
-        val home = summon[Resource.Owner]
-        val stream = Stream.withEmitter[Owned[Int]] { emit =>
-          for i <- numbers.take(200) do
-            open.add(i)
-            emit(Owned.opened(i)(open.remove(i))(open.remove(i))(using home))
-        }
-        assertEquals(stream.toFlow(buffer).take(taken).map(used).runToList(), numbers.take(taken))
-        open.size
-      Async.blocking:
-        assertEquals(running(200).use(left => left), 0)
-        assertEquals(early.get, 0)
-        // Those the flow did not take are closed with the block.
-        running(10).use(left => left)
-        assertEquals(early.get, 0)
-        assert(open.isEmpty, open)
-    }
-
   test("with a buffer, an element does not wait for others to fill it") {
     // Each element is emitted only once the one before has come out of the other side.
     val seen = java.util.concurrent.Semaphore(1)
