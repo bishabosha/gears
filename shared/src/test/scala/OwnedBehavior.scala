@@ -12,7 +12,7 @@ class OwnedBehavior extends munit.FunSuite {
 
   /** Something open already, which says how it was closed. */
   private def opened(n: Int, note: String => Unit)(using Resource.Owner): Owned[Int] =
-    Owned(Resource.bracket(n)(_ => note(s"close $n")))(note(s"unused $n"))
+    Owned.opened(n)(note(s"close $n"))(note(s"unused $n"))
 
   test("its use closes it when done, and it is used once") {
     Async.fromSync:
@@ -37,19 +37,6 @@ class OwnedBehavior extends munit.FunSuite {
       }
       assertEquals(log, Vector("unused 2", "unused 1"))
       intercept[IllegalStateException](kept.nn.use(identity))
-  }
-
-  test("one that is discarded is closed then, once") {
-    Async.fromSync:
-      var log = Vector.empty[String]
-      within {
-        val owned = opened(1, log :+= _)
-        owned.discard()
-        owned.discard()
-        assertEquals(log, Vector("unused 1"))
-        intercept[IllegalStateException](owned.use(identity))
-      }
-      assertEquals(log, Vector("unused 1"))
   }
 
   test("one acquired in a block is the block's: closed when that is released, and taken once") {
@@ -81,6 +68,74 @@ class OwnedBehavior extends munit.FunSuite {
       assertEquals(log, Vector("close 1", "unused 2"))
   }
 
+  /** Ten times `under`, made over it in a block of its own, which says when it is made and closed. */
+  private def tenfold(under: Owned[Int], note: String => Unit): Owned[Int] = Owned:
+    val n = under.acquire()
+    note(s"over $n")
+    Resource.onRelease(note(s"close ${n * 10}"))
+    n * 10
+
+  test("what a block makes over one is used with it and closed before it, and the block is not run until then") {
+    Async.fromSync:
+      var log = Vector.empty[String]
+      within {
+        val over = tenfold(opened(1, log :+= _), log :+= _)
+        assertEquals(log, Vector.empty)
+        assertEquals(over.use { m => log :+= s"use $m"; m + 1 }, 11)
+        assertEquals(log, Vector("over 1", "use 10", "close 10", "close 1"))
+        intercept[IllegalStateException](over.use(identity))
+      }
+      assertEquals(log, Vector("over 1", "use 10", "close 10", "close 1"))
+  }
+
+  test("what a block would make over one, never used, leaves it to its owner, unused, and the block is never run") {
+    Async.fromSync:
+      var log = Vector.empty[String]
+      var kept: Owned[Int] | Null = null
+      within {
+        kept = tenfold(opened(1, log :+= _), log :+= _)
+      }
+      assertEquals(log, Vector("unused 1"))
+      intercept[IllegalStateException](kept.nn.use(identity))
+      assertEquals(log, Vector("unused 1"))
+  }
+
+  test("one that was used leaves nothing for a block over it, and a block is used once whatever it acquires") {
+    Async.fromSync:
+      var log = Vector.empty[String]
+      within {
+        val under = opened(1, log :+= _)
+        val over = tenfold(under, log :+= _)
+        assertEquals(under.use(identity), 1)
+        intercept[IllegalStateException](over.use(identity))
+        // A block that takes nothing owned is used once all the same.
+        var runs = 0
+        val alone = Owned { runs += 1; runs }
+        assertEquals(alone.use(identity), 1)
+        intercept[IllegalStateException](alone.use(identity))
+        intercept[IllegalStateException](Resource(alone.acquire()).use(identity))
+        assertEquals(runs, 1)
+      }
+      assertEquals(log, Vector("close 1"))
+  }
+
+  test("a block that fails closes what it had taken, and its failure is the one thrown") {
+    Async.fromSync:
+      var log = Vector.empty[String]
+      within {
+        val under = opened(1, log :+= _)
+        val over = Owned[Int] {
+          under.acquire()
+          throw IllegalArgumentException("no handshake")
+        }
+        val e = intercept[IllegalArgumentException](over.use(identity))
+        assertEquals(e.getMessage, "no handshake")
+        assertEquals(log, Vector("close 1"))
+        intercept[IllegalStateException](over.use(identity))
+      }
+      assertEquals(log, Vector("close 1"))
+  }
+
   test("a failing use closes it, and its failure is the one thrown") {
     Async.fromSync:
       var log = Vector.empty[String]
@@ -103,7 +158,7 @@ class OwnedBehavior extends munit.FunSuite {
         val accepted = Stream.withEmitter[Owned[Int]] { emit =>
           for n <- 1 to 6 do
             open.incrementAndGet()
-            emit(Owned(Resource.bracket(n)(_ => open.decrementAndGet()))(unused.incrementAndGet()))
+            emit(Owned.opened(n)(open.decrementAndGet())(unused.incrementAndGet()))
         }
         val served = accepted
           .parEvalMap(3) { owned =>
@@ -133,7 +188,7 @@ class OwnedBehavior extends munit.FunSuite {
         val accepted = Stream.withEmitter[Owned[Int]] { emit =>
           for n <- 1 to 1000 do
             emitted += 1
-            emit(Owned(Resource.bracket(n)(_ => closed.incrementAndGet()))(unused.incrementAndGet()))
+            emit(Owned.opened(n)(closed.incrementAndGet())(unused.incrementAndGet()))
         }
         // The first 500 are used, and the rest that were emitted taken and left.
         var seen = 0

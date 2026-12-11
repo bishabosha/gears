@@ -96,42 +96,53 @@ object Resource:
       onRelease(close(a))
       a
 
-/** Something that is open already and is its holder's to use, once: a connection a server has accepted. `use` gives it
-  * to a block and closes it when the block is done. One that is never used is closed when the block it was made in is
-  * done, a server's when the server is closed, so none is left open.
+/** Something that is its holder's to use, once: a connection a server has accepted, or what is made over one. `use`
+  * gives it to a block and closes it when the block is done. A second `use` throws.
   *
-  * A second `use` throws, and so does one after that block is done: there is nothing open to use by then.
+  * One is made of something open already (`Owned.opened`), for an owner: if it is never used it is closed with that
+  * owner, a server's when the server is closed, so none is left open, and a `use` after that throws. Or it is made of
+  * others, in a block, in direct style, as a `Resource` is:
+  * {{{
+  * def secure(accepted: Owned[Connection]): Owned[SecureConnection] = Owned:
+  *   handshake(accepted.acquire())
+  * }}}
+  * The block is run when that is used, and not before: until then what it would take is still its owner's, and closed
+  * with it. What the block acquires is closed when the use is done, the last acquired first.
   */
-final class Owned[+A] private (resource: Resource[A], entry: Releases.Entry):
+final class Owned[+A] private (resource: Resource[A]^, take: () -> Boolean):
 
   /** Has `f` use it, and closes it when `f` is done, however it ends. */
   def use[R](f: (x: A^) => R)(using Async^): R =
-    if !entry.take() then throw IllegalStateException("Used already, or closed with the block it was made in")
+    if !take() then throw IllegalStateException("Used already, or closed with the block it was made in")
     resource.use(f)
 
   /** The stream `f` makes of it, which is run once: the run uses it, and closes it when the run is over. */
-  def stream[B](f: (x: A^) => Stream[B]^{x}): Stream[B]^{f} =
+  def stream[B](f: (x: A^) => Stream[B]^{x}): Stream[B]^{this, f} =
     Stream.withEmitter[B](emit => use(x => f(x).foreach(y => emit(y))))
 
-  /** Within a `Resource` block: takes it for the block's own, which closes it when it is released. As a `use`, it is
-    * done once.
+  /** Within a block, an `Owned` one or a `Resource` one: takes it for the block's own, which closes it when it is
+    * released. As a `use`, it is done once.
     */
   def acquire()(using o: Resource.Owner^, a: Async^): A^{o} =
-    if !entry.take() then throw IllegalStateException("Used already, or closed with the block it was made in")
+    if !take() then throw IllegalStateException("Used already, or closed with the block it was made in")
     resource.acquire()
-
-  /** Closes it unused. Nothing is done to one that was used, or closed, already. */
-  def discard()(using async: Async^): Unit =
-    if entry.take() then gears.async.uninterruptible(entry.release())(using async)
 
 object Owned:
 
-  /** What `resource` acquires of something open already, which `unused` closes if that is never done: when the
-    * `Resource` block this is made in is released, or at `discard`.
+  /** What `body` makes, of what it acquired on the way, to be used once: `body` is run by that use. */
+  def apply[A](body: (o: Resource.Owner^, a: Async^) ?=> A^{o}): Owned[A]^{body} =
+    val used = java.util.concurrent.atomic.AtomicBoolean(false)
+    new Owned(Resource(body), () => used.compareAndSet(false, true))
+
+  /** `value`, which is open already: `close` closes it after its use, and `unused` if it never is used, when `owner` is
+    * released. One of the two is done, once.
     */
-  def apply[A](resource: Resource[A]^)(unused: Async^ ?=> Unit)(using owner: Resource.Owner^): Owned[A] =
-    // Trusted: both are kept for as long as the owner lasts, and a use after that throws.
-    new Owned(
-      unsafeAssumePure(resource),
-      owner.releases.add(unsafeAssumePure(() => (closing: Async) ?=> unused(using closing)))
-    )
+  def opened[A](value: A^)(close: Async^ ?=> Unit)(unused: Async^ ?=> Unit)(using owner: Resource.Owner^): Owned[A] =
+    // Trusted: all three are kept for as long as the owner lasts, and a use after that throws.
+    val entry = owner.releases.add(unsafeAssumePure(() => (closing: Async) ?=> unused(using closing)))
+    val closes = unsafeAssumePure(() => (closing: Async) ?=> close(using closing))
+    val held: A = unsafeAssumePure(value)
+    val resource: Resource[A] = Resource:
+      summon[Resource.Owner].releases.add(closes)
+      held
+    new Owned(resource, () => entry.take())
