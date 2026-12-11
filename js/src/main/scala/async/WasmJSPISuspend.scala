@@ -106,10 +106,8 @@ final class WasmAsyncSupport(using AsyncToken) extends WasmJSPISuspend:
 /** A special root-level implementation of the [[Async]] context, that uses JSPI async/await on top-level to wait for
   * futures.
   */
-private[async] class JsAsync(val group: CompletionGroup, private[async] val region: Region | Null = null)(using
-    support: WasmAsyncSupport,
-    sched: JsAsyncScheduler.type
-) extends Async(using support, sched):
+private[async] class JsAsync(val group: CompletionGroup)(using support: WasmAsyncSupport, sched: JsAsyncScheduler.type)
+    extends Async(using support, sched):
   override def await[T](src: Async.Source[T]) =
     src
       .poll()
@@ -119,8 +117,7 @@ private[async] class JsAsync(val group: CompletionGroup, private[async] val regi
             src.onComplete:
               Listener: (item, _) =>
                 resolve(item)
-  def withGroup(group: CompletionGroup) = JsAsync(group, region)
-  private[async] def withRegion(region: Region | Null): Async = JsAsync(group, region)
+  def withGroup(group: CompletionGroup) = JsAsync(group)
 
 /** An implementation of [[Async.FromSync]] that returns a [[scala.concurrent.Future]] for a top-level
   * [[Async.blocking]] computation.

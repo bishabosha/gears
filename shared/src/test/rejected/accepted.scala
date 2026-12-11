@@ -21,3 +21,6 @@ def test(using Async^): Unit =
   println(conn.use(c => Stream(1, 2).map(i => c.read() + i).runToList))
   // And a resource used by a parallel stage's work, one for each element.
   println(Stream(1, 2, 3).parEvalMap(2)(i => conn.use(c => c.read() + i)).runToList)
+  // The stream of what a resource reads, as a value: each run of it acquires the resource for as long as it lasts.
+  val reads: Stream[Int] = conn.stream(c => Stream(1, 2).map(i => c.read() + i))
+  println((Stream(0) ++ reads).runToList)

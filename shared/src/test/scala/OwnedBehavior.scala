@@ -8,10 +8,10 @@ import java.util.concurrent.atomic.AtomicInteger
 class OwnedBehavior extends munit.FunSuite {
 
   /** A block that releases, as a server's is: what is made in it and left open is closed when it is done. */
-  private def within[T](body: Async ?=> T)(using Async): T = Resource(body).use(x => x)
+  private def within[T](body: (Resource.Owner, Async) ?=> T)(using Async): T = Resource(body).use(x => x)
 
   /** Something open already, which says how it was closed. */
-  private def opened(n: Int, note: String => Unit)(using Async): Owned[Int] =
+  private def opened(n: Int, note: String => Unit)(using Resource.Owner): Owned[Int] =
     Owned(Resource.bracket(n)(_ => note(s"close $n")))(note(s"unused $n"))
 
   test("its use closes it when done, and it is used once") {
@@ -61,11 +61,6 @@ class OwnedBehavior extends munit.FunSuite {
         assertEquals(e.getMessage, "boom")
         assertEquals(log, Vector("close 1"))
       }
-  }
-
-  test("there is nothing to close one that is made outside a block") {
-    Async.fromSync:
-      intercept[IllegalStateException](opened(1, _ => ()))
   }
 
   test("a stream of them, each used by a parallel stage's work: open while it works, closed when it is done") {
@@ -122,5 +117,29 @@ class OwnedBehavior extends munit.FunSuite {
       }
       assertEquals(emitted, 1000)
       assertEquals(unused.get(), 500)
+  }
+
+  test("the stream made of one uses it for its run, and closes it when the run is over, whatever stage runs it") {
+    Async.fromSync:
+      var log = Vector.empty[String]
+      def note(s: String) = synchronized { log :+= s }
+      within {
+        val accepted = Stream.withEmitter[Owned[Int]](emit => for n <- 1 to 2 do emit(opened(n, note)))
+        val sessions =
+          accepted.map(_.stream(n => Stream.withEmitter[String] { emit => sleep(20 * n); emit(s"served $n") }))
+        val out = (Stream.evalSink(note("listening")) ++ sessions).parJoin(2).map { s => note(s); s }.runToList
+        assertEquals(out, List("served 1", "served 2"))
+      }
+      assertEquals(log, Vector("listening", "served 1", "close 1", "served 2", "close 2"))
+  }
+
+  test("the stream made of one that is never run leaves it to be closed with the block") {
+    Async.fromSync:
+      var log = Vector.empty[String]
+      within {
+        opened(1, log :+= _).stream(n => Stream(n))
+        assertEquals(log, Vector.empty)
+      }
+      assertEquals(log, Vector("unused 1"))
   }
 }

@@ -69,8 +69,8 @@ trait StreamServerContract extends ContractSuite {
         tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), connections)(using io).use { server =>
           bound.complete(Success(server.address.asInstanceOf[IpSocketAddress]))
           val gated = Stream.evalSink(if gate != null then gate.await)
-          // Each connection is used by its handler's run, and closed when that has ended.
-          val handled = server.accepts.map(client => Stream.evalSink(client.use(handler(_).foreachDrop)))
+          // Each connection as its handler's stream: closed when that has ended.
+          val handled = server.accepts.map(_.stream(handler))
           (gated ++ handled).parJoin(parallelism).foreachDrop
         }
       catch

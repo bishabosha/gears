@@ -41,7 +41,7 @@ trait UnixStreamServerContract extends FileSystemFixture {
         unix.bind(address)(using io).use { server =>
           assertEquals(server.address, address)
           bound.complete(Success(()))
-          server.accepts.parEvalSink(server.connections)(_.use(client => echo(client).foreachDrop)).foreachDrop
+          server.accepts.map(_.stream(echo)).parJoin(server.connections).foreachDrop
         }
       catch
         case e: Throwable =>

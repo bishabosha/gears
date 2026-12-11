@@ -107,7 +107,7 @@ private[net] object DatagramSocket:
     */
   def pool(sockets: Int, maxPacketSize: Int, senders: Int = 1)(using
       support: StreamApp.IoSupport
-  )(using Async): Buffers =
+  )(using Resource.Owner, Async): Buffers =
     require(sockets > 0, s"A pool has room for a socket: $sockets")
     require(senders > 0, s"A socket has room for a sender: $senders")
     Buffers(maxPacketSize, sockets * (1 + senders))(support.buffers.acquire())
@@ -150,7 +150,7 @@ private[net] object DatagramSocket:
   )(buffers: Buffers)(
       open: Slot[H] => io.Op,
       close: H => io.Op
-  )(using Async): Parts[H] =
+  )(using Resource.Owner, Async): Parts[H] =
     // The socket first, so that it is closed after the buffer is given back, whatever becomes of the rest.
     val socket = Resource
       .bracket {

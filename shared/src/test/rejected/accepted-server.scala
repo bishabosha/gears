@@ -12,3 +12,6 @@ def serve(server: StreamServer)(using Async^): Unit =
   println(sizes)
   // Each as a stream of what it reads, run within its use.
   server.accepts.parEvalSink(4)(_.use(c => Stream.untilNull(c.readOrNull()).map(_.size).foreachDrop)).foreachDrop
+  // Each as the stream of what it reads, beside another stream, four run at once by an ordinary parallel stage.
+  val sizes2 = server.accepts.map(_.stream(c => Stream.untilNull(c.readOrNull()).map(_.size)))
+  (Stream(0) ++ sizes2.parJoin(4)).take(8).foreachDrop

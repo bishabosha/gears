@@ -1,6 +1,6 @@
 #!/bin/sh
 # What capture checked code may not do with what is lent to it: each file here is to be rejected by the capture
-# checker, but those named `accepted*`, the same settings used as they may be, which are to compile, and those named
+# checker (or, an `acquire` with no owner, by the type checker), but those named `accepted*`, the same settings used as they may be, which are to compile, and those named
 # `uncaught*`: what leaks and compiles all the same, kept so that it is known when one of them no longer does.
 #
 # Run from the repository's root, after `sbt rootJVM/compile`. Needs `scala-cli`.
@@ -19,10 +19,10 @@ for file in "$here"/*.scala; do
     if [ $status -eq 0 ]; then echo "ok        $name compiles"; else echo "WRONG     $name does not compile"; echo "$out"; failed=1; fi
   elif [ "${name#uncaught}" != "$name" ]; then
     if [ $status -eq 0 ]; then echo "NOT CAUGHT $name compiles, as it did"; else echo "NEWS      $name is now rejected: it is no longer one of these"; fi
-  elif [ $status -ne 0 ] && echo "$out" | grep -q "outlives its scope\|cannot flow into capture set"; then
+  elif [ $status -ne 0 ] && echo "$out" | grep -q "outlives its scope\|cannot flow into capture set\|No given instance of type gears.async.streams.Resource.Owner"; then
     echo "ok        $name is rejected"
   else
-    echo "WRONG     $name is not rejected by the capture checker"; echo "$out" | tail -5; failed=1
+    echo "WRONG     $name is not rejected as it is to be"; echo "$out" | tail -5; failed=1
   fi
 done
 exit $failed

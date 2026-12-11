@@ -205,7 +205,7 @@ object GearsStreamQuicTimers {
   private def client(connecting: Resource[ConnectedDatagramSocket[IpSocketAddress]], id: Long, packets: Int)(
       interval: FiniteDuration
   )(using io: Io[IpDatagrams]): Stream[Nothing] =
-    Stream.evalSink(connecting.use { socket =>
+    connecting.stream { socket =>
       val client = new Client(socket, id, packets, interval) // made for this socket: the run's own
       val hearing = socket.receives.map { ack =>
         check(GearsStreamQuicTimers.id(ack) == id, "an acknowledgement for another connection")
@@ -217,8 +217,8 @@ object GearsStreamQuicTimers {
         .merge(hearing, sending, silent)
         .evalMap(client.handle)
         .takeWhile(more => more)
-        .foreachDrop
-    })
+        .sink(_ => ())
+    }
 
   private def check(ok: Boolean, what: => String): Unit =
     if !ok then throw new IllegalStateException(s"quic-timers: $what")

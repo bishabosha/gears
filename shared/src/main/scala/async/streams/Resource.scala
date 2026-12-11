@@ -1,7 +1,7 @@
 package gears.async.streams
 
 import gears.async.Async
-import gears.async.Region
+import gears.async.uninterruptible
 
 import language.experimental.captureChecking
 import caps.unsafe.unsafeAssumePure
@@ -20,73 +20,74 @@ import caps.unsafe.unsafeAssumePure
   *
   * A release runs to its end even if whoever releases has been cancelled.
   *
-  * This file is capture checked. To code that is too, what is acquired is lent: its type says which `Async` it was
-  * acquired with (`A^{a}`), and it cannot be returned, kept or closed over beyond the block that `Async` was lent to.
+  * This file is capture checked. To code that is too, what is acquired is lent: its type says which owner it was
+  * acquired for (`A^{o}`), and it cannot be returned, kept or closed over beyond the block that owner is of.
   */
 trait Resource[+A]:
 
-  /** Acquires the resource with `async`, which is to be one a block was lent (`use`, a `Resource` block): the value is
-    * that block's, released when it is done.
-    */
-  protected def make()(using a: Async^): A^{a}
+  /** Acquires the resource for `owner`, which releases it. */
+  protected def make()(using o: Resource.Owner^, a: Async^): A^{o}
 
   /** Acquires the resource for `f`, and releases it when `f` is done, however it ends. If `f` fails, its failure is the
     * one thrown, with the release's in it if that failed too.
     */
   final def use[R](f: (x: A^) => R)(using async: Async^): R =
-    val region = Region()
-    val lent: Async^ = async.withRegion(region)
+    val owner = Resource.Owner()
     val result =
-      try f(make()(using lent))
+      try f(make()(using owner))
       catch
         case e: Throwable =>
-          try region.close()
+          try owner.releases.close()
           catch case released: Throwable => if released ne e then e.addSuppressed(released)
           throw e
-    region.close()
+    owner.releases.close()
     result
 
-  /** Acquires the resource for the block this is called in, a `Resource` block or the `use` of one: it is released when
-    * that is done, after everything acquired there later. Outside any of them there is nothing to release it, and this
-    * throws.
+  /** The stream `f` makes of the resource, which each run of it acquires, and releases when the run is over: the stream
+    * of what a file reads, of a connection's work. Only what that stream emits comes out of it.
     */
-  final def acquire()(using a: Async^): A^{a} =
-    if a.region == null then
-      throw IllegalStateException(
-        "A resource is acquired within a block that releases it: `use`, or a `Resource` block"
-      )
-    make()
+  final def stream[B](f: (x: A^) => Stream[B]^{x}): Stream[B]^{this, f} =
+    Stream.withEmitter[B](emit => use(x => f(x).foreach(y => emit(y))))
+
+  /** Within a `Resource` block: acquires the resource for the block's own, which releases it when it is released, after
+    * everything the block acquired later.
+    */
+  final def acquire()(using o: Resource.Owner^, a: Async^): A^{o} = make()
 
 object Resource:
+
+  /** What a `Resource` block has acquired so far, which is released with the block's resource: there for the block's
+    * `acquire`s and `onRelease`s, implicitly. What is acquired for one that has been released already throws.
+    */
+  final class Owner private[streams] ():
+    private[streams] val releases = Releases()
 
   /** The resource `body` makes: what it returns, of what it acquired on the way (`acquire`, `onRelease`). `body` is run
     * each time the resource is acquired.
     */
-  def apply[A](body: (a: Async^) ?=> A^{a}): Resource[A]^{body} = new Resource[A]:
-    protected def make()(using async: Async^): A^{async} =
-      // The block has a region of its own, released with its acquirer's: if it fails, what it had acquired by then is
+  def apply[A](body: (o: Owner^, a: Async^) ?=> A^{o}): Resource[A]^{body} = new Resource[A]:
+    protected def make()(using outer: Owner^, async: Async^): A^{outer} =
+      // The block has an owner of its own, released with its acquirer's: if it fails, what it had acquired by then is
       // released at once, and not kept until its acquirer is done.
-      val outer = async.region.nn
-      val own = Region()
-      // Trusted: the value is the block's own region's, which lasts as long as its acquirer's does.
+      val own = Owner()
+      // Trusted: the value is the block's own owner's, which lasts as long as its acquirer's does.
       val value: A =
-        try unsafeAssumePure(body(using async.withRegion(own)))
+        try unsafeAssumePure(body(using own, async))
         catch
           case e: Throwable =>
-            try own.close()
+            try own.releases.close()
             catch case released: Throwable => if released ne e then e.addSuppressed(released)
             throw e
-      outer.add(() => own.close())
+      outer.releases.add(() => own.releases.close())
       value
 
-  /** Within a block that releases (`Resource`, `use`): performs `release` when the block's resource is released, after
-    * everything the block acquired later.
+  /** Within a `Resource` block: performs `release` when the block's resource is released, after everything the block
+    * acquired later.
     */
-  def onRelease(release: Async^ ?=> Unit)(using async: Async^): Unit =
-    val region = async.region
-    if region == null then
-      throw IllegalStateException("A release is added within a block that releases: `use`, or a `Resource` block")
-    region.add(unsafeAssumePure(() => (releasing: Async) ?=> release(using releasing))) // trusted: kept until released
+  def onRelease(release: Async^ ?=> Unit)(using owner: Owner^): Unit =
+    owner.releases.add(
+      unsafeAssumePure(() => (releasing: Async) ?=> release(using releasing))
+    ) // trusted: kept until released
 
   /** The resource of what `make` makes, released by `close`. */
   def bracket[A](make: Async^ ?=> A^)(close: (a: Async^) ?=> A^{a} ->{a, caps.any} Unit): Resource[A]^{make, close} =
@@ -101,12 +102,16 @@ object Resource:
   *
   * A second `use` throws, and so does one after that block is done: there is nothing open to use by then.
   */
-final class Owned[+A] private (resource: Resource[A], entry: Region.Entry):
+final class Owned[+A] private (resource: Resource[A], entry: Releases.Entry):
 
   /** Has `f` use it, and closes it when `f` is done, however it ends. */
   def use[R](f: (x: A^) => R)(using Async^): R =
     if !entry.take() then throw IllegalStateException("Used already, or closed with the block it was made in")
     resource.use(f)
+
+  /** The stream `f` makes of it, which is run once: the run uses it, and closes it when the run is over. */
+  def stream[B](f: (x: A^) => Stream[B]^{x}): Stream[B]^{f} =
+    Stream.withEmitter[B](emit => use(x => f(x).foreach(y => emit(y))))
 
   /** Closes it unused. Nothing is done to one that was used, or closed, already. */
   def discard()(using async: Async^): Unit =
@@ -114,15 +119,12 @@ final class Owned[+A] private (resource: Resource[A], entry: Region.Entry):
 
 object Owned:
 
-  /** What `resource` acquires of something open already, which `unused` closes if that is never done: when the block
-    * this is called in is done, a `Resource` block, or at `discard`. Outside such a block this throws.
+  /** What `resource` acquires of something open already, which `unused` closes if that is never done: when the
+    * `Resource` block this is made in is released, or at `discard`.
     */
-  def apply[A](resource: Resource[A]^)(unused: Async^ ?=> Unit)(using async: Async^): Owned[A] =
-    val region = async.region
-    if region == null then
-      throw IllegalStateException("Made within a block that releases it if it is never used: a `Resource` block")
-    // Trusted: both are kept for as long as the region lasts, and a use after that throws.
+  def apply[A](resource: Resource[A]^)(unused: Async^ ?=> Unit)(using owner: Resource.Owner^): Owned[A] =
+    // Trusted: both are kept for as long as the owner lasts, and a use after that throws.
     new Owned(
       unsafeAssumePure(resource),
-      region.add(unsafeAssumePure(() => (closing: Async) ?=> unused(using closing)))
+      owner.releases.add(unsafeAssumePure(() => (closing: Async) ?=> unused(using closing)))
     )
