@@ -187,7 +187,7 @@ class OxFlowsSuite extends munit.FunSuite:
         val stream = Stream.withEmitter[Owned[Int]] { emit =>
           for i <- numbers.take(200) do
             open.add(i)
-            emit(Owned(Resource.bracket(i)(_ => open.remove(i)))(open.remove(i))(using home))
+            emit(Owned.opened(i)(open.remove(i))(open.remove(i))(using home))
         }
         assertEquals(stream.toFlow(buffer).take(taken).map(used).runToList(), numbers.take(taken))
         open.size

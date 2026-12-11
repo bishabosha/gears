@@ -32,7 +32,7 @@ To capture checked code, what is acquired is typed by its owner (`A^{o}`).
 
 **`Owned[A]`** is for what is open already when it is handed over: a connection a server has accepted. `use` gives it
 to a block and closes it after, once: a second `use` throws. One that is never used is closed with the owner it was
-made for, the server's, which the server keeps, and a `use` after that throws. `discard` closes one unused. Its
+made for, the server's, which the server keeps, and a `use` after that throws. Its
 release is taken out of the owner by its `use`, so a server that runs for long holds none for the connections it has
 served.
 
@@ -41,16 +41,25 @@ binding.use: server =>
   server.accepts.parEvalSink(server.connections)(_.use(serve)).foreachDrop
 ```
 
-`acquire()`, within a `Resource` block, takes it for the block's own instead: what the block makes is then closed
-together with it. That is how a layer over a connection takes the one it is over, where that was accepted:
+One is made of the open value and its two closes, and of no `Resource`: there is no resource of something that is
+open already, to be acquired twice.
 
 ```scala
-def secure(accepted: Owned[Connection]): Resource[SecureConnection] = Resource:
-  secure(accepted.acquire()).acquire()
+Owned.opened(socket)(closeGracefully(socket))(close(socket))   // after its use; or unused, with the owner
 ```
 
-It is taken when that resource is acquired and not when it is made, and, as a `use`, once: a second acquiring of the
-resource throws, while the first is open or after it, and so does one after the server has closed.
+What is made over one is an `Owned` too, made in a block, in direct style, as a `Resource` is. `acquire()` takes one
+for the block's own, so what the block makes is closed together with it:
+
+```scala
+def secure(accepted: Owned[Connection]): Owned[SecureConnection] = Owned:
+  handshake(accepted.acquire())
+```
+
+The block is run by the use, and not where it is written: until then the connection is still the server's, and closed
+with it. It is used once, whatever it acquires. To capture checked code an `Owned` block has the captures of its
+body (`Owned[A]^{body}`), so one made over what a `use` lent cannot be returned from that `use`. `acquire()` takes
+one into a `Resource` block the same way. There is no `discard`: one that is not wanted is left to its owner.
 
 `StreamServer.accepts` is a `Stream[Owned[Connection]]`. `Resource.of` is gone: what is open already is an `Owned`.
 
@@ -59,7 +68,7 @@ the plain form of function, which 3.10.1 checks: the `Option` that leaked from t
 here. There is no callback type of the scoped model's kind.
 
 **Checked by.** `OwnedBehavior` and `StreamBehavior` on what happens, and `shared/src/test/rejected` on what does not
-compile: two controls, eighteen cases rejected, three that leak and compile (`uncaught*`), each given to code that is
+compile: two controls, twenty-one cases rejected, three that leak and compile (`uncaught*`), each given to code that is
 not capture checked: a gears channel, a Java collection, a future of an outer group.
 
 **What it costs.**

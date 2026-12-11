@@ -104,12 +104,12 @@ object StreamServer:
                 while next < length do
                   val conn = conns(next)
                   next += 1
-                  emit(
-                    Owned(Connection.resource(buffers, Connection.closing(conn)))(
-                      try io.perform(io.ops.close(conn))
-                      catch case _: IOException | _: CancellationException => ()
-                    )(using home)
-                  )
+                  // Closed gracefully after its use, and as it is if it is never used.
+                  val socket = Owned.opened(conn)(Connection.closeGracefully(conn))(
+                    try io.perform(io.ops.close(conn))
+                    catch case _: IOException | _: CancellationException => ()
+                  )(using home)
+                  emit(Connection.accepted(buffers, socket))
               finally
                 while next < length do
                   val conn = conns(next)
