@@ -5,7 +5,7 @@ import gears.async.Async
 import gears.async.Future
 import gears.async.streams.Alarm
 import gears.async.streams.Chunk
-import gears.async.streams.Resource
+import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.Text
@@ -33,10 +33,8 @@ trait StreamDatagramContract extends ContractSuite {
   private given StreamApp.IoSupport:
     object console extends Console:
       def printLine(msg: String)(using Async): Unit = ()
-    def buffers: Resource[Int => ByteBuffer] = Resource:
-      val arena = BufferArena.open()
-      Resource.onRelease(arena.close())
-      arena.allocate
+    def buffers()(using Scope, Async): Int => ByteBuffer =
+      Scope.bracket(BufferArena.open())(_.close()).allocate
 
   private val loopback = IpSocketAddress(IpAddress.IPv4Loopback, 0)
 
@@ -50,7 +48,8 @@ trait StreamDatagramContract extends ContractSuite {
     val bound = Future.Promise[IpSocketAddress]()
     val server = Future {
       try
-        udp.bind(loopback)(using io).use { socket =>
+        Scope {
+          val socket = udp.bind(loopback)(using io)
           bound.complete(Success(socket.address))
           socket.receives.through(socket.sends).foreachDrop
         }
@@ -71,7 +70,8 @@ trait StreamDatagramContract extends ContractSuite {
       echoing(io) { address =>
         assert(address.port != 0, "the socket does not know the port it got")
         def exchange(messages: List[String])(using Async): List[String] =
-          udp.connect(address)(using io).use { socket =>
+          Scope {
+            val socket = udp.connect(address)(using io)
             assertEquals(socket.peer, address)
             val sending = Stream(messages.map(packet)*).through(socket.sends)
             socket.receives.take(messages.length).map(message).concurrently(sending).timeout(Limit)(using io).runToList
@@ -87,8 +87,10 @@ trait StreamDatagramContract extends ContractSuite {
 
   test("a packet comes whole and with its sender, an empty one too, and one beyond the socket's size is not sent") {
     running { io ?=>
-      udp.bind(loopback, maxPacketSize = 1024)(using io).use { a =>
-        udp.bind(loopback, maxPacketSize = 1024)(using io).use { b =>
+      Scope {
+        val a = udp.bind(loopback, maxPacketSize = 1024)(using io)
+        Scope {
+          val b = udp.bind(loopback, maxPacketSize = 1024)(using io)
           assertEquals(a.maxPacketSize, 1024)
           withTimeout(Limit) {
             val full = "x" * 1024
@@ -123,23 +125,25 @@ trait StreamDatagramContract extends ContractSuite {
             socket.send(packet(text))
             message(socket.receive())
           }(using io)
-        udp.client(sockets = 1, maxPacketSize = 512)(using io).use { client =>
+        Scope {
+          val client = udp.client(sockets = 1, maxPacketSize = 512)(using io)
           assertEquals(client.sockets, 1)
           val release = Future.Promise[Unit]()
-          val first = Future(client.connect(address).use { socket =>
+          val first = Future(Scope {
+            val socket = client.connect(address)
             assertEquals(socket.maxPacketSize, 512)
             val reply = exchange(socket, "first")
             release.asFuture.await
             reply
           })
           settle(io)
-          val second = Future(client.connect(address).use(exchange(_, "second")))
+          val second = Future(Scope(exchange(client.connect(address), "second")))
           settle(io)
           assert(second.poll().isEmpty, "a second socket of one was open at once")
           release.complete(Success(()))
           assertEquals(List(first, second).map(_.await), List("first", "second"))
           // One after another, the same buffers again.
-          for i <- 1 to 5 do assertEquals(client.connect(address).use(exchange(_, s"again $i")), s"again $i")
+          for i <- 1 to 5 do assertEquals(Scope(exchange(client.connect(address), s"again $i")), s"again $i")
         }
       }
     }
@@ -147,11 +151,13 @@ trait StreamDatagramContract extends ContractSuite {
 
   test("a socket that hears nothing is stopped by its time, and closed: its address can be bound again") {
     running { io ?=>
-      udp.bind(loopback)(using io).use { silent =>
+      Scope {
+        val silent = udp.bind(loopback)(using io)
         var local: IpSocketAddress | Null = null
         val outcome =
           try
-            udp.connect(silent.address)(using io).use { socket =>
+            Scope {
+              val socket = udp.connect(silent.address)(using io)
               local = socket.address
               socket.receives.timeout(200.millis)(using io).runToList
             }
@@ -159,7 +165,7 @@ trait StreamDatagramContract extends ContractSuite {
           catch case _: TimeoutException => "timed out"
         assertEquals(outcome, "timed out")
         // The socket was released as its use failed: nothing holds its port.
-        val again = udp.bind(local.nn)(using io).use(_.address)
+        val again = Scope(udp.bind(local.nn)(using io).address)
         assertEquals(again, local.nn)
       }
     }

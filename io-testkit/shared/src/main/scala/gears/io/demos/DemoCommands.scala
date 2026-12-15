@@ -15,7 +15,7 @@ import gears.async.io.UnixAddress
 import gears.async.io.UnixDatagrams
 import gears.async.io.UnixStreams
 import gears.async.io.testkit.BufferArena
-import gears.async.streams.Resource
+import gears.async.streams.Scope
 import gears.async.streams.StreamApp
 import gears.io.testkit.SimpleIO
 import gears.streams.demos.GearsHappyEyeballs
@@ -149,13 +149,6 @@ class DemoCommands(backends: DemoBackends) {
   def streamServe(@arg sock: String, choice: BackendChoice): Unit = {
     streams(choice).run(GearsStreamServerSocket.run(UnixAddress(sock))(using support = streamSupport))
   }
-  @main(
-    name = "stream-serve-direct",
-    doc = "sock-serve with the streams: the connections a stream, and each one read and written directly"
-  )
-  def streamServeDirect(@arg sock: String, choice: BackendChoice): Unit = {
-    streams(choice).run(gears.streams.demos.GearsServerSocket.run(UnixAddress(sock))(using support = streamSupport))
-  }
   @main(name = "stream", doc = "sock with the streams: the client of stream-serve, and of sock-serve")
   def stream(
       @arg sock: String,
@@ -182,15 +175,6 @@ class DemoCommands(backends: DemoBackends) {
   ): Unit = {
     ipStreams(choice).run(
       GearsStreamSocket.run(ipAddress(host, port, Protocol.IPv4), message)(using support = streamSupport)
-    )
-  }
-  @main(
-    name = "stream4-serve-direct",
-    doc = "sock4-serve with the streams: the connections a stream, and each one read and written directly"
-  )
-  def stream4ServeDirect(@arg host: String = "127.0.0.1", @arg port: Int = 9999, choice: BackendChoice): Unit = {
-    ipStreams(choice).run(
-      gears.streams.demos.GearsServerSocket.run(ipAddress(host, port, Protocol.IPv4))(using support = streamSupport)
     )
   }
   @main(name = "stream6-serve", doc = "sock6-serve with the streams")
@@ -468,10 +452,8 @@ class DemoCommands(backends: DemoBackends) {
     object console extends Console {
       def printLine(msg: String)(using Async): Unit = println(msg)
     }
-    def buffers: Resource[Int => ByteBuffer] = Resource {
-      val arena = BufferArena.open()
-      Resource.onRelease(arena.close())
-      arena.allocate
+    def buffers()(using Scope, Async): Int => ByteBuffer = {
+      Scope.bracket(BufferArena.open())(_.close()).allocate
     }
   }
 

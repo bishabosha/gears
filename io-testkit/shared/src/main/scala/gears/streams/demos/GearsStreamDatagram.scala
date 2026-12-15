@@ -6,7 +6,7 @@ import gears.async.io.IpDatagrams
 import gears.async.io.IpSocketAddress
 import gears.async.io.UnixAddress
 import gears.async.io.UnixDatagrams
-import gears.async.streams.Resource
+import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.Text
@@ -40,7 +40,8 @@ object GearsStreamDatagram {
       io: Io[IpDatagrams],
       async: Async,
       support: StreamApp.IoSupport
-  ): Unit = exchange(udp.connect(address), message)
+  ): Unit =
+    Scope(exchange(udp.connect(address), message))
 
   /** Exchanges a packet with a Unix datagram server; a Unix datagram client binds a path of its own for the reply. */
   def run(sock: String, localSock: String, message: String)(using
@@ -49,62 +50,61 @@ object GearsStreamDatagram {
       support: StreamApp.IoSupport
   ): Unit = {
     require(sock != localSock, "The client and server socket paths must be different")
-    exchange(unix.connectDatagram(UnixAddress(sock), UnixAddress(localSock)), message)
+    Scope(exchange(unix.connectDatagram(UnixAddress(sock), UnixAddress(localSock)), message))
   }
 
   /** Sends `message` and prints the first packet that comes back, within the limit. */
-  private def exchange[Address](connecting: Resource[ConnectedDatagramSocket[Address]], message: String)(using
+  private def exchange[Address](
+      socket: ConnectedDatagramSocket[Address]^,
+      message: String
+  )(using
       io: Io[?],
       async: Async,
       support: StreamApp.IoSupport
   ): Unit = {
     import support.console.printLine
-    connecting.use { socket =>
-      val request = Text.encode(message, StandardCharsets.UTF_8)
-      val sending = report(s"Connected datagram socket to ${socket.peer}") ++
-        Stream(request).evalSink(socket.send(_)) ++
-        report(s"Sent datagram of ${request.size} bytes.")
-      val receiving = socket.receives
-        .take(1)
-        .evalSink { reply =>
-          printLine(s"Received datagram of ${reply.size} bytes: `${Text.decode(reply, StandardCharsets.UTF_8)}`")
-        }
-      sending
-        .merge(receiving) // the reply is awaited as the request goes out
-        .timeout(ReplyLimit)
-        .handleErrorWith {
-          case _: TimeoutException => throw new IOException(s"No reply within $ReplyLimit")
-          case e                   => throw e
-        }
-        .foreachDrop
-    }
+    val request = Text.encode(message, StandardCharsets.UTF_8)
+    val sending = report(s"Connected datagram socket to ${socket.peer}") ++
+      Stream(request).evalSink(socket.send(_)) ++
+      report(s"Sent datagram of ${request.size} bytes.")
+    val receiving = socket.receives
+      .take(1)
+      .evalSink { reply =>
+        printLine(s"Received datagram of ${reply.size} bytes: `${Text.decode(reply, StandardCharsets.UTF_8)}`")
+      }
+    sending
+      .merge(receiving) // the reply is awaited as the request goes out
+      .timeout(ReplyLimit)
+      .handleErrorWith {
+        case _: TimeoutException => throw new IOException(s"No reply within $ReplyLimit")
+        case e                   => throw e
+      }
+      .foreachDrop
   }
 
   // Server
 
   /** Echoes each packet on an IP datagram socket to its sender. */
   def serve(address: IpSocketAddress)(using io: Io[IpDatagrams], async: Async, support: StreamApp.IoSupport): Unit =
-    echo(udp.bind(address))
+    Scope(echo(udp.bind(address)))
 
   /** Echoes each packet on a Unix datagram socket to its sender. */
   def serve(address: UnixAddress)(using io: Io[UnixDatagrams], async: Async, support: StreamApp.IoSupport): Unit =
-    echo(unix.bindDatagram(address))
+    Scope(echo(unix.bindDatagram(address)))
 
   /** The server: each packet received goes back to whoever sent it, the next received once it has gone. */
-  private def echo[Address](binding: Resource[DatagramSocket[Address]])(using
+  private def echo[Address](socket: DatagramSocket[Address]^)(using
       async: Async,
       support: StreamApp.IoSupport
   ): Unit = {
     import support.console.printLine
-    binding.use { socket =>
-      val echoing = socket.receives
-        .evalMap { packet =>
-          val text = Text.decode(packet.bytes, StandardCharsets.UTF_8)
-          printLine(s"Received datagram of ${packet.bytes.size} bytes from ${packet.remote}: `$text`")
-          packet // back to its sender
-        }
-        .evalSink(socket.send(_))
-      (report(s"Datagram socket ${socket.address} is now waiting for messages.") ++ echoing).foreachDrop
-    }
+    val echoing = socket.receives
+      .evalMap { packet =>
+        val text = Text.decode(packet.bytes, StandardCharsets.UTF_8)
+        printLine(s"Received datagram of ${packet.bytes.size} bytes from ${packet.remote}: `$text`")
+        packet // back to its sender
+      }
+      .evalSink(socket.send(_))
+    (report(s"Datagram socket ${socket.address} is now waiting for messages.") ++ echoing).foreachDrop
   }
 }

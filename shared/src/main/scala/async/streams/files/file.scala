@@ -7,8 +7,7 @@ import gears.async.io.Slot
 import gears.async.streams.Buffers
 import gears.async.streams.ByteChunk
 import gears.async.streams.Chunk
-import gears.async.streams.Pipe
-import gears.async.streams.Resource
+import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 
@@ -48,7 +47,7 @@ trait RegularFile:
   }
 
   /** Writes a stream's chunks one after another, the first at `from`, and emits nothing. */
-  def writes(from: Long = 0): (chunks: Stream[Chunk[Byte]]^) ->{this} Stream[Nothing]^{chunks, this} = chunks =>
+  def writes(from: Long = 0)(chunks: Stream[Chunk[Byte]]^): Stream[Nothing]^{chunks, this} =
     Stream.evalSink {
       var offset = from
       for chunk <- chunks do
@@ -59,7 +58,7 @@ trait RegularFile:
 /** Regular files, at paths. */
 object file:
 
-  /** The file at `path`, opened for reading, or for writing with `write`, and closed when it is released. It is a file
+  /** The file at `path`, opened for reading, or for writing with `write`, and closed when the scope ends. It is a file
     * that exists: opening one for writing neither makes it nor empties it. `concurrency` reads and writes can be under
     * way at once, each with a buffer of `bufferSize` bytes for as long as it lasts; one made beyond that waits. The
     * buffers are the file's own, made as the platform makes them (`support.buffers`).
@@ -67,22 +66,20 @@ object file:
   def open(path: String, write: Boolean = false, bufferSize: Int = 8192, concurrency: Int = 4)(using
       io: Io[RegularFiles],
       support: StreamApp.IoSupport
-  ): Resource[RegularFile] = Resource:
-    val pool = Buffers(bufferSize, concurrency)(support.buffers.acquire()) // first, so that it is freed last
-    val handle = Resource
-      .bracket {
-        val slot = Slot[io.ops.File]()
-        io.perform(io.ops.open(path, write, slot))
-        slot.clear()
-      }(file => io.perform(io.ops.close(file)))
-      .acquire()
+  )(using s: Scope^, a: Async^): RegularFile^{s} = Scope.extend:
+    val pool = Buffers(bufferSize, concurrency)(support.buffers()) // first, so that it is freed last
+    val handle = Scope.bracket {
+      val slot = Slot[io.ops.File]()
+      io.perform(io.ops.open(path, write, slot))
+      slot.clear()
+    }(file => io.perform(io.ops.close(file)))
     val size = bufferSize
     new RegularFile:
       def bufferSize: Int = size
 
       def read(offset: Long, max: Int)(using Async^): Chunk[Byte] =
         require(offset >= 0 && max >= 0, s"An offset and a length are not negative: $offset, $max")
-        pool.borrowed.use { buf =>
+        pool.lend { buf =>
           var read: Chunk[Byte] = Chunk.empty
           var atEnd = false
           while !atEnd && read.size < max do
@@ -97,7 +94,7 @@ object file:
 
       def write(offset: Long, bytes: Chunk[Byte])(using Async^): Unit =
         require(offset >= 0, s"An offset is not negative: $offset")
-        pool.borrowed.use { buf =>
+        pool.lend { buf =>
           var at = offset
           var rest = bytes
           while rest.nonEmpty do

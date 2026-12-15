@@ -8,6 +8,8 @@ import java.util.concurrent.Flow
 import scala.collection.mutable.ArrayBuffer
 import scala.util.Success
 
+import language.experimental.captureChecking
+
 /** A stream's subscription, behind `Stream.toPublisher`: streams as publishers of the JDK's
   * `java.util.concurrent.Flow`, and those as streams (`Stream.fromPublisher`), which is what Reactive Streams
   * specifies, and how a stream meets the libraries that speak it.
@@ -16,7 +18,7 @@ import scala.util.Success
   * waits, where it emits, until it has been asked for the element. A publisher as a stream is asked for `buffer`
   * elements, and for as many again as the stream has taken, so no more than `buffer` are ever waiting.
   */
-private[streams] final class Subscribed[A](stream: Stream[A], subscriber: Flow.Subscriber[? >: A])
+private[streams] final class Subscribed[A](stream: Stream[A]^, subscriber: Flow.Subscriber[? >: A])
     extends Flow.Subscription:
   private var demand = 0L
   private var cancelled = false
@@ -36,7 +38,7 @@ private[streams] final class Subscribed[A](stream: Stream[A], subscriber: Flow.S
         synchronized { cancelled = true }
         throw e
 
-  private def awaitDemand()(using Async): Unit =
+  private def awaitDemand()(using Async^): Unit =
     var asked = false
     while !asked do
       var wait: Future.Promise[Unit] | Null = null

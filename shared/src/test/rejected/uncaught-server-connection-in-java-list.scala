@@ -3,9 +3,9 @@
 import language.experimental.captureChecking
 
 import gears.async.*
-import gears.async.streams.Stream
+import gears.async.streams.{Chunk, Scope, Stream}
 import gears.async.streams.net.{Connection, StreamServer}
 
-def serve(server: StreamServer)(using Async^): Unit =
+def serve(server: StreamServer^)(using Async^): Unit =
   val all = java.util.ArrayList[Connection]()
-  server.accepts.evalSink(_.use(c => { all.add(c); () })).foreachDrop
+  Stream(()).repeat.evalSink(_ => Scope { all.add(server.accept()); () }).foreachDrop

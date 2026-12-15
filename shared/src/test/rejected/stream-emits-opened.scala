@@ -1,10 +1,10 @@
 //> using scala 3.10.1
-// A resource made of others is returned from its use.
+// A scoped stream emits what it opened.
 import language.experimental.captureChecking
 
 import gears.async.*
 import gears.async.default.given
-import gears.async.streams.{Resource, Stream}
+import gears.async.streams.{Scope, Stream}
 
 class Connection:
   def read(): Int = 1
@@ -12,8 +12,8 @@ class Connection:
 class Server(val first: Connection^, val second: Connection^):
   def serve(): Int = first.read() + second.read()
 
+def open()(using s: Scope^, a: Async^): Connection^{s} = Scope.bracket(Connection())(_.close())
+
 def test(using Async^): Unit =
-  val conn = Resource.bracket(Connection())(_.close())
-  val server = Resource[Server](Server(conn.acquire(), conn.acquire()))
-  val s = server.use(s => s)
-  println(s.serve())
+  val all = Stream.scoped(Stream(open())).runToList
+  println(all.head.read())

@@ -8,11 +8,12 @@ import gears.async.io.IpSocketAddress
 import gears.async.streams.Alarm
 import gears.async.streams.Binary
 import gears.async.streams.Chunk
-import gears.async.streams.Resource
+import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.net.ConnectedDatagramSocket
 import gears.async.streams.net.Datagram
+import gears.async.streams.net.DatagramClient
 import gears.async.streams.net.DatagramSocket
 import gears.async.streams.net.udp
 
@@ -204,10 +205,16 @@ object GearsStreamQuicTimers {
     }
   }
 
-  private def client(connecting: Resource[ConnectedDatagramSocket[IpSocketAddress]]^, id: Long, packets: Int)(
+  private def client(
+      clients: DatagramClient[IpSocketAddress]^,
+      remote: IpSocketAddress,
+      id: Long,
+      packets: Int
+  )(
       interval: FiniteDuration
-  )(using io: Io[IpDatagrams]): Stream[Nothing]^{connecting} =
-    connecting.stream { socket =>
+  )(using io: Io[IpDatagrams]): Stream[Nothing]^{clients} =
+    Stream.scoped {
+      val socket = clients.connect(remote)
       val client = new Client(socket, id, packets, interval) // made for this socket: the run's own
       val hearing = socket.receives.map { ack =>
         check(GearsStreamQuicTimers.id(ack) == id, "an acknowledgement for another connection")
@@ -239,9 +246,11 @@ object GearsStreamQuicTimers {
     val start = System.nanoTime()
     val sent = AtomicLong(start)
     // A buffer to send from for each connection: their acknowledgements wait for the socket, not for a buffer.
-    udp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), maxPacketSize = 64, senders = connections).use { socket =>
-      udp.client(sockets = connections, maxPacketSize = 64).use { clients =>
-        val all = (1 to connections).map(c => client(clients.connect(socket.address), c.toLong, packets)(interval))
+    Scope {
+      val socket = udp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), maxPacketSize = 64, senders = connections)
+      Scope {
+        val clients = udp.client(sockets = connections, maxPacketSize = 64)
+        val all = (1 to connections).map(c => client(clients, socket.address, c.toLong, packets)(interval))
         val exchanging = Stream(all*).parJoin(connections) ++ Stream.evalSink(sent.set(System.nanoTime()))
         // The run is the server's, until it has closed as many connections as there are; the clients beside it.
         serve(socket, connections, counts).take(connections).concurrently(exchanging).foreachDrop

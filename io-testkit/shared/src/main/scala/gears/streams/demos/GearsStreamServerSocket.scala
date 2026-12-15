@@ -6,7 +6,7 @@ import gears.async.io.IpSocketAddress
 import gears.async.io.IpStreams
 import gears.async.io.UnixAddress
 import gears.async.io.UnixStreams
-import gears.async.streams.Resource
+import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.net.Connection
@@ -57,15 +57,13 @@ object GearsStreamServerSocket {
 
   /** Serves on an IP address. */
   def run(address: IpSocketAddress)(using io: Io[IpStreams], async: Async^, support: StreamApp.IoSupport): Unit =
-    run(tcp.bind(address, connections = 4))
+    Scope(run(tcp.bind(address, connections = 4)))
 
   /** Serves on a Unix socket path: the same server, bound another way. */
   def run(address: UnixAddress)(using io: Io[UnixStreams], async: Async^, support: StreamApp.IoSupport): Unit =
-    run(unix.bind(address, connections = 4))
+    Scope(run(unix.bind(address, connections = 4)))
 
-  private def run(binding: Resource[StreamServer]^)(using Async^, StreamApp.IoSupport): Unit =
-    binding.use { server =>
-      // Each connection as the stream that serves it: closed when that has ended.
-      server.accepts.map(_.stream(serve)).parJoin(server.connections).foreachDrop
-    }
+  private def run(server: StreamServer^)(using Async^, StreamApp.IoSupport): Unit =
+    // Each connection as the stream that serves it: closed when that has ended.
+    server.sessions(serve).parJoin(server.connections).foreachDrop
 }

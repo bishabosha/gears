@@ -6,6 +6,75 @@ it with an `Owned` for each accepted connection, which is gone here. `streams-re
 after it as it was written there. The sections from "The problem" on are the proposal and the first spike as they
 were written, on 3.9.0.
 
+## The eager scope, an experiment on `streams-scoped`
+
+**There is no `Resource`.** Nothing stands for a thing not yet opened. What opens takes the scope it opens in,
+implicitly, and returns the thing itself, open: `tcp.bind(address)(using s: Scope^, a: Async^): StreamServer^{s}`.
+`Scope { ... }` opens a scope, runs its body, and closes what was opened in it, the last first, as `use` did.
+
+| the plain model | here |
+| --- | --- |
+| `r.use(f)` | `Scope(f(open()))` |
+| `Resource { a.acquire(); b.acquire() }` | a method that opens both; `Scope.extend { ... }` to close what it had opened at once if it fails |
+| `r.stream(f)` | `Stream.scoped(f(open()))` |
+| `server.accept: Resource[Connection]` | `server.accept()`, in a scope |
+| `server.accepts.map(_.stream(serve))` | `server.sessions(serve)` |
+| `Resource.bracket`, `Resource.onRelease` | `Scope.bracket` |
+
+**What the checker holds to is the opener's own type.** In the plain model `use` lent its value (`f: (x: A^) => R`),
+so the value was tracked whoever made the resource, checked or not. Here nothing stands between the opener and its
+caller: a value is tracked only if the method that opened it says `^{s}`. So every opener has to be capture checked,
+and the whole of the streams package now is: every file of `gears.async.streams`, `files` and `net`.
+
+**A cleanup is always some value's.** There is no `onRelease`. `Scope.bracket(make)(close)` is the only way to have
+something done when a scope ends, and it gives the value back as the scope's (`A^{s}`). So a checked opener cannot
+leave the scope out of its result by forgetting to: what it returns is made of what `bracket` gave it. A server's
+queue of connections accepted and not yet taken is such a value, and the server made of it is the scope's because of
+it. What is not stopped is done on purpose: a cleanup attached to a value that is not the thing
+(`Scope.bracket(())(_ => c.close())`).
+
+**What checking the rest found.**
+
+- The platform's buffers are the scope's: `IoSupport.buffers()` gives `Int ->{s} ByteBuffer`, so a pool made of it is
+  `Buffers^{s}`, and a server, client or file made of the pool is the scope's for that reason too. A pool handed to
+  another method is `Buffers^`.
+- A datagram client's socket captures the client (`ConnectedDatagramSocket[A]^{s, this}`): it sends from the
+  client's buffers, and so may not outlive the client, whichever scope it was connected in. A stream client's
+  connection does not: it borrows its two buffers into its own scope and keeps nothing of the pool.
+- `Scope.extend` is typed by what its value captures besides its scope (`extend[A, C^]`): a socket made over a pool that is
+  the caller's captures the pool.
+- How a client's datagram sockets are made was a function to a context function, which is not supported when the
+  result depends on both (`(b: Buffers^, ...) -> (s: Scope^, a: Async^) ?-> X^{s, b}`). It is a trait with one method.
+- A release is kept as a pure function (`Releases`), and `bracket` is where it is trusted to be.
+- A stage is a method whose result names its input: `def writes(chunks: Stream[Chunk[Byte]]^): Stream[Nothing]^{chunks,
+  this}`, `Text.lines(texts)`, `Text.decoding(charset)(chunks)`. `through` takes it as it is (`.through(c.writes)`,
+  `.through(Text.decoding(UTF_8))`): the method becomes the function `through` wants. So no stage of the library has
+  its function type written out any more.
+- `Pipe` has a capture set for what the stage captures: `Pipe[-A, +B, C^]` is
+  `(upstream: Stream[A]^) ->{C} Stream[B]^{upstream, C}`, and it is the type of `through`'s argument. With the set as
+  a parameter the alias is usable from checked code, which the alias without one was not.
+
+**Checked by.** `StreamScopeBehavior` on what happens, and `shared/src/test/rejected`: three controls, twenty-seven
+rejected, the same three that leak and compile. New among the rejected: the scope itself returned from its body, a
+closure that opens in it later, a server returned from the scope it was bound in, an opener whose result leaves the
+scope out, and, now that they are tracked, a datagram socket, its stream of packets, a FIFO's end and a pool of
+buffers returned from their scope, and a client's socket kept beyond the client. Something opened in a scope that has
+ended, by code that is not checked, throws.
+
+**Trusted.** Three `unsafeAssumePure` in `Scope.scala`: the value of `Scope.extend`, and `bracket`'s value and close.
+
+**What it costs.**
+
+- A thing to be opened later, handed to another method, is a context function,
+  `(s: Scope^, a: Async^) ?=> Connection^{s}`: the resource again, without a name, and it cannot be given to an
+  overloaded method, which is typed before its argument is known to be one. The demos that took a `Resource` now take
+  the open thing, and their callers open the scope.
+- A method that opens several things and fails part way leaves the first open until the scope ends, unless it is
+  written with `Scope.extend`. A `Resource` block did that for every resource.
+- A server's loop has no stream of connections to map: it is `server.sessions(serve)`, or a stream of nothing
+  repeated, each of whose futures opens a scope and accepts in it.
+- `Stream.scoped`'s stream may capture the `Async` it was made with, which a resource's stream did not need.
+
 ## The plain model
 
 **A resource is never an element.** There is no `Stream.resource`, no `ScopedStream`, and no stage knows what an

@@ -4,7 +4,7 @@ package testkit
 import gears.async.Async
 import gears.async.Future
 import gears.async.streams.Chunk
-import gears.async.streams.Resource
+import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.Text
@@ -25,10 +25,8 @@ trait StreamFifoContract extends FileSystemFixture {
   private given StreamApp.IoSupport:
     object console extends Console:
       def printLine(msg: String)(using Async): Unit = ()
-    def buffers: Resource[Int => ByteBuffer] = Resource:
-      val arena = BufferArena.open()
-      Resource.onRelease(arena.close())
-      arena.allocate
+    def buffers()(using Scope, Async): Int => ByteBuffer =
+      Scope.bracket(BufferArena.open())(_.close()).allocate
 
   private def encoded(text: String): Chunk[Byte] = Text.encode(text, StandardCharsets.UTF_8)
   private def decoded(chunks: List[Chunk[Byte]]): String =
@@ -39,14 +37,15 @@ trait StreamFifoContract extends FileSystemFixture {
       running { io ?=>
         val path = dir.resolve("fifo")
         mkfifo(path)
-        fifo.reader(path.toString, bufferSize = 64)(using io).use { source =>
+        Scope {
+          val source = fifo.reader(path.toString, bufferSize = 64)(using io)
           // With no writer it is at its end, each time it is asked.
           assertEquals(source.reads.runToList, Nil)
           assertEquals(source.read(), None)
           def send(parts: String*)(using Async): Unit =
-            fifo
-              .writer(path.toString, bufferSize = 16)(using io)
-              .use(sink => Stream(parts.map(encoded)*).through(sink.writes).foreachDrop)
+            Scope:
+              val sink = fifo.writer(path.toString, bufferSize = 16)(using io)
+              Stream(parts.map(encoded)*).through(sink.writes).foreachDrop
           def hear()(using Async): String = withTimeout(Limit) {
             var heard = List.empty[Chunk[Byte]]
             // Nothing says a writer has come: looked for until one has, then read to its end.
@@ -74,9 +73,9 @@ trait StreamFifoContract extends FileSystemFixture {
         val path = dir.resolve("fifo")
         mkfifo(path)
         intercept[java.io.IOException] {
-          fifo
-            .writer(path.toString)(using io)
-            .use(sink => Stream(encoded("unheard")).through(sink.writes).foreachDrop)
+          Scope:
+            val sink = fifo.writer(path.toString)(using io)
+            Stream(encoded("unheard")).through(sink.writes).foreachDrop
         }
       }
     }

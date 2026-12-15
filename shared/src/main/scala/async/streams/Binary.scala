@@ -1,5 +1,7 @@
 package gears.async.streams
 
+import language.experimental.captureChecking
+
 /** Fixed-width binary values as chunks of bytes, big-endian. */
 object Binary:
 

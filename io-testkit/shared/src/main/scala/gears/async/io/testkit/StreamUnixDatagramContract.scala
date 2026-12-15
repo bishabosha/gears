@@ -4,7 +4,7 @@ package testkit
 import gears.async.Async
 import gears.async.Future
 import gears.async.streams.Chunk
-import gears.async.streams.Resource
+import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.Text
@@ -28,10 +28,8 @@ trait StreamUnixDatagramContract extends FileSystemFixture {
   private given StreamApp.IoSupport:
     object console extends Console:
       def printLine(msg: String)(using Async): Unit = ()
-    def buffers: Resource[Int => ByteBuffer] = Resource:
-      val arena = BufferArena.open()
-      Resource.onRelease(arena.close())
-      arena.allocate
+    def buffers()(using Scope, Async): Int => ByteBuffer =
+      Scope.bracket(BufferArena.open())(_.close()).allocate
 
   private def packet(text: String): Chunk[Byte] = Text.encode(text, StandardCharsets.UTF_8)
   private def message(bytes: Chunk[Byte]): String = Text.decode(bytes, StandardCharsets.UTF_8)
@@ -43,7 +41,8 @@ trait StreamUnixDatagramContract extends FileSystemFixture {
         val bound = Future.Promise[Unit]()
         val server = Future {
           try
-            unix.bindDatagram(address)(using io).use { socket =>
+            Scope {
+              val socket = unix.bindDatagram(address)(using io)
               assertEquals(socket.address, address)
               bound.complete(Success(()))
               socket.receives.through(socket.sends).foreachDrop
@@ -57,7 +56,8 @@ trait StreamUnixDatagramContract extends FileSystemFixture {
           bound.asFuture.await
           // One of its own, and two of a client's that has buffers for one at a time.
           val own = UnixAddress(dir.resolve("own.sock").toString)
-          val reply = unix.connectDatagram(address, own)(using io).use { socket =>
+          val reply = Scope {
+            val socket = unix.connectDatagram(address, own)(using io)
             assertEquals(socket.peer, address)
             assertEquals(socket.address, own)
             withTimeout(Limit) {
@@ -67,10 +67,12 @@ trait StreamUnixDatagramContract extends FileSystemFixture {
           }
           assertEquals(reply, "one of its own")
           assert(!HostFiles.exists(own.path), "the client's socket file outlived its socket")
-          unix.datagramClient(sockets = 1, maxPacketSize = 256)(using io).use { client =>
+          Scope {
+            val client = unix.datagramClient(sockets = 1, maxPacketSize = 256)(using io)
             for i <- 1 to 3 do
               val local = UnixAddress(dir.resolve(s"client$i.sock").toString)
-              val replies = client.connect(address, local).use { socket =>
+              val replies = Scope {
+                val socket = client.connect(address, local)
                 val sending = Stream(packet(s"a$i"), packet(s"b$i")).through(socket.sends)
                 socket.receives.take(2).map(message).concurrently(sending).timeout(Limit)(using io).runToList
               }

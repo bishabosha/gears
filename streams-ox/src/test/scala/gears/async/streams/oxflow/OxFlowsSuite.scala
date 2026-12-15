@@ -95,12 +95,9 @@ class OxFlowsSuite extends munit.FunSuite:
 
   test("one that is interrupted or cancelled stops the other, which is gone before it goes on") {
     val released = AtomicInteger()
-    val holding = gears.async.streams.Resource {
-      gears.async.streams.Resource.onRelease(released.incrementAndGet())
-      1
-    }
-    val held = Stream.withEmitter[Int] { emit =>
-      holding.use(x => for y <- Stream(x).repeat.evalMap { x => AsyncOperations.sleep(1.millis); x } do emit(y))
+    val held = Stream.scoped {
+      gears.async.streams.Scope.bracket(())(_ => released.incrementAndGet())
+      Stream(1).repeat.evalMap { x => AsyncOperations.sleep(1.millis); x }
     }
     val timed = ox.timeoutOption(100.millis)(held.toFlow(16).runDrain())
     assertEquals(timed, None)
