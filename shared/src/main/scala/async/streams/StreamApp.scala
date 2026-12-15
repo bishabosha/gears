@@ -3,6 +3,7 @@ package gears.async.streams
 import gears.async.Async
 
 import java.nio.ByteBuffer
+import java.nio.charset.Charset
 
 import language.experimental.captureChecking
 
@@ -19,3 +20,14 @@ object StreamApp:
     trait Console:
       self: console.type =>
       def printLine(msg: String)(using Async^): Unit
+
+      /** The program's standard input, its bytes as they are read, a read at a time, until its end: the lines of it are
+        * `input.through(Text.decoding(charset)).through(Text.lines)`. There is one input, and what one reader of this
+        * takes no other is given. A program that has no input, as a test has none, gives a stream that is empty.
+        */
+      def input: Stream[Chunk[Byte]]^
+
+      /** What the text of the input is in, as the platform says: by the locale the program was started in, where it has
+        * one.
+        */
+      def charset: Charset
