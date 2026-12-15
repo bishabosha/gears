@@ -41,13 +41,24 @@ final class Http1(connection: Connection, maxHead: Int = 64 * 1024):
   private var until = 0
   // The body being read, if one is, until it is at its end.
   private var reading: Body | Null = null
+  private var received = 0L
+  private var ended = false
+
+  /** How many bytes the connection has been read for, so far. */
+  private[http] def bytesReceived: Long = received
+
+  /** Whether the connection was read to its end: nothing more is to be had of it. */
+  private[http] def connectionEnded: Boolean = ended
 
   /** Reads more from the connection, after what is held: whether there was more. */
   private def fill()(using Async): Boolean =
     val chunk = connection.readOrNull()
-    if chunk == null then false
+    if chunk == null then
+      ended = true
+      false
     else
       val size = chunk.size
+      received += size
       if from == until then
         from = 0
         until = 0
@@ -159,7 +170,9 @@ final class Http1(connection: Connection, maxHead: Int = 64 * 1024):
       reading = null
 
   /** Whether a body is still being read: one that was not read to its end. */
-  def bodyUnread: Boolean = reading != null
+  def bodyUnread: Boolean =
+    val body = reading
+    body != null && !body.atEnd
 
   /** Up to `most` bytes of what is next: from what is held, and else from the connection. `null` at its end. */
   private def some(most: Long)(using Async): Chunk[Byte] | Null =
@@ -170,11 +183,14 @@ final class Http1(connection: Connection, maxHead: Int = 64 * 1024):
       from += count
       ByteChunk.wrap(bytes)
 
-  private sealed trait Body extends ByteSource
+  private sealed trait Body extends ByteSource:
+    /** Whether all of it has been taken, though its end may not have been read yet. */
+    def atEnd: Boolean = false
 
   /** A body of a length that its head said. */
   private final class FixedBody(length: Long) extends Body:
     private var left = length
+    override def atEnd: Boolean = left == 0
     def readOrNull()(using Async): Chunk[Byte] | Null =
       if left == 0 then
         if reading eq this then reading = null

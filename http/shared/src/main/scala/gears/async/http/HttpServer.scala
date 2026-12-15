@@ -3,7 +3,6 @@ package gears.async.http
 import gears.async.Async
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
-import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
 import gears.async.streams.net.StreamServer
