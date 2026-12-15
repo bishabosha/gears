@@ -251,14 +251,19 @@ trait WorkOffThread extends AbstractTimerHeapOp, TimeoutOnWake {
         interruptWork()
   }
 
-  /** Like `performOffThread`, for a performer running on a thread that may safely block (such as a virtual thread):
-    * executes `work` directly on the caller's thread without thread handoff. Cancellation or timeout still settles the
-    * operation immediately and interrupts `interruptible` work, but the caller cannot return until `work` returns.
-    * Operations with `waits == false` therefore fall back to `performOffThread` so they can return immediately without
-    * waiting for `work`. `worker` fires any configured deadline.
+  /** As `performOffThread`, for a performer whose own thread may block, as a virtual thread may: the work is done here
+    * and now, with no thread to hand it to and none to be woken by. A cancel or the time limit still settles the op at
+    * once, but the performer, being the one at work, returns only once the work has. So an op that does not wait for
+    * its work (`waits`) is handed to the pool all the same, since here it could not leave it behind. `worker` fires the
+    * op's time limit.
+    *
+    * Work that is `interruptible` is handed to the pool too. An interrupt does not wake a virtual thread that waits in
+    * a call the JDK cannot unmount it from, a read of a file or a pipe among them: the thread sees the interrupt only
+    * once the call has returned by itself. A thread of the pool is a platform thread, which an interrupt does wake
+    * there, as blocking code that is written to be interrupted expects.
     */
   final def performOnCaller(worker: Worker & Source)(using async: Async): Unit =
-    if !waits then performOffThread(worker)
+    if !waits || interruptible then performOffThread(worker)
     else
       val owner = worker.handleOwner
       val on = worksOn
