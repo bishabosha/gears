@@ -23,6 +23,8 @@ class Http1Suite extends munit.FunSuite:
         ByteChunk.wrap(part)
     def write(bytes: Chunk[Byte])(using Async): Unit = out.write(bytes.toArray)
     def endOfOutput()(using Async): Unit = ()
+    def abandon(): Unit = ()
+    def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = ()
     def written: String = new String(out.toByteArray, ISO_8859_1)
 
   private def whole(text: String): Wire = new Wire(Seq(text.getBytes(ISO_8859_1)))

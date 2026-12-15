@@ -372,6 +372,10 @@ private final class NodeSecured(
     socket.end()
     while !finished && failure == null do pump()
 
+  def abandon(): Unit = under.abandon()
+
+  def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = under.readWithin(limit)
+
   def endOfOutput()(using Async): Unit =
     val turn = writing.acquire()
     try

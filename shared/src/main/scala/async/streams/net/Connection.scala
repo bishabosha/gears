@@ -28,6 +28,21 @@ trait Connection extends ByteSource with ByteSink:
     */
   def endOfOutput()(using Async^): Unit
 
+  /** Gives the connection up: when its scope ends it is closed at once, and not as one whose peer is still to be told
+    * its end and heard to its own, which is how it is closed otherwise, and takes as long as the peer does, up to a
+    * limit. For a connection whose peer is no longer of interest: one that is left in the middle of what it sends, or
+    * that has not answered in time. What was written and has not reached the peer may never do so, and a peer that is
+    * still sending is told so by a reset. The connection can be read and written until its scope ends, as before.
+    */
+  def abandon(): Unit
+
+  /** Gives each read of the connection from here on `limit` to have something in, or no limit, with `null`, which is
+    * how a connection begins: a read that has nothing by then fails with a `TimeoutException`, having read nothing, and
+    * the connection is as it was. For a peer that is waited on only so long: a server for its answer, by a client. It
+    * is the read's own time, of the backend's, and costs nothing while reads have something.
+    */
+  def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit
+
 object Connection:
 
   /** A connection over the socket `open` opens, closed gracefully when the scope ends, reading into and writing from
@@ -38,12 +53,19 @@ object Connection:
   )(buffers: Buffers^)(open: => io.ops.Connection)(using s: Scope^, a: Async^): Connection^{s} =
     Scope.extend:
       // The socket first, so that it is closed whatever becomes of the rest, and after the buffers are given back.
-      over(buffers, Scope.bracket(open)(closeGracefully(_)))
+      val abandoned = java.util.concurrent.atomic.AtomicBoolean(false)
+      val sock = Scope.bracket(open) { sock =>
+        if abandoned.get() then io.perform(io.ops.close(sock)) else closeGracefully(sock)
+      }
+      over(buffers, sock, () => abandoned.set(true))
 
   /** A connection over `sock`, which is the caller's to close, after this scope's buffers are given back. */
   private def over(using
       io: Io[StreamSockets]
-  )(buffers: Buffers^, sock: io.ops.Connection^)(using o: Scope^, a: Async^): Connection^{o, sock} =
+  )(buffers: Buffers^, sock: io.ops.Connection^, abandoning: () -> Unit)(using
+      o: Scope^,
+      a: Async^
+  ): Connection^{o, sock} =
     // Two buffers for as long as the connection is open, one for each direction: an op is of one buffer, and each
     // direction has one op.
     val rbuf = buffers.borrow()
@@ -56,6 +78,8 @@ object Connection:
       override private[async] def readBuffer(f: ByteBuffer^ => Unit)(using Async^): Boolean = reader.readBuffer(f)
       override private[async] def writeBuffer(src: ByteBuffer^)(using Async^): Unit = writer.writeBuffer(src)
       def endOfOutput()(using Async^): Unit = writer.once(io.perform(io.ops.shutdownOutput(sock)))
+      def abandon(): Unit = abandoning()
+      def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = reader.within(limit)
     }
 
   /** How long a graceful close waits for the peer's end, by default. */

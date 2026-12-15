@@ -5,6 +5,7 @@ import gears.async.Async
 import gears.async.Future
 import gears.async.streams.Chunk
 import gears.async.streams.Scope
+import gears.async.streams.Shutdown
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.net.Connection
@@ -585,6 +586,173 @@ trait StreamServerContract extends ContractSuite {
         assertEquals(readFrame(io, client), "after")
         close(io, client)
         serving.await
+      }
+    }
+  }
+
+  /** A server of `handler` that goes on until `shutdown` is asked for, and for `grace` after: for `body`, which is
+    * given its address and the future it runs in.
+    */
+  private def stopping[T](io: Io[backend.Interface], shutdown: Shutdown, grace: FiniteDuration)(
+      handler: Connection => Stream[Nothing]
+  )(body: (IpSocketAddress, Future[Unit]) => T)(using Async.Spawn): T = {
+    val bound = Future.Promise[IpSocketAddress]()
+    val server = Future {
+      try
+        Scope {
+          val server = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), 8)(using io)
+          bound.complete(Success(server.address.asInstanceOf[IpSocketAddress]))
+          server.sessions(handler, shutdown).parJoin(4).until(shutdown, grace)(using io).foreachDrop
+        }
+      catch
+        case e: Throwable =>
+          bound.complete(Failure(e))
+          throw e
+    }
+    try body(bound.asFuture.await, server)
+    finally {
+      server.cancel()
+      server.awaitResult
+    }
+  }
+
+  test("a server asked to stop accepts no more, serves those it has to their end, and then ends") {
+    running { io ?=>
+      val shutdown = Shutdown()
+      stopping(io, shutdown, grace = 20.seconds)(echo) { (address, server) =>
+        val clients = List.fill(2)(connect(io, address))
+        for client <- clients do {
+          writeAll(io, client, frames("before"))
+          assertEquals(readFrame(io, client), "before")
+        }
+        val began = System.nanoTime()
+        shutdown.request()
+        settle(io)
+        // Those it has are served as before, while one that comes now is not: it waits with the system, unanswered.
+        val late = connect(io, address)
+        writeAll(io, late, frames("too late"))
+        for client <- clients do {
+          writeAll(io, client, frames("after"))
+          assertEquals(readFrame(io, client), "after")
+        }
+        assertEquals(next(io, late, 200.millis), "open")
+        assert(server.poll().isEmpty, "the server ended while it had clients")
+        // When the last of them has ended, so has the server, long before its time is out.
+        for client <- clients do {
+          io.perform(io.ops.shutdownOutput(client))
+          assertEquals(next(io, client), "end")
+          close(io, client)
+        }
+        val ended = server.awaitResult
+        assert(ended.isSuccess, s"the server ended with $ended")
+        assert((System.nanoTime() - began).nanos < 10.seconds, "the server waited its time out")
+        // And what came too late finds the listener gone.
+        assert(Set("end", "reset")(next(io, late)), "the late client was left open")
+        close(io, late)
+      }
+    }
+  }
+
+  test("a server asked to stop, whose clients do not end in the time it gives them, stops them there") {
+    running { io ?=>
+      val shutdown = Shutdown()
+      stopping(io, shutdown, grace = 300.millis)(echo) { (address, server) =>
+        val client = connect(io, address)
+        writeAll(io, client, frames("staying"))
+        assertEquals(readFrame(io, client), "staying")
+        val began = System.nanoTime()
+        shutdown.request()
+        assertEquals(next(io, client, 150.millis), "open") // within its time
+        // What the client sees when its time is out; it then ends too, so the close need not wait for it.
+        val seen = next(io, client)
+        io.perform(io.ops.shutdownOutput(client))
+        assertEquals(seen, "end")
+        val ended = server.awaitResult
+        assert(ended.isSuccess, s"the server ended with $ended")
+        val took = (System.nanoTime() - began).nanos
+        assert(took >= 280.millis && took < 3.seconds, s"it stopped after ${took.toMillis} ms")
+        close(io, client)
+      }
+    }
+  }
+
+  test("a wait is given up when a stop is asked for, and what was not waiting is not") {
+    running { io ?=>
+      val shutdown = Shutdown()
+      val done = shutdown.interrupts(1 + 1)
+      assertEquals(done, Some(2))
+      val failed = scala.util.Try(shutdown.interrupts[Int](throw new IllegalStateException("its own")))
+      assert(failed.failed.toOption.exists(_.isInstanceOf[IllegalStateException]), s"$failed")
+      val released = AtomicInteger(0)
+      val waiting = Future {
+        shutdown.interrupts {
+          try Future.Promise[Unit]().asFuture.await
+          finally released.incrementAndGet()
+        }
+      }
+      val counting = Future(Stream.ticks(10.millis)(using io).until(shutdown).runToList.size)
+      io.sleep(100)
+      assert(waiting.poll().isEmpty && !shutdown.requested)
+      shutdown.request()
+      shutdown.request() // as often as it likes
+      val gaveUp = waiting.await
+      assertEquals((gaveUp, released.get()), (None, 1))
+      val counted = counting.await
+      assert(counted >= 2, s"$counted ticks before the stop")
+      // And once it is asked for nothing is begun.
+      val after = shutdown.interrupts(released.incrementAndGet())
+      assertEquals((after, released.get()), (None, 1))
+      val none = Stream(1, 2, 3).until(shutdown).runToList
+      assertEquals(none, Nil)
+      shutdown.join()
+    }
+  }
+
+  test("a connection that is given up is closed at once, without waiting for its peer to end") {
+    running { io ?=>
+      def dropped(client: Connection): Stream[Nothing] = Stream.evalSink(client.abandon())
+      serving(io)(dropped) { (address, _) =>
+        val client = connect(io, address)
+        val began = System.nanoTime()
+        // The client never ends its output, which a close that is not given up would wait for.
+        val seen = next(io, client)
+        assert(Set("end", "reset")(seen), seen)
+        assert((System.nanoTime() - began).nanos < 1.second, "the close waited for the client")
+        close(io, client)
+      }
+    }
+  }
+
+  test("a stream that has nothing for too long fails, and one that keeps having something does not") {
+    running { io ?=>
+      given Io[backend.Interface] = io
+      def impatient(client: Connection): Stream[Nothing] =
+        client.reads
+          .idleTimeout(300.millis)
+          .through(StreamFrames.decode())
+          .through(StreamFrames.encode)
+          .through(client.writes)
+          .handleErrorWith {
+            case _: TimeoutException =>
+              client.abandon()
+              Stream.empty
+            case _: IOException => Stream.empty
+            case e              => throw e
+          }
+      serving(io)(impatient) { (address, _) =>
+        val client = connect(io, address)
+        // For longer than the limit in all, and never as long between two.
+        for i <- 1 to 8 do {
+          writeAll(io, client, frames(s"frame $i"))
+          assertEquals(readFrame(io, client), s"frame $i")
+          io.sleep(100)
+        }
+        val began = System.nanoTime()
+        val seen = next(io, client)
+        val took = (System.nanoTime() - began).nanos
+        assert(Set("end", "reset")(seen), seen)
+        assert(took >= 150.millis && took < 2.seconds, s"closed after ${took.toMillis} ms of nothing")
+        close(io, client)
       }
     }
   }
