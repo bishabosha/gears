@@ -1,0 +1,93 @@
+package gears.async.http
+
+import gears.async.Async
+import gears.async.streams.ByteSource
+import gears.async.streams.Chunk
+import gears.async.streams.Stream
+
+import scala.util.Try
+
+/** A request, whatever version of HTTP carries it: its method, the scheme and the authority it is sent to (`https`, and
+  * `example.org:8443`), what it asks for there (a path, and a query if it has one), and its headers, which say nothing
+  * of how the body is framed, nor of the connection, nor name the host again: those are for whoever speaks the version
+  * of HTTP to write.
+  *
+  * Its body is a `ByteSource` where it has been received, to be read to its end or as much of it as is wanted, and an
+  * `HttpBody` where it is to be sent.
+  */
+final case class HttpRequest[+B](
+    method: String,
+    scheme: String,
+    authority: String,
+    target: String,
+    headers: Seq[Header],
+    body: B
+):
+  def header(name: String): Option[String] = Http1.header(headers, name)
+
+/** A response: its status and its headers, as a request's are, and its body, as a request's is. */
+final case class HttpResponse[+B](status: Int, headers: Seq[Header], body: B):
+  def header(name: String): Option[String] = Http1.header(headers, name)
+
+object HttpResponse:
+  /** A response of `status` with no body. */
+  def apply(status: Int): HttpResponse[HttpBody] = HttpResponse(status, Nil, HttpBody.Empty)
+
+/** What a server makes of a request. It runs as gears code does, and may suspend. */
+type HttpHandler = HttpRequest[ByteSource] => Async ?=> HttpResponse[HttpBody]
+
+/** The body of a message that is to be written. */
+enum HttpBody:
+  case Empty
+
+  /** These bytes. */
+  case Bytes(bytes: Array[Byte])
+
+  /** What is read from `source`, to its end: of `size` bytes, if that is known. */
+  case Source(source: ByteSource, size: Option[Long] = None)
+
+  /** What `stream` emits, to its end: of `size` bytes, if that is known. */
+  case Streamed(stream: Stream[Chunk[Byte]], size: Option[Long] = None)
+
+  /** `body`, with `after` told how writing it went, once it is written or has failed. */
+  case Listened(body: HttpBody, after: Try[Unit] => Async ?=> Unit)
+
+  /** How many bytes it is of, where that is known before it is written. */
+  def length: Option[Long] = this match
+    case Empty             => Some(0L)
+    case Bytes(bytes)      => Some(bytes.length.toLong)
+    case Source(_, size)   => size
+    case Streamed(_, size) => size
+    case Listened(body, _) => body.length
+
+  /** Tells those that listen for it how the writing went. */
+  private[http] def written(result: Try[Unit])(using Async): Unit = this match
+    case Listened(body, after) =>
+      body.written(result)
+      after(result)
+    case _ => ()
+
+  /** Writes it to `sink`, and ends that. */
+  private[http] def writeTo(sink: Http1#BodySink)(using Async): Unit =
+    def write(body: HttpBody): Unit = body match
+      case Empty             => ()
+      case Bytes(bytes)      => sink.write(gears.async.streams.ByteChunk.wrap(bytes))
+      case Source(source, _) =>
+        var bytes = source.readOrNull()
+        while bytes != null do
+          sink.write(bytes)
+          bytes = source.readOrNull()
+      case Streamed(stream, _) => stream.evalSink(sink.write).foreachDrop
+      case Listened(body, _)   => write(body)
+    try
+      write(this)
+      sink.end()
+    catch
+      case e: Throwable =>
+        written(scala.util.Failure(e))
+        throw e
+    written(scala.util.Success(()))
+
+object HttpBody:
+  /** A body that is `text`, as UTF-8. */
+  def text(text: String): HttpBody = Bytes(text.getBytes("UTF-8"))
