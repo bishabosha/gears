@@ -240,6 +240,19 @@ final class Http1(connection: Connection, maxHead: Int = 64 * 1024):
       text.append(header.name).append(": ").append(header.value).append("\r\n")
     text.append("\r\n")
 
+  /** The connection, for another protocol to be spoken over it once HTTP has agreed to: what it reads begins with
+    * whatever was read from the connection after the last head and not taken. Nothing more is to be asked of this.
+    */
+  private[http] def upgraded(): Connection = new Connection:
+    def readOrNull()(using Async): Chunk[Byte] | Null =
+      if from < until then
+        val kept = java.util.Arrays.copyOfRange(held, from, until)
+        from = until
+        ByteChunk.wrap(kept)
+      else connection.readOrNull()
+    def write(bytes: Chunk[Byte])(using Async): Unit = connection.write(bytes)
+    def endOfOutput()(using Async): Unit = connection.endOfOutput()
+
   /** Writes the head of a request. */
   def writeRequestHead(head: RequestHead)(using Async): Unit =
     if head.target.isEmpty || head.target.exists(c => c <= ' ' || c == 127) then

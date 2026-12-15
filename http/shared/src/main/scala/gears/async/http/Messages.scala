@@ -4,6 +4,7 @@ import gears.async.Async
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
 import gears.async.streams.Stream
+import gears.async.streams.net.Connection
 
 import scala.util.Try
 
@@ -52,6 +53,13 @@ enum HttpBody:
   /** `body`, with `after` told how writing it went, once it is written or has failed. */
   case Listened(body: HttpBody, after: Try[Unit] => Async ?=> Unit)
 
+  /** No body, but the connection itself, for another protocol to be spoken over it: the body of a response that agrees
+    * to a request to change protocol (101). Once the head of the response is written, `run` is given the connection,
+    * with whatever the client had sent after its request, and the connection is ended when it returns. Only HTTP/1.1
+    * has such a response.
+    */
+  case Upgrade(run: Connection => Async ?=> Unit)
+
   /** How many bytes it is of, where that is known before it is written. */
   def length: Option[Long] = this match
     case Empty             => Some(0L)
@@ -59,6 +67,7 @@ enum HttpBody:
     case Source(_, size)   => size
     case Streamed(_, size) => size
     case Listened(body, _) => body.length
+    case Upgrade(_)        => None
 
   /** Tells those that listen for it how the writing went. */
   private[http] def written(result: Try[Unit])(using Async): Unit = this match
@@ -79,6 +88,7 @@ enum HttpBody:
           bytes = source.readOrNull()
       case Streamed(stream, _) => stream.evalSink(sink.write).foreachDrop
       case Listened(body, _)   => write(body)
+      case Upgrade(_)          => throw new IllegalStateException("A change of protocol is not a body to be written")
     try
       write(this)
       sink.end()

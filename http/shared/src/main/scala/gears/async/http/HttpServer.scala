@@ -100,6 +100,17 @@ object HttpServer:
       Async
   ): Boolean =
     val code = response.status
+    response.body match
+      case HttpBody.Upgrade(run) if code == 101 =>
+        // The connection is the other protocol's from here: its head says so, and nothing of HTTP follows it.
+        val headers = response.headers.filterNot(header => Own.exists(header.name.equalsIgnoreCase)) :+
+          Header("Connection", "Upgrade")
+        http.writeResponseHead(ResponseHead(101, headers))
+        run(http.upgraded())
+        return false
+      case HttpBody.Upgrade(_) =>
+        throw new IllegalStateException(s"A change of protocol is agreed to with 101, and not $code")
+      case _ => ()
     val bodiless = method == "HEAD" || code < 200 || code == 204 || code == 304
     val length = response.body.length
     // Without a length a body is in chunks, which HTTP/1.0 does not have: there it ends with the connection.

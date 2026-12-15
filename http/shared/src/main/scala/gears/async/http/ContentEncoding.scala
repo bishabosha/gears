@@ -128,6 +128,7 @@ object ContentEncoding:
     case HttpBody.Source(source, _)   => source.reads
     case HttpBody.Streamed(stream, _) => stream
     case HttpBody.Listened(body, _)   => stream(body)
+    case HttpBody.Upgrade(_)          => Stream()
 
   private def encoded(coding: String, body: HttpBody)(using Async): HttpBody = body match
     case HttpBody.Bytes(bytes)          => HttpBody.Bytes(encode(coding, bytes))

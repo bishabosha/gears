@@ -27,6 +27,32 @@ final class HttpClient private (tls: TlsClient, compressed: Boolean)(using
     support: StreamApp.IoSupport
 ):
 
+  /** A connection to where `request` is to be sent, secured if its scheme is `https`. */
+  private def connect(request: HttpRequest[?])(using Scope, Async): Connection =
+    val secure = request.scheme.toLowerCase match
+      case "https" => true
+      case "http"  => false
+      case other   => throw new IllegalArgumentException(s"Not a scheme that is spoken: `$other`")
+    val (host, port) = HttpClient.hostAndPort(request.authority, if secure then 443 else 80)
+    if secure then tls.connect(host, port) else tcp.connect(host, port)
+
+  /** Sends `request`, which has no body and asks for the connection to be given over to `protocol`, and gives the head
+    * of what the server answers, and the connection, which is the other protocol's if the answer is 101: with whatever
+    * the server sent after its head. The connection is closed when the scope ends.
+    */
+  private[http] def upgrade(request: HttpRequest[?], protocol: String)(using Scope, Async): (ResponseHead, Connection) =
+    Scope.extend:
+      val http = new Http1(connect(request))
+      val headers = Seq(Header("Host", request.authority)) ++
+        request.headers.filterNot(header => HttpServer.Own.exists(header.name.equalsIgnoreCase)) ++
+        Seq(Header("Connection", "Upgrade"), Header("Upgrade", protocol))
+      http.writeRequestHead(
+        RequestHead(request.method, if request.target.isEmpty then "/" else request.target, headers)
+      )
+      var head = http.readResponseHead()
+      while head.status == 100 do head = http.readResponseHead()
+      (head, http.upgraded())
+
   /** Sends `request` to its authority, over a connection that is secured if its scheme is `https`, and gives its
     * response, whose body is read within the scope: the connection is closed when the scope ends, and at once if the
     * request fails.
@@ -35,12 +61,7 @@ final class HttpClient private (tls: TlsClient, compressed: Boolean)(using
     * asked for compressed, and its body is given as it was before it was compressed.
     */
   def send(request: HttpRequest[HttpBody])(using Scope, Async): HttpResponse[ByteSource] = Scope.extend:
-    val secure = request.scheme.toLowerCase match
-      case "https" => true
-      case "http"  => false
-      case other   => throw new IllegalArgumentException(s"Not a scheme that is spoken: `$other`")
-    val (host, port) = HttpClient.hostAndPort(request.authority, if secure then 443 else 80)
-    val connection = if secure then tls.connect(host, port) else tcp.connect(host, port)
+    val connection = connect(request)
     if !compressed || request.header("Accept-Encoding").nonEmpty then
       HttpClient.exchange(new Http1(connection), request)
     else
