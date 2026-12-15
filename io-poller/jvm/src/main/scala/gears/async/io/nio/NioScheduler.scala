@@ -56,8 +56,9 @@ abstract class NioScheduler(
 
   override def makeWorker(id: Int, owner: HandleOwner): NioWorker = new NioWorker(id, owner)
 
-  /** Whether the futures run on threads of their own, not the workers': then an op's work that blocks is done by the
-    * future itself, and a timer already due is a yield.
+  /** Whether the futures run on threads of their own, not the workers': then a file's calls are made by the future
+    * itself, and a timer already due is a yield. Blocking code is not run there: it is interrupted when its op is
+    * cancelled, which a virtual thread that waits in a read does not notice (see `WorkOffThread.performOnCaller`).
     */
   protected def futuresOnOwnThreads: Boolean = false
 
