@@ -22,11 +22,17 @@ import gears.async.tls.TlsContext
   * }}}
   * Each request is sent over a connection of its own, speaking HTTP/1.1.
   */
-final class HttpClient private (tls: TlsClient)(using io: Io[IpStreams & Resolving], support: StreamApp.IoSupport):
+final class HttpClient private (tls: TlsClient, compressed: Boolean)(using
+    io: Io[IpStreams & Resolving],
+    support: StreamApp.IoSupport
+):
 
   /** Sends `request` to its authority, over a connection that is secured if its scheme is `https`, and gives its
     * response, whose body is read within the scope: the connection is closed when the scope ends, and at once if the
     * request fails.
+    *
+    * Unless the client was made not to, or the request says itself what it accepts (`Accept-Encoding`), the response is
+    * asked for compressed, and its body is given as it was before it was compressed.
     */
   def send(request: HttpRequest[HttpBody])(using Scope, Async): HttpResponse[ByteSource] = Scope.extend:
     val secure = request.scheme.toLowerCase match
@@ -35,18 +41,28 @@ final class HttpClient private (tls: TlsClient)(using io: Io[IpStreams & Resolvi
       case other   => throw new IllegalArgumentException(s"Not a scheme that is spoken: `$other`")
     val (host, port) = HttpClient.hostAndPort(request.authority, if secure then 443 else 80)
     val connection = if secure then tls.connect(host, port) else tcp.connect(host, port)
-    HttpClient.exchange(new Http1(connection), request)
+    if !compressed || request.header("Accept-Encoding").nonEmpty then
+      HttpClient.exchange(new Http1(connection), request)
+    else
+      val asking = request.copy(headers = request.headers :+ Header("Accept-Encoding", "gzip, deflate"))
+      val response = HttpClient.exchange(new Http1(connection), asking)
+      response.header("Content-Encoding").map(_.trim).filter(ContentEncoding.known) match
+        case None    => response
+        case Some(_) =>
+          val body = Scope.bracket(ContentEncoding.decode(response.body))(_.close())
+          response.copy(headers = response.headers.filterNot(_.name.equalsIgnoreCase("Content-Encoding")), body = body)
 
 object HttpClient:
 
   /** A client whose secured connections are set up with `context`, by default the platform's own: for as long as the
-    * scope it is made in.
+    * scope it is made in. With `compressed`, which it is unless told, it asks for responses compressed and reads them
+    * (see `send`).
     */
-  def apply(context: TlsContext = TlsContext.system)(using
+  def apply(context: TlsContext = TlsContext.system, compressed: Boolean = true)(using
       io: Io[IpStreams & Resolving],
       support: StreamApp.IoSupport
   )(using Scope, Async): HttpClient =
-    new HttpClient(Tls.client(context))
+    new HttpClient(Tls.client(context), compressed)
 
   /** The host and the port of `authority`: `fallback`, where it names none. An IPv6 address is in brackets. */
   private[http] def hostAndPort(authority: String, fallback: Int): (String, Int) =

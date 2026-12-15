@@ -39,9 +39,10 @@ import sttp.monad.MonadError
   *   val backend = GearsBackend()
   *   val response = basicRequest.get(uri"https://example.org").send(backend)
   * }}}
-  * It makes requests and responses of `gears.async.http` out of sttp's, and nothing else. A response is asked for as it
-  * is, and not compressed, as nothing here would decompress it. Bodies of files and of several parts are not sent yet,
-  * nor is a response's stream handed out to be read after `send` has returned (`asStreamUnsafe`).
+  * It makes requests and responses of `gears.async.http` out of sttp's, and nothing else. What a request says it
+  * accepts compressed is left out, and left to the client under it, which asks for the response compressed and gives
+  * its body as it was before (`HttpClient.send`). Bodies of files and of several parts are not sent yet, nor is a
+  * response's stream handed out to be read after `send` has returned (`asStreamUnsafe`).
   */
 final class GearsBackend private (client: HttpClient) extends StreamBackend[Direct, GearsStreams]:
 

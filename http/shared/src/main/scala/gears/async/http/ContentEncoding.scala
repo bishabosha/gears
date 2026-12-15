@@ -1,0 +1,178 @@
+package gears.async.http
+
+import gears.async.Async
+import gears.async.streams.ByteChunk
+import gears.async.streams.ByteSource
+import gears.async.streams.Chunk
+import gears.async.streams.Stream
+
+import java.io.ByteArrayOutputStream
+import scala.util.Try
+
+/** Bodies that are compressed on their way (`Content-Encoding`): `gzip`, and `deflate`, with the platform's own zlib.
+  *
+  * A client asks for them and reads them without being told to (`HttpClient`). A server compresses what it answers
+  * where it is given leave to, by wrapping its handler:
+  * {{{
+  * HttpServer.serve(listener, ContentEncoding.handler(handler))
+  * }}}
+  * What is written is flushed a piece at a time, so a body that is sent as it is made, as events are, arrives as it is
+  * made.
+  */
+object ContentEncoding:
+  val Gzip = "gzip"
+  val Deflate = "deflate"
+
+  /** Whether `coding` is one that is read and written here: `x-gzip` is an old name of `gzip`. */
+  def known(coding: String): Boolean = named(coding) != null
+
+  private def named(coding: String): String | Null = coding.trim.toLowerCase match
+    case "gzip" | "x-gzip" => Gzip
+    case "deflate"         => Deflate
+    case _                 => null
+
+  private def unknown(coding: String): Nothing =
+    throw new IllegalArgumentException(s"Not a way a body is compressed here: `$coding`")
+
+  /** `bytes` compressed as `coding`, a piece to each that has something to say: what was written so far can be read
+    * from what was emitted so far.
+    */
+  def encode(coding: String)(bytes: Stream[Chunk[Byte]]): Stream[Chunk[Byte]] =
+    val name = named(coding)
+    if name == null then unknown(coding)
+    Stream.withEmitter[Chunk[Byte]] { emit =>
+      val coder = Zlib.compressor(gzip = name == Gzip)
+      try
+        for chunk <- bytes do
+          val out = coder(chunk.toArray)
+          if out.nonEmpty then emit(ByteChunk.wrap(out))
+        val last = coder.end()
+        if last.nonEmpty then emit(ByteChunk.wrap(last))
+      finally coder.close()
+    }
+
+  /** `bytes` compressed as `coding`, in one piece. */
+  def encode(coding: String, bytes: Array[Byte])(using Async): Array[Byte] =
+    val name = named(coding)
+    if name == null then unknown(coding)
+    val coder = Zlib.compressor(gzip = name == Gzip)
+    try
+      val out = new ByteArrayOutputStream
+      out.write(coder(bytes))
+      out.write(coder.end())
+      out.toByteArray
+    finally coder.close()
+
+  /** What a source of compressed bytes is of, read as it is read. It holds memory of the platform's until it has been
+    * read to its end, or is closed.
+    */
+  final class Decoded private[ContentEncoding] (source: ByteSource) extends ByteSource:
+    private val coder = Zlib.decompressor()
+    private var ended = false
+
+    def readOrNull()(using Async): Chunk[Byte] | Null =
+      var out: Chunk[Byte] | Null = null
+      while out == null && !ended do
+        val chunk = source.readOrNull()
+        val made =
+          if chunk == null then
+            ended = true
+            coder.end() // which fails, if what there was is cut short
+          else coder(chunk.toArray)
+        if made.nonEmpty then out = ByteChunk.wrap(made)
+      out
+
+    /** Frees what it holds, wherever it was read to. */
+    def close(): Unit =
+      ended = true
+      coder.close()
+
+  /** What `source` is of, which is compressed as `gzip` or `deflate`: it is told which by how the bytes begin. Bytes
+    * that are not what they should be, or are cut short, fail the read that finds it, with an `IOException`.
+    */
+  def decode(source: ByteSource): Decoded = new Decoded(source)
+
+  /** The coding to answer with, of those here, that a request's `Accept-Encoding` likes best, `gzip` where it likes
+    * them alike: none where it names none of them, or has no such header.
+    */
+  def accepted(header: Option[String]): Option[String] =
+    header.flatMap { value =>
+      var gzip = -1.0
+      var deflate = -1.0
+      var any = -1.0
+      for part <- value.split(',') do
+        val pieces = part.split(';').map(_.trim)
+        val weight = pieces.tail
+          .collectFirst { case q if q.toLowerCase.startsWith("q=") => Try(q.substring(2).trim.toDouble).getOrElse(0.0) }
+          .getOrElse(1.0)
+        pieces.head.toLowerCase match
+          case "gzip" | "x-gzip" => gzip = weight
+          case "deflate"         => deflate = weight
+          case "*"               => any = weight
+          case _                 => ()
+      // What is not named is as `*` says, where there is one, and is not wanted where there is none.
+      val g = if gzip >= 0 then gzip else any
+      val d = if deflate >= 0 then deflate else any
+      if g <= 0 && d <= 0 then None else if g >= d then Some(Gzip) else Some(Deflate)
+    }
+
+  /** What is already as small as it gets, by what it says it is: compressing it again is work for nothing. */
+  private def compressed(kind: String): Boolean =
+    val k = kind.toLowerCase
+    k.startsWith("image/") && !k.startsWith("image/svg") || k.startsWith("video/") || k.startsWith("audio/") ||
+    k.contains("zip") || k.contains("compress") || k.startsWith("font/woff")
+
+  private def stream(body: HttpBody): Stream[Chunk[Byte]] = body match
+    case HttpBody.Empty               => Stream()
+    case HttpBody.Bytes(bytes)        => Stream(ByteChunk.wrap(bytes))
+    case HttpBody.Source(source, _)   => source.reads
+    case HttpBody.Streamed(stream, _) => stream
+    case HttpBody.Listened(body, _)   => stream(body)
+
+  private def encoded(coding: String, body: HttpBody)(using Async): HttpBody = body match
+    case HttpBody.Bytes(bytes)          => HttpBody.Bytes(encode(coding, bytes))
+    case HttpBody.Listened(body, after) => HttpBody.Listened(encoded(coding, body), after)
+    case other                          => HttpBody.Streamed(encode(coding)(stream(other)))
+
+  /** `handler`, with bodies compressed on their way in and out.
+    *
+    * A request whose body is compressed is given to `handler` with the body as it was before, and one compressed in a
+    * way that is not known is refused (415). What `handler` answers is compressed in the way the request likes best,
+    * unless it is not worth it or not to be done: a body of less than `minimum` bytes, one that says it is compressed
+    * already, by its `Content-Encoding` or by its kind, an answer with no body, or a request that accepts none of the
+    * ways here.
+    */
+  def handler(handler: HttpHandler, minimum: Int = 1024): HttpHandler = request =>
+    val sent = request.header("Content-Encoding").map(_.trim).filter(c => c.nonEmpty && !c.equalsIgnoreCase("identity"))
+    sent match
+      case Some(coding) if !known(coding) =>
+        HttpResponse(415, Nil, HttpBody.text(s"A body compressed as `$coding` is not read here"))
+      case _ =>
+        val decoded = sent.map(_ => decode(request.body))
+        val asked = decoded.fold(request) { body =>
+          request.copy(headers = request.headers.filterNot(_.name.equalsIgnoreCase("Content-Encoding")), body = body)
+        }
+        val response =
+          try handler(asked)
+          catch
+            case e: Throwable =>
+              decoded.foreach(_.close())
+              throw e
+        val status = response.status
+        val coding = accepted(request.header("Accept-Encoding")).filter { _ =>
+          request.method != "HEAD" && status >= 200 && status != 204 && status != 304 &&
+          response.body.length.forall(_ >= minimum) && response.header("Content-Encoding").isEmpty &&
+          !response.header("Content-Type").exists(compressed)
+        }
+        val answered = coding.fold(response) { coding =>
+          val vary = response.header("Vary").fold("Accept-Encoding")(_ + ", Accept-Encoding")
+          response.copy(
+            headers = response.headers.filterNot(_.name.equalsIgnoreCase("Vary")) ++
+              Seq(Header("Content-Encoding", coding), Header("Vary", vary)),
+            body = encoded(coding, response.body)
+          )
+        }
+        // A request's body may be read as the response is written: what read it is freed once that is done.
+        decoded.fold(answered) { body =>
+          answered.copy(body = HttpBody.Listened(answered.body, _ => body.close()))
+        }
