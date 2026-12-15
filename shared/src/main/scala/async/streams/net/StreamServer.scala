@@ -69,9 +69,7 @@ object StreamServer:
     val listener = Scope.bracket {
       val slot = Slot[io.ops.Listener]
       io.perform(listen(slot))
-      val listener = slot.clear()
-      support.console.printLine(s"Socket $listener is now listening for connections.")
-      listener
+      slot.clear()
     }(listener => io.perform(io.ops.close(listener)))
     over(buffers, listener)
 
