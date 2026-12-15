@@ -8,8 +8,10 @@ import gears.async.io.IpStreams
 import gears.async.io.Protocol
 import gears.async.io.Resolving
 import gears.async.io.Slot
-import gears.async.streams.Resource
+import gears.async.streams.Scope
 import gears.async.streams.StreamApp
+
+import language.experimental.captureChecking
 
 /** Servers and clients of TCP: stream sockets at IP addresses. */
 object tcp:
@@ -21,18 +23,18 @@ object tcp:
   def bind(address: IpSocketAddress, connections: Int = 32, bufferSize: Int = 8192)(using
       io: Io[IpStreams],
       support: StreamApp.IoSupport
-  ): Resource[StreamServer] =
+  )(using s: Scope^, a: Async^): StreamServer^{s} =
     StreamServer.listening(connections, bufferSize)(io.ops.listen(address, _))
 
   /** A client: what an application makes its connections with, however many, which read into and write from buffers
-    * that are the client's, made as the platform makes them (`support.buffers`) and freed when it is released.
+    * that are the client's, made as the platform makes them (`support.buffers`) and freed when the scope ends.
     * `connections` of them can be open at once, each reading and writing up to `bufferSize` bytes at a time.
     */
   def client(connections: Int = 32, bufferSize: Int = 8192)(using
       io: Io[IpStreams],
       support: StreamApp.IoSupport
-  ): Resource[StreamClient[IpSocketAddress]] =
-    StreamClient.resource(connections, bufferSize)(io.ops.connect(_, _))
+  )(using s: Scope^, a: Async^): StreamClient[IpSocketAddress]^{s} =
+    StreamClient.open(connections, bufferSize)(io.ops.connect(_, _))
 
   /** One connection to `address`, of a client of its own: for an application that makes just the one. One that makes
     * several makes a `client`, whose connections share its buffers.
@@ -40,8 +42,8 @@ object tcp:
   def connect(address: IpSocketAddress, bufferSize: Int = 8192)(using
       io: Io[IpStreams],
       support: StreamApp.IoSupport
-  ): Resource[Connection] = Resource:
-    client(connections = 1, bufferSize).acquire().connect(address).acquire()
+  )(using s: Scope^, a: Async^): Connection^{s} = Scope.extend:
+    client(connections = 1, bufferSize).connect(address)
 
   /** One connection to `port` at `host`, a name or an address, of a client of its own: at whichever of the host's
     * addresses answers first (`StreamClient.connectFirst`). One that makes several, or sets the attempts' delay, makes
@@ -50,19 +52,19 @@ object tcp:
   def connect(host: String, port: Int)(using
       io: Io[IpStreams & Resolving],
       support: StreamApp.IoSupport
-  ): Resource[Connection] = Resource:
-    client(connections = 1).acquire().connect(host, port).acquire()
+  )(using s: Scope^, a: Async^): Connection^{s} = Scope.extend:
+    client(connections = 1).connect(host, port)
 
   /** The addresses of `host`, a name or an address, at `port`, in the order they are to be tried (`candidates`). Fails
     * with an `IOException` if the name cannot be resolved.
     */
-  def resolve(host: String, port: Int)(using io: Io[Resolving], async: Async): List[IpSocketAddress] =
+  def resolve(host: String, port: Int)(using io: Io[Resolving], async: Async^): List[IpSocketAddress] =
     resolve(host).map(IpSocketAddress(_, port))
 
   /** The addresses of `host`, a name or an address, in the order they are to be tried (`candidates`). Fails with an
     * `IOException` if the name cannot be resolved.
     */
-  def resolve(host: String)(using io: Io[Resolving], async: Async): List[IpAddress] =
+  def resolve(host: String)(using io: Io[Resolving], async: Async^): List[IpAddress] =
     val into = Slot[List[IpAddress]]()
     io.perform(io.ops.resolve(host, into))
     candidates(into.clear())

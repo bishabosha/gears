@@ -4,7 +4,7 @@ package testkit
 import gears.async.Async
 import gears.async.Future
 import gears.async.streams.Chunk
-import gears.async.streams.Resource
+import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.net.Connection
@@ -36,10 +36,8 @@ trait StreamServerContract extends ContractSuite {
     object console extends Console:
       def printLine(msg: String)(using Async): Unit = ()
     // The server's buffers are an arena of its own, freed when the server is released.
-    def buffers: Resource[Int => ByteBuffer] = Resource:
-      val arena = BufferArena.open()
-      Resource.onRelease(arena.close())
-      arena.allocate
+    def buffers()(using Scope, Async): Int => ByteBuffer =
+      Scope.bracket(BufferArena.open())(_.close()).allocate
 
   /** Replies to each frame with the same frame, until the client ends or misbehaves: then the connection is closed. */
   private def echo(client: Connection): Stream[Nothing] =
@@ -66,11 +64,12 @@ trait StreamServerContract extends ContractSuite {
     val bound = Future.Promise[IpSocketAddress]()
     val server = Future {
       try
-        tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), connections)(using io).use { server =>
+        Scope {
+          val server = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), connections)(using io)
           bound.complete(Success(server.address.asInstanceOf[IpSocketAddress]))
           val gated = Stream.evalSink(if gate != null then gate.await)
           // Each connection as its handler's stream: closed when that has ended.
-          val handled = server.accepts.map(_.stream(handler))
+          val handled = server.sessions(handler)
           (gated ++ handled).parJoin(parallelism).foreachDrop
         }
       catch
@@ -275,7 +274,8 @@ trait StreamServerContract extends ContractSuite {
       def watched(client: Connection): Stream[Nothing] =
         echo(client) ++ Stream.evalSink(closed.complete(Success(())))
       serving(io)(watched) { (address, _) =>
-        val replies = tcp.connect(address)(using io).use { server =>
+        val replies = Scope {
+          val server = tcp.connect(address)(using io)
           val requests = Stream("one", "", "x" * 20000).through(StreamFrames.encode).through(server.writes)
           val replies = server.reads.through(StreamFrames.decode()).take(3)
           replies.concurrently(requests).runToList
@@ -284,7 +284,8 @@ trait StreamServerContract extends ContractSuite {
         // The connection was released when its use ended: the server saw its end.
         closed.asFuture.await
         // And directly, with no stream: a write, then reads to the reply.
-        val reply = tcp.connect(address)(using io).use { server =>
+        val reply = Scope {
+          val server = tcp.connect(address)(using io)
           server.write(
             Chunk.empty ++ gears.async.streams.Binary.encodeInt(2) ++ gears.async.streams.Text
               .encode("hi", StandardCharsets.UTF_8)
@@ -308,30 +309,33 @@ trait StreamServerContract extends ContractSuite {
           while got.size < 4 + body.size do got ++= server.read().getOrElse(throw new EOFException("the server ended"))
           gears.async.streams.Text.decode(got.drop(4), StandardCharsets.UTF_8)
         }
-        tcp.client(connections = 2)(using io).use { client =>
+        Scope {
+          val client = tcp.client(connections = 2)(using io)
           assertEquals(client.connections, 2)
           val release = Future.Promise[Unit]()
-          val first = Future(client.connect(address).use { server =>
+          val first = Future(Scope {
+            val server = client.connect(address)
             val reply = exchange(server, "first")
             release.asFuture.await
             reply
           })
-          val second = Future(client.connect(address).use(exchange(_, "second")))
+          val second = Future(Scope(exchange(client.connect(address), "second")))
           assertEquals(second.await, "second") // two at once
           // With the first still open, two more: one has the second's buffers, the other waits for the first's.
-          val third = Future(client.connect(address).use { server =>
+          val third = Future(Scope {
+            val server = client.connect(address)
             val reply = exchange(server, "third")
             release.asFuture.await
             reply
           })
           settle(io)
-          val fourth = Future(client.connect(address).use(exchange(_, "fourth")))
+          val fourth = Future(Scope(exchange(client.connect(address), "fourth")))
           settle(io)
           assert(fourth.poll().isEmpty, "a third connection of two was open at once")
           release.complete(Success(()))
           assertEquals(List(first, third, fourth).map(_.await), List("first", "third", "fourth"))
           // One after another, the same buffers again: nothing was lost with the connections that were closed.
-          for i <- 1 to 5 do assertEquals(client.connect(address).use(exchange(_, s"again $i")), s"again $i")
+          for i <- 1 to 5 do assertEquals(Scope(exchange(client.connect(address), s"again $i")), s"again $i")
         }
       }
     }
@@ -348,9 +352,11 @@ trait StreamServerContract extends ContractSuite {
 
   /** An address on the loopback that nothing listens on: a server's, once the server is gone. */
   private def unbound(io: Io[backend.Interface])(using Async): IpSocketAddress =
-    tcp
-      .bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), connections = 1)(using io)
-      .use(_.address.asInstanceOf[IpSocketAddress])
+    Scope:
+      tcp
+        .bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), connections = 1)(using io)
+        .address
+        .asInstanceOf[IpSocketAddress]
 
   test("connectFirst goes on at once from an address that refuses, to the one that answers") {
     running { io ?=>
@@ -359,10 +365,11 @@ trait StreamServerContract extends ContractSuite {
         // Buffers for one connection only: the attempts take none. And a delay beyond the limit: a refusal does
         // not wait for it.
         val reply = gears.async.withTimeoutOption(Limit) {
-          tcp.client(connections = 1)(using io).use { client =>
-            val first = client.connectFirst(dead :+ address, attemptDelay = 1.minute).use(exchangeFrame(_, "first"))
+          Scope {
+            val client = tcp.client(connections = 1)(using io)
+            val first = Scope(exchangeFrame(client.connectFirst(dead :+ address, attemptDelay = 1.minute), "first"))
             // And again: the connection gave its buffers back, and the attempts left nothing behind.
-            first -> client.connectFirst(address :: dead, attemptDelay = 1.minute).use(exchangeFrame(_, "again"))
+            first -> Scope(exchangeFrame(client.connectFirst(address :: dead, attemptDelay = 1.minute), "again"))
           }
         }
         assertEquals(reply, Some("first" -> "again"))
@@ -374,9 +381,10 @@ trait StreamServerContract extends ContractSuite {
     running { io ?=>
       val dead = List(unbound(io), unbound(io), unbound(io))
       val outcome = gears.async.withTimeoutOption(Limit) {
-        tcp.client(connections = 1)(using io).use { client =>
+        Scope {
+          val client = tcp.client(connections = 1)(using io)
           try
-            client.connectFirst(dead, attemptDelay = 1.minute).use(_ => ())
+            Scope { client.connectFirst(dead, attemptDelay = 1.minute); () }
             None
           catch case e: IOException => Some(e)
         }
@@ -385,7 +393,7 @@ trait StreamServerContract extends ContractSuite {
       val failure = outcome.get.getOrElse(fail("it connected to an address nothing listens on"))
       assertEquals(failure.getSuppressed.length, 2)
       val none = intercept[IllegalArgumentException] {
-        tcp.client(connections = 1)(using io).use(_.connectFirst(Nil).use(_ => ()))
+        Scope(Scope { tcp.client(connections = 1)(using io).connectFirst(Nil); () })
       }
       assert(none.getMessage.contains("No address"))
     }
@@ -400,8 +408,9 @@ trait StreamServerContract extends ContractSuite {
     running { io ?=>
       serving(io)(echo) { (address, _) =>
         val reply = gears.async.withTimeoutOption(Limit) {
-          tcp.client(connections = 1)(using io).use { client =>
-            client.connectFirst(List(silent, address), attemptDelay = 100.millis).use(exchangeFrame(_, "second"))
+          Scope {
+            val client = tcp.client(connections = 1)(using io)
+            Scope(exchangeFrame(client.connectFirst(List(silent, address), attemptDelay = 100.millis), "second"))
           }
         }
         assertEquals(reply, Some("second"))
@@ -413,9 +422,10 @@ trait StreamServerContract extends ContractSuite {
     running { io ?=>
       val start = System.nanoTime()
       val outcome = gears.async.withTimeoutOption(Limit) {
-        tcp.client(connections = 1)(using io).use { client =>
+        Scope {
+          val client = tcp.client(connections = 1)(using io)
           try
-            client.connectFirst(List(silent, silent), attemptDelay = 50.millis, timeout = 400.millis).use(_ => ())
+            Scope { client.connectFirst(List(silent, silent), attemptDelay = 50.millis, timeout = 400.millis); () }
             None
           catch case e: IOException => Some(e)
         }
@@ -437,10 +447,10 @@ trait StreamServerContract extends ContractSuite {
       // refused.
       serving(io)(echo) { (address, _) =>
         val reply = gears.async.withTimeoutOption(Limit) {
-          tcp.connect("localhost", address.port)(using resolving).use(exchangeFrame(_, "by name"))
+          Scope(exchangeFrame(tcp.connect("localhost", address.port)(using resolving), "by name"))
         }
         assertEquals(reply, Some("by name"))
-        val literal = tcp.connect("127.0.0.1", address.port)(using resolving).use(exchangeFrame(_, "by address"))
+        val literal = Scope(exchangeFrame(tcp.connect("127.0.0.1", address.port)(using resolving), "by address"))
         assertEquals(literal, "by address")
       }
     }
@@ -540,13 +550,14 @@ trait StreamServerContract extends ContractSuite {
 
   test("connections acquired at once, from several futures, are each another client's") {
     running { io ?=>
-      tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), 8)(using io).use { server =>
+      Scope {
+        val server = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), 8)(using io)
         val address = server.address.asInstanceOf[IpSocketAddress]
         // All connected before any is acquired: the first to acquire accepts them together, and the others take theirs
         // of what it accepted.
         val clients = List.fill(3)(connect(io, address))
         for (client, i) <- clients.zipWithIndex do writeAll(io, client, frames(s"client $i"))
-        val served = List.fill(3)(Future(server.accept.stream(echo).foreachDrop))
+        val served = List.fill(3)(Future(Stream.scoped(echo(server.accept())).foreachDrop))
         for (client, i) <- clients.zipWithIndex do assertEquals(readFrame(io, client), s"client $i")
         clients.foreach(close(io, _))
         served.foreach(_.await)
@@ -556,16 +567,17 @@ trait StreamServerContract extends ContractSuite {
 
   test("an acquiring that is cancelled while it waits for a client leaves the server to accept the next") {
     running { io ?=>
-      tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), 8)(using io).use { server =>
+      Scope {
+        val server = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), 8)(using io)
         val address = server.address.asInstanceOf[IpSocketAddress]
-        val waiting = Future(server.accept.use(_ => ()))
-        val behind = Future(server.accept.use(_ => ())) // waits for its turn, behind the first
+        val waiting = Future(Scope { server.accept(); () })
+        val behind = Future(Scope { server.accept(); () }) // waits for its turn, behind the first
         settle(io)
         waiting.cancel()
         behind.cancel()
         assert(waiting.awaitResult.isFailure)
         assert(behind.awaitResult.isFailure)
-        val serving = Future(server.accept.stream(echo).foreachDrop)
+        val serving = Future(Stream.scoped(echo(server.accept())).foreachDrop)
         val client = connect(io, address)
         writeAll(io, client, frames("after"))
         assertEquals(readFrame(io, client), "after")

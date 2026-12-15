@@ -6,7 +6,7 @@ import gears.async.io.IpSocketAddress
 import gears.async.io.IpStreams
 import gears.async.io.UnixAddress
 import gears.async.io.UnixStreams
-import gears.async.streams.Resource
+import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.net.Connection
@@ -27,27 +27,25 @@ object GearsStreamSocket {
       io: Io[IpStreams],
       async: Async,
       support: StreamApp.IoSupport
-  ): Unit = run(tcp.connect(address), message)
+  ): Unit = Scope(run(tcp.connect(address), message))
 
   /** Talks to a server at a Unix socket path: the same client, connected another way. */
   def run(address: UnixAddress, message: String)(using
       io: Io[UnixStreams],
       async: Async,
       support: StreamApp.IoSupport
-  ): Unit = run(unix.connect(address), message)
+  ): Unit = Scope(run(unix.connect(address), message))
 
-  private def run(connecting: Resource[Connection], message: String)(using
+  private def run(server: Connection^, message: String)(using
       async: Async,
       support: StreamApp.IoSupport
   ): Unit = {
     import support.console.printLine
-    connecting.use { server =>
-      val request = Stream(message).through(StreamFrames.encode).through(server.writes)
-      val reply = server.reads
-        .through(StreamFrames.decode())
-        .take(1)
-        .evalSink(reply => printLine(s"Received message: `$reply`"))
-      reply.concurrently(request).foreachDrop // the request goes out as the reply is awaited
-    }
+    val request = Stream(message).through(StreamFrames.encode).through(server.writes)
+    val reply = server.reads
+      .through(StreamFrames.decode())
+      .take(1)
+      .evalSink(reply => printLine(s"Received message: `$reply`"))
+    reply.concurrently(request).foreachDrop // the request goes out as the reply is awaited
   }
 }

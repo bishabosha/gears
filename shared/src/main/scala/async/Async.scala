@@ -153,10 +153,10 @@ object Async extends AsyncImpl:
       val group = CompletionGroup() // not linked to allocAsync's group because it would not unlink itself
       (allocAsync.withGroup(group), closeAsync ?=> cancelAndWaitGroup(group)(using closeAsync))
 
-  /** `spawning` as a streams' resource. */
-  val streamSpawning: streams.Resource[Spawn] = streams.Resource:
-    val group = CompletionGroup() // not linked to the acquirer's group because it would not unlink itself
-    streams.Resource.onRelease(cancelAndWaitGroup(group))
+  /** `spawning` in a streams' scope: what it spawns is cancelled and waited for when the scope ends. */
+  def streamSpawning(using streams.Scope, Async): Spawn =
+    // Not linked to the caller's group because it would not unlink itself.
+    val group = streams.Scope.bracket(CompletionGroup())(cancelAndWaitGroup(_))
     summon[Async].withGroup(group)
 
   /** An asynchronous data source. Sources can be persistent or ephemeral. A persistent source will always pass same

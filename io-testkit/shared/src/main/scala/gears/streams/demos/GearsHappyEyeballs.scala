@@ -6,6 +6,7 @@ import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
 import gears.async.io.IpStreams
 import gears.async.io.Resolving
+import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.net.Connection
@@ -50,11 +51,10 @@ object GearsHappyEyeballs {
         latest.set(index)
         pace.moveTo(System.nanoTime() + delay.toNanos)
         emit(
-          client
-            .connect(address)
+          Stream
             // The connection is open for as long as what is downstream has its address, and closed after. What is
             // done with the connection itself would be done here, in the stream made of it.
-            .stream(_ => Stream(address))
+            .scoped { client.connect(address); Stream(address) }
             .handleErrorWith {
               case e: IOException =>
                 Stream.evalSink {
@@ -81,7 +81,8 @@ object GearsHappyEyeballs {
     val addresses = tcp.candidates(hosts.toList.flatMap(SimpleIO.resolve)).map(IpSocketAddress(_, port))
     say(s"resolved ${hosts.mkString(", ")} to ${addresses.mkString(", ")}")
     var connected = false
-    tcp.client(connections = addresses.size.max(1)).use { client =>
+    Scope {
+      val client = tcp.client(connections = addresses.size.max(1))
       attempts(client, addresses, delay)(say)
         .raceJoin(addresses.size.max(1))
         .evalSink { address =>

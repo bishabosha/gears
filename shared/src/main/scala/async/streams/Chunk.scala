@@ -4,6 +4,8 @@ import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import scala.reflect.ClassTag
 
+import language.experimental.captureChecking
+
 /** An immutable run of elements, as a stream carries them: what one read took, or what a stage has put together.
   *
   * Chunks are joined (`++`) and cut (`take`, `drop`, `splitAt`) without copying their elements: the pieces share the
@@ -173,7 +175,7 @@ object Chunk:
     private[streams] def arrayClass: Class[?] = classOf[Array[Byte]]
     private[streams] def newArray(length: Int): Array[?] = new Array[Byte](length)
     private[streams] def decode(charset: Charset): String = new String(values, offset, size, charset)
-    private[streams] def putTo(dest: ByteBuffer): Unit = dest.put(values, offset, size)
+    private[streams] def putTo(dest: ByteBuffer^): Unit = dest.put(values, offset, size)
 
   private[streams] final class Spec[A](values: Array[A], offset: Int, val size: Int) extends Leaf[A]:
     private[streams] def at(i: Int): A = values(offset + i)

@@ -1,10 +1,10 @@
 //> using scala 3.10.1
-// A closure over what a resource lent is returned from its use.
+// An opener leaves the scope out of the type of what it opens.
 import language.experimental.captureChecking
 
 import gears.async.*
 import gears.async.default.given
-import gears.async.streams.{Resource, Stream}
+import gears.async.streams.{Scope, Stream}
 
 class Connection:
   def read(): Int = 1
@@ -12,7 +12,4 @@ class Connection:
 class Server(val first: Connection^, val second: Connection^):
   def serve(): Int = first.read() + second.read()
 
-def test(using Async^): Unit =
-  val conn = Resource.bracket(Connection())(_.close())
-  val f = conn.use(c => () => c.read())
-  println(f())
+def open()(using s: Scope^, a: Async^): Connection = Scope.bracket(Connection())(_.close())

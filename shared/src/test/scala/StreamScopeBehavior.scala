@@ -1,0 +1,127 @@
+import gears.async.Async
+import gears.async.default.given
+import gears.async.streams.Scope
+import gears.async.streams.Stream
+
+class StreamScopeBehavior extends munit.FunSuite {
+
+  private class Log:
+    var entries = Vector.empty[String]
+    def open(name: String, failing: Boolean = false)(using Scope, Async): String =
+      Scope.bracket { entries :+= s"open $name"; name } { _ =>
+        entries :+= s"close $name"
+        if failing then throw new IllegalStateException(s"close $name")
+      }
+
+  test("what is opened in a scope is open at once, and closed when the scope ends, the last first, anew each time") {
+    Async.fromSync:
+      val log = Log()
+      def both(using Scope, Async): String =
+        val a = log.open("a")
+        Scope.bracket(())(_ => log.entries :+= "between")
+        val b = log.open(s"b of $a")
+        s"$a and $b"
+      assertEquals(Scope { val v = both; log.entries :+= s"use $v"; v.length }, 12)
+      val once = Vector("open a", "open b of a", "use a and b of a", "close b of a", "between", "close a")
+      assertEquals(log.entries, once)
+      Scope(both)
+      assertEquals(log.entries.size, once.size + 5)
+  }
+
+  test("a scope whose body fails closes what it had opened, and throws the body's failure") {
+    Async.fromSync:
+      val log = Log()
+      val e = intercept[IllegalStateException]:
+        Scope:
+          log.open("a")
+          log.open("b")
+          throw new IllegalStateException("block")
+      assertEquals(e.getMessage, "block")
+      assertEquals(log.entries, Vector("open a", "open b", "close b", "close a"))
+      // One that fails as it opens: the same, of what came before it.
+      val log2 = Log()
+      val second = intercept[IllegalStateException]:
+        Scope:
+          log2.open("a")
+          Scope.bracket[String](throw new IllegalStateException("open"))(_ => ())
+      assertEquals(second.getMessage, "open")
+      assertEquals(log2.entries, Vector("open a", "close a"))
+  }
+
+  test("what is made of several things fails with what it had opened closed at once, not when the scope ends") {
+    Async.fromSync:
+      val log = Log()
+      Scope:
+        val e = intercept[IllegalStateException]:
+          val made: String = Scope.extend:
+            log.open("a")
+            throw new IllegalStateException("made")
+          made
+        assertEquals(e.getMessage, "made")
+        assertEquals(log.entries, Vector("open a", "close a"))
+        // Made whole, it is the enclosing scope's, and lasts as long.
+        val made = Scope.extend(log.open("b") + log.open("c"))
+        assertEquals(made, "bc")
+        assertEquals(log.entries.drop(2), Vector("open b", "open c"))
+      assertEquals(log.entries.drop(4), Vector("close c", "close b"))
+  }
+
+  test(
+    "what a value made by extend opens later, in the scope it was made in, is closed when the enclosing scope ends"
+  ) {
+    Async.fromSync:
+      val log = Log()
+      Scope:
+        // The block's scope is still there to open in once the block is done: it ends with the enclosing one.
+        val later: () => String = Scope.extend:
+          log.open("a")
+          () => log.open("b")
+        assertEquals(log.entries, Vector("open a"))
+        later()
+        later()
+        assertEquals(log.entries, Vector("open a", "open b", "open b"))
+      assertEquals(log.entries.drop(3), Vector("close b", "close b", "close a"))
+  }
+
+  test("each release is tried whatever the others did, and the first failure is thrown with the rest in it") {
+    Async.fromSync:
+      val log = Log()
+      def all(using Scope, Async): Unit =
+        log.open("a", failing = true)
+        log.open("b")
+        log.open("c", failing = true)
+      val e = intercept[IllegalStateException](Scope(all))
+      assertEquals(e.getMessage, "close c")
+      assertEquals(e.getSuppressed.toList.map(_.getMessage), List("close a"))
+      assertEquals(log.entries.drop(3), Vector("close c", "close b", "close a"))
+      // What the body threw is not lost to a release's failure.
+      val used = intercept[IllegalStateException](Scope { all; throw new IllegalStateException("use") })
+      assertEquals(used.getMessage, "use")
+      assertEquals(used.getSuppressed.toList.map(_.getMessage), List("close c"))
+  }
+
+  test("something opened in a scope that has ended fails, and is not left open") {
+    Async.fromSync:
+      val log = Log()
+      var kept: Scope | Null = null
+      Scope { kept = summon[Scope] }
+      val e = intercept[IllegalStateException](log.open("late")(using kept.nn))
+      assert(e.getMessage.contains("ended"), e.getMessage)
+  }
+
+  test("a scoped stream opens a scope for each run, and ends it when the run is over") {
+    Async.fromSync:
+      var log = Vector.empty[String]
+      def res(using Scope, Async) = Scope.bracket { log :+= "open"; 1 }(_ => log :+= "close")
+      val stream = Stream(0) ++ Stream.scoped { val n = res; Stream(n, n + 1).map { x => log :+= s"emit $x"; x } }
+      assertEquals(stream.runToList, List(0, 1, 2))
+      assertEquals(log, Vector("open", "emit 1", "emit 2", "close"))
+      assertEquals(stream.take(2).runToList, List(0, 1))
+      assertEquals(log.drop(4), Vector("open", "emit 1", "close"))
+      val e = intercept[IllegalStateException](
+        Stream.scoped { res; Stream.withEmitter[Int](_ => throw IllegalStateException("boom")) }.runToList
+      )
+      assertEquals(e.getMessage, "boom")
+      assertEquals(log.drop(7), Vector("open", "close"))
+  }
+}

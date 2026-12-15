@@ -3,7 +3,7 @@ package testkit
 
 import gears.async.Async
 import gears.async.Future
-import gears.async.streams.Resource
+import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.net.Connection
@@ -24,10 +24,8 @@ trait UnixStreamServerContract extends FileSystemFixture {
   private given StreamApp.IoSupport:
     object console extends Console:
       def printLine(msg: String)(using Async): Unit = ()
-    def buffers: Resource[Int => ByteBuffer] = Resource:
-      val arena = BufferArena.open()
-      Resource.onRelease(arena.close())
-      arena.allocate
+    def buffers()(using Scope, Async): Int => ByteBuffer =
+      Scope.bracket(BufferArena.open())(_.close()).allocate
 
   /** Replies to each frame with the same frame, until the client ends. */
   private def echo(client: Connection): Stream[Nothing] =
@@ -38,10 +36,11 @@ trait UnixStreamServerContract extends FileSystemFixture {
     val bound = Future.Promise[Unit]()
     val server = Future {
       try
-        unix.bind(address)(using io).use { server =>
+        Scope {
+          val server = unix.bind(address)(using io)
           assertEquals(server.address, address)
           bound.complete(Success(()))
-          server.accepts.map(_.stream(echo)).parJoin(server.connections).foreachDrop
+          server.sessions(echo).parJoin(server.connections).foreachDrop
         }
       catch
         case e: Throwable =>
@@ -58,8 +57,9 @@ trait UnixStreamServerContract extends FileSystemFixture {
   }
 
   /** What an echo of `messages` over one connection of `connecting` gives. */
-  private def exchange(connecting: Resource[Connection], messages: String*)(using Async): List[String] =
-    connecting.use { server =>
+  private def exchange(connecting: (Scope, Async) ?=> Connection, messages: String*)(using Async): List[String] =
+    Scope {
+      val server = connecting
       val requests = Stream(messages*).through(StreamFrames.encode).through(server.writes)
       server.reads.through(StreamFrames.decode()).take(messages.size).concurrently(requests).runToList
     }
@@ -71,7 +71,8 @@ trait UnixStreamServerContract extends FileSystemFixture {
         serving(io, address) {
           assertEquals(exchange(unix.connect(address)(using io), "one", "", "x" * 20000), List("one", "", "x" * 20000))
           // A client of several connections, at once and one after another.
-          unix.client(connections = 2)(using io).use { client =>
+          Scope {
+            val client = unix.client(connections = 2)(using io)
             val both = List("left", "right").map(m => Future(exchange(client.connect(address), m)))
             assertEquals(both.map(_.await), List(List("left"), List("right")))
             for i <- 1 to 3 do assertEquals(exchange(client.connect(address), s"again $i"), List(s"again $i"))
@@ -92,7 +93,7 @@ trait UnixStreamServerContract extends FileSystemFixture {
         }
         assert(!HostFiles.exists(path), "the socket file outlived its server")
         // Nothing is there to connect to, and the path is free for a server to listen on again.
-        val refused = intercept[IOException](unix.connect(address)(using io).use(_ => ()))
+        val refused = intercept[IOException](Scope { unix.connect(address)(using io); () })
         assert(refused != null)
         serving(io, address) {
           assertEquals(exchange(unix.connect(address)(using io), "again"), List("again"))

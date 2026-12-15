@@ -43,8 +43,11 @@ object Sink:
   def emitter[A](f: A => Async^ ?=> Unit): Sink[A]^{f} = new Sink[A]:
     def apply(x: A)(using Async^): Unit = f(x)
 
-/** A stage between streams: what `Stream.through` takes. */
-type Pipe[-A, +B] = (upstream: Stream[A]^{caps.any}) -> Stream[B]^{upstream}
+/** A stage between streams: what `Stream.through` takes. It is a function of the stream before it, which captures `C`,
+  * to a stream that captures that one and `C`: `Pipe[Chunk[Byte], String, {}]` decodes, and a connection's `writes` is
+  * a `Pipe[Chunk[Byte], Nothing, {connection}]`. A method of that shape is one (`.through(Text.lines)`).
+  */
+type Pipe[-A, +B, C^] = (upstream: Stream[A]^) ->{C} Stream[B]^{upstream, C}
 
 sealed trait Stream[+A]:
   this: Stream[A]^ =>
@@ -228,7 +231,7 @@ sealed trait Stream[+A]:
   }
 
   /** This stream as `pipe` makes of it: `s.through(p)` is `p(s)`, written in the order the elements take. */
-  def through[B, C^](pipe: (upstream: Stream[A]^) ->{C} Stream[B]^{upstream, C}): Stream[B]^{this, C} = pipe(this)
+  def through[B, C^](pipe: Pipe[A, B, C]): Stream[B]^{this, C} = pipe(this)
 
   /** The first `n` elements. Once downstream has taken the last of them upstream is stopped, where it is: it emits no
     * more, and what it acquired is released.
@@ -662,6 +665,15 @@ object Stream:
       emitter(downstream)
   }
 
+  /** The stream `body` makes of what it opens, in a scope that each run of it opens, and ends when the run is over: the
+    * stream of what a file reads, of a connection's work. Only what that stream emits comes out of it.
+    * {{{
+    * Stream.scoped(file.open(path).reads)
+    * }}}
+    */
+  def scoped[A, C^](body: (s: Scope^, a: Async^) ?->{C} Stream[A]^{s, a, C}): Stream[A]^{C} =
+    withEmitter[A](emit => Scope(body.foreach(y => emit(y))))
+
   /** A stream that does `op` each time it is run, and emits nothing: something done before a stream or after it (`++`),
     * or beside one (`merge`, `concurrently`). `op` may wait, and may read another stream to its end with a `for`
     * (`foreach`), keeping what it likes of it in its own variables.
@@ -676,7 +688,7 @@ object Stream:
     * channel not closed, since a channel that is closed drops what it still holds. If the stream fails, or is stopped,
     * the channel is closed, and what it holds is dropped.
     */
-  def toChannel[A](ch: Channel[A | End.type]): (upstream: Stream[A]^) -> Stream[Nothing]^{upstream} = upstream =>
+  def toChannel[A](ch: Channel[A | End.type])(upstream: Stream[A]^): Stream[Nothing]^{upstream} =
     evalSink {
       var ended = false
       try

@@ -8,17 +8,19 @@ import gears.async.io.Slot
 import gears.async.io.StreamSockets
 import gears.async.io.UnixAddress
 import gears.async.streams.Buffers
-import gears.async.streams.Resource
+import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 
 import java.io.IOException
 import java.util.concurrent.CancellationException
 
+import language.experimental.captureChecking
+
 sealed trait StreamServer:
 
   /** The buffers its connections read into and write from. */
-  def buffers: Buffers
+  def buffers: Buffers^{this}
 
   /** How many connections it has buffers for, and so how many can be open at once: what a stage that serves them in
     * parallel (`parJoin`, `parEvalMap`) is given, so that neither waits on the other. With less, buffers are made that
@@ -29,23 +31,26 @@ sealed trait StreamServer:
   /** Where the server listens: with the port it got, if it asked for port 0. */
   def address: IpSocketAddress | UnixAddress
 
-  /** A connection of the server's: accepted as it is acquired, a new one each time, and closed when it is released.
-    * Nothing is accepted for one that is never acquired, and what clients have connected meanwhile waits with the
-    * system. Any number may be acquired at once, from any future: they take the connections in turn.
+  /** The next connection of the server's: accepted now, waiting for a client if none has connected, and closed when the
+    * scope it is accepted in ends. What clients connect while nobody accepts waits with the system. Any number of
+    * futures may accept at once: they take the connections in turn.
     * {{{
-    * server.accept.use(serve) // serves one client
+    * Scope(serve(server.accept())) // serves one client
     * }}}
     */
-  def accept: Resource[Connection]
+  def accept()(using s: Scope^, a: Async^): Connection^{s}
 
-  /** `accept`, again and again, without end: what a server that runs until it is stopped serves, each in a stage that
-    * runs them in parallel, which accepts as many at once as it runs.
+  /** The server's work, without end: streams, each of which accepts a connection when it is run, is the stream `serve`
+    * makes of it, and closes it when that is over. What a server that runs until it is stopped joins, as many at once
+    * as it has connections for, which accepts that many at once:
     * {{{
-    * server.accepts.map(_.stream(serve)).parJoin(server.connections)
-    * server.accepts.parEvalSink(server.connections)(_.use(serve))
+    * server.sessions(serve).parJoin(server.connections)
     * }}}
     */
-  final def accepts: Stream[Resource[Connection]] = Stream(accept).repeat
+  final def sessions[B, C^](
+      serve: (c: Connection^) ->{C} Stream[B]^{c, C}
+  ): Stream[Stream[B]^{this, C}]^{this, C} =
+    Stream(Stream.scoped(serve(accept()))).repeat
 
 object StreamServer:
 
@@ -58,42 +63,40 @@ object StreamServer:
   )(
       connections: Int,
       bufferSize: Int
-  )(listen: Slot[io.ops.Listener] => io.Op): Resource[StreamServer] =
-    val buffers = Resource:
-      Buffers(bufferSize, 2 * connections)(support.buffers.acquire()) // a connection holds one for each direction
-    val listener = Resource.bracket {
+  )(listen: Slot[io.ops.Listener] => io.Op)(using s: Scope^, a: Async^): StreamServer^{s} = Scope.extend:
+    // First, so freed last: once the listener is closed and no connection holds a buffer of them.
+    val buffers = Buffers(bufferSize, 2 * connections)(support.buffers()) // a connection holds one for each direction
+    val listener = Scope.bracket {
       val slot = Slot[io.ops.Listener]
       io.perform(listen(slot))
       val listener = slot.clear()
       support.console.printLine(s"Socket $listener is now listening for connections.")
       listener
     }(listener => io.perform(io.ops.close(listener)))
-    resource(buffers, listener)
+    over(buffers, listener)
 
-  def resource(using
+  /** A server on `l`, which is the caller's to close, as `b` is to free: after this, which closes what was accepted and
+    * never taken.
+    */
+  def over(using
       io: Io[StreamSockets]
-  )(
-      buffers: Resource[Buffers],
-      listener: Resource[io.ops.Listener]
-  ): Resource[StreamServer] = Resource:
-    // Acquired first, so released last: once the listener is closed and no connection holds a buffer of them.
-    val b = buffers.acquire()
-    val l = listener.acquire()
+  )(b: Buffers^, l: io.ops.Listener^)(using s: Scope^, a: Async^): StreamServer^{s, l, b} =
     // The listener's connections are taken a batch at a time, in one op each time it is ready, which keeps its queue
     // from filling under a burst. Those acquiring take turns at it: whose turn it is takes one that is waiting here,
     // or accepts a batch, takes its first and leaves the rest here for the turns after. So `waiting`, the slot and the
     // op are only ever used by whoever has the turn.
     val turn = Semaphore(1)
-    val waiting = java.util.ArrayDeque[io.ops.Connection]()
     val accepted = Slot[Array[io.ops.Connection]]()
     val acceptAll = io.ops.acceptAll(l, accepted, max = 64)
-    // What was accepted and never taken is closed with the server, before its listener is.
-    Resource.onRelease:
+    // What was accepted and never taken waits here, and is closed with the server, before its listener is: the queue
+    // is the scope's, and so the server made of it is.
+    val waiting = Scope.bracket(java.util.ArrayDeque[io.ops.Connection]()) { waiting =>
       var conn = waiting.poll()
       while conn != null do
         try io.perform(io.ops.close(conn))
         catch case _: IOException | _: CancellationException => ()
         conn = waiting.poll()
+    }
 
     def keep(conns: Array[io.ops.Connection], from: Int): Unit =
       var i = from
@@ -101,7 +104,7 @@ object StreamServer:
         waiting.add(conns(i))
         i += 1
 
-    def next()(using Async): io.ops.Connection =
+    def next()(using Async^): io.ops.Connection =
       val mine = turn.acquire()
       try
         var conn = waiting.poll()
@@ -130,11 +133,10 @@ object StreamServer:
       finally mine.release()
 
     new StreamServer:
-      val buffers: Buffers = b
+      val buffers: Buffers^{b} = b
       def address: IpSocketAddress | UnixAddress = io.ops.localAddress(l)
       // The socket first, so that it is closed whatever becomes of the rest, and after its buffers are given back.
-      val accept: Resource[Connection] =
-        Connection.resource(buffers, Resource.bracket(next())(Connection.closeGracefully(_)))
+      def accept()(using s: Scope^, a: Async^): Connection^{s} = Connection.opened(buffers)(next())
 
   /** How many accepts may fail one after another before the server fails with the last of their failures, and how long
     * it pauses after the first of them: twice as long after each, up to the most.

@@ -5,6 +5,8 @@ import gears.async.io.Deadline
 import gears.async.io.Interface
 import gears.async.io.Io
 
+import language.experimental.captureChecking
+
 /** A deadline that can be moved (`Deadline`), and the stream of its passing: the timer of something that keeps one
   * deadline and recomputes it as things happen, as a connection does that must acknowledge within a time, or close when
   * it has been idle. The deadline is moved, never cancelled and set anew.

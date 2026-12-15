@@ -5,7 +5,9 @@ import gears.async.io.Fifos
 import gears.async.io.Io
 import gears.async.io.RegularFiles
 import gears.async.io.testkit.HostFiles
+import gears.async.io.testkit.HostPath
 import gears.async.streams.Chunk
+import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.Text
@@ -32,7 +34,8 @@ object GearsStreamFile {
   def read(path: String)(using io: Io[Fifos], async: Async, support: StreamApp.IoSupport): Unit = {
     import support.console.printLine
     printLine(s"attempt to open file $path")
-    fifo.reader(path, bufferSize = 1024).use { source =>
+    Scope {
+      val source = fifo.reader(path, bufferSize = 1024)
       // What one writer sent, to its end: nothing, while there is no writer.
       val writer = Stream.evalSink {
         var contents: Chunk[Byte] = Chunk.empty
@@ -53,7 +56,8 @@ object GearsStreamFile {
     import support.console.printLine
     val bytes = Text.encode(message, StandardCharsets.UTF_8)
     printLine(s"attempt to open file $path")
-    fifo.writer(path).use { sink =>
+    Scope {
+      val sink = fifo.writer(path)
       val writing = Stream
         .of(bytes)
         .repeat
@@ -68,6 +72,13 @@ object GearsStreamFile {
   /** How many bytes each of the reads made at once asks for. */
   private inline val Block = 4096
 
+  class HostDir(private[HostDir] val path: HostPath):
+    def resolve(rel: String): HostPath = path.resolve(rel)
+  object HostDir {
+    def makeDir(name: String)(using Scope^, Async^): HostDir^ =
+      Scope.bracket(HostDir(HostFiles.createTempDirectory("gears-stream-file")))(h => HostFiles.deleteDirectory(h.path))
+  }
+
   /** Writes `lines` lines to a file of its own from a stream, syncs it, and reads it back twice: from start to end as a
     * stream of lines, and in blocks read `parallelism` at once, put back in order (`parEvalMap`). The two must agree
     * with what was written.
@@ -78,8 +89,8 @@ object GearsStreamFile {
   )(using io: Io[RegularFiles], async: Async, support: StreamApp.IoSupport): Unit = {
     import support.console.printLine
     require(lines > 0 && parallelism > 0, "lines and parallelism are positive")
-    val dir = HostFiles.createTempDirectory("gears-stream-file")
-    try {
+    Scope {
+      val dir = HostDir.makeDir("gears-stream-file")
       val path = dir.resolve("lines.txt")
       HostFiles.write(path, Array.emptyByteArray) // opening a file neither makes it nor empties it
       def line(n: Int) = s"line $n of $lines"
@@ -88,7 +99,8 @@ object GearsStreamFile {
       // Written a hundred lines at a time, each write where the last ended, then synced.
       var written = 0L
       var writtenSum = 0L
-      file.open(path.toString, write = true).use { out =>
+      Scope {
+        val out = file.open(path.toString, write = true)
         Stream((1 to lines).grouped(100).toSeq*)
           .map(group => Text.encode(group.map(line(_) + "\n").mkString, StandardCharsets.UTF_8))
           .map { chunk =>
@@ -102,7 +114,8 @@ object GearsStreamFile {
       }
       printLine(s"wrote $lines lines, $written bytes, to $path, and synced")
 
-      file.open(path.toString, concurrency = parallelism).use { in =>
+      Scope {
+        val in = file.open(path.toString, concurrency = parallelism)
         // From start to end, as lines.
         val read = in.reads().through(Text.decoding(StandardCharsets.UTF_8)).through(Text.lines).runToList
         printLine(s"read back ${read.length} lines; the last: `${read.lastOption.getOrElse("")}`")
@@ -125,7 +138,7 @@ object GearsStreamFile {
         check(total == written && totalSum == writtenSum, s"$total bytes read in blocks, of $written written")
         check(in.read(written).isEmpty, "there is something past the end of the file")
       }
-    } finally HostFiles.deleteDirectory(dir)
+    }
   }
 
   private def check(ok: Boolean, what: => String): Unit =

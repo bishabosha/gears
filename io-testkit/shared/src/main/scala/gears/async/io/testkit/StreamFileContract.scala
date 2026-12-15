@@ -4,7 +4,7 @@ package testkit
 import gears.async.Async
 import gears.async.Future
 import gears.async.streams.Chunk
-import gears.async.streams.Resource
+import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.Text
@@ -20,10 +20,8 @@ trait StreamFileContract extends FileSystemFixture {
   private given StreamApp.IoSupport:
     object console extends Console:
       def printLine(msg: String)(using Async): Unit = ()
-    def buffers: Resource[Int => ByteBuffer] = Resource:
-      val arena = BufferArena.open()
-      Resource.onRelease(arena.close())
-      arena.allocate
+    def buffers()(using Scope, Async): Int => ByteBuffer =
+      Scope.bracket(BufferArena.open())(_.close()).allocate
 
   private def encoded(text: String): Chunk[Byte] = Text.encode(text, StandardCharsets.UTF_8)
   private def decoded(bytes: Chunk[Byte]): String = Text.decode(bytes, StandardCharsets.UTF_8)
@@ -34,12 +32,14 @@ trait StreamFileContract extends FileSystemFixture {
         val path = dir.resolve("written.txt")
         HostFiles.write(path, Array.emptyByteArray)
         val parts = List("first ", "x" * 5000, " last")
-        file.open(path.toString, write = true, bufferSize = 1024)(using io).use { out =>
+        Scope {
+          val out = file.open(path.toString, write = true, bufferSize = 1024)(using io)
           Stream(parts.map(encoded)*).through(out.writes()).foreachDrop
           out.sync()
         }
         assertEquals(HostFiles.readString(path), parts.mkString)
-        file.open(path.toString, bufferSize = 1024)(using io).use { in =>
+        Scope {
+          val in = file.open(path.toString, bufferSize = 1024)(using io)
           val chunks = in.reads().runToList
           assert(chunks.forall(c => c.size > 0 && c.size <= 1024), chunks.map(_.size).toString)
           assertEquals(chunks.map(decoded).mkString, parts.mkString)
@@ -54,12 +54,14 @@ trait StreamFileContract extends FileSystemFixture {
       running { io ?=>
         val path = dir.resolve("offsets.txt")
         HostFiles.write(path, "0123456789".getBytes(StandardCharsets.UTF_8))
-        file.open(path.toString, write = true, bufferSize = 4)(using io).use { out =>
+        Scope {
+          val out = file.open(path.toString, write = true, bufferSize = 4)(using io)
           out.write(3, encoded("abcdef")) // more than a buffer's worth, over what was there
           out.write(10, encoded("+end")) // and past the end
         }
         assertEquals(HostFiles.readString(path), "012abcdef9+end")
-        file.open(path.toString, bufferSize = 4)(using io).use { in =>
+        Scope {
+          val in = file.open(path.toString, bufferSize = 4)(using io)
           assertEquals(in.bufferSize, 4)
           assertEquals(decoded(in.read(0)), "012a") // a buffer's worth, when no more is asked for
           assertEquals(decoded(in.read(2, max = 9)), "2abcdef9+") // more than a buffer's worth
@@ -79,7 +81,8 @@ trait StreamFileContract extends FileSystemFixture {
         val path = dir.resolve("blocks.txt")
         val contents = (1 to 2000).map(n => s"line $n\n").mkString
         HostFiles.write(path, contents.getBytes(StandardCharsets.UTF_8))
-        file.open(path.toString, bufferSize = 256, concurrency = 2)(using io).use { in =>
+        Scope {
+          val in = file.open(path.toString, bufferSize = 256, concurrency = 2)(using io)
           val offsets = 0L.until(contents.length.toLong, 1000L)
           val blocks = Stream(offsets*).parEvalMap(8)(offset => in.read(offset, max = 1000)).runToList
           assertEquals(blocks.map(decoded).mkString, contents)
@@ -95,10 +98,10 @@ trait StreamFileContract extends FileSystemFixture {
     withTempDir { dir =>
       running { io ?=>
         intercept[java.io.IOException] {
-          file.open(dir.resolve("missing").toString)(using io).use(_.reads().foreachDrop)
+          Scope(file.open(dir.resolve("missing").toString)(using io).reads().foreachDrop)
         }
         intercept[java.io.IOException] {
-          file.open(dir.toString)(using io).use(_.reads().foreachDrop)
+          Scope(file.open(dir.toString)(using io).reads().foreachDrop)
         }
       }
     }

@@ -4,7 +4,7 @@ import language.experimental.captureChecking
 
 import gears.async.*
 import gears.async.default.given
-import gears.async.streams.{Resource, Stream}
+import gears.async.streams.{Scope, Stream}
 
 class Connection:
   def read(): Int = 1
@@ -12,15 +12,17 @@ class Connection:
 class Server(val first: Connection^, val second: Connection^):
   def serve(): Int = first.read() + second.read()
 
+def open()(using s: Scope^, a: Async^): Connection^{s} = Scope.bracket(Connection())(_.close())
+
 def test(using Async^): Unit =
-  val conn = Resource.bracket(Connection())(_.close())
-  val server: Resource[Server] = Resource(Server(conn.acquire(), conn.acquire()))
-  println(conn.use(c => c.read()))
-  println(server.use(s => s.serve()))
-  // A stream of what a resource reads, run within its use.
-  println(conn.use(c => Stream(1, 2).map(i => c.read() + i).runToList))
-  // And a resource used by a parallel stage's work, one for each element.
-  println(Stream(1, 2, 3).parEvalMap(2)(i => conn.use(c => c.read() + i)).runToList)
-  // The stream of what a resource reads, as a value: each run of it acquires the resource for as long as it lasts.
-  val reads: Stream[Int] = conn.stream(c => Stream(1, 2).map(i => c.read() + i))
+  println(Scope(open().read()))
+  // Something made of several, as one of the scope's.
+  def server()(using s: Scope^, a: Async^): Server^{s} = Scope.extend(Server(open(), open()))
+  println(Scope(server().serve()))
+  // A stream of what is read, run within the scope.
+  println(Scope { val c = open(); Stream(1, 2).map(i => c.read() + i).runToList })
+  // A scope for a parallel stage's work, one for each element.
+  println(Stream(1, 2, 3).parEvalMap(2)(i => Scope(open().read() + i)).runToList)
+  // The stream of what is read, as a value: each run of it opens a scope for as long as it lasts.
+  val reads: Stream[Int] = Stream.scoped { val c = open(); Stream(1, 2).map(i => c.read() + i) }
   println((Stream(0) ++ reads).runToList)

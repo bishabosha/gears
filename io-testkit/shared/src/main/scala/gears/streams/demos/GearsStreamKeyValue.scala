@@ -7,7 +7,7 @@ import gears.async.io.IpSocketAddress
 import gears.async.io.IpStreams
 import gears.async.io.UnixAddress
 import gears.async.io.UnixStreams
-import gears.async.streams.Resource
+import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.net.Connection
@@ -72,21 +72,19 @@ object GearsStreamKeyValue {
 
   /** Serves on an IP address. */
   def serve(address: IpSocketAddress)(using io: Io[IpStreams], async: Async^, support: StreamApp.IoSupport): Unit =
-    serve(tcp.bind(address))
+    Scope(serve(tcp.bind(address)))
 
   /** Serves on a Unix socket path: the same server, bound another way. */
   def serve(address: UnixAddress)(using io: Io[UnixStreams], async: Async^, support: StreamApp.IoSupport): Unit =
-    serve(unix.bind(address))
+    Scope(serve(unix.bind(address)))
 
-  private def serve(binding: Resource[StreamServer]^)(using async: Async^, support: StreamApp.IoSupport): Unit = {
+  private def serve(server: StreamServer^)(using async: Async^, support: StreamApp.IoSupport): Unit = {
     val store = new Store // shared by every session
-    binding.use { server =>
-      // Each connection as the stream of its session: closed when the session has ended.
-      val sessions = server.accepts.map(_.stream(session(_, store)))
-      (report("Key-value server is now listening for connections.") ++ sessions)
-        .parJoin(server.connections)
-        .foreachDrop
-    }
+    // Each connection as the stream of its session: closed when the session has ended.
+    val sessions = server.sessions(session(_, store))
+    (report("Key-value server is now listening for connections.") ++ sessions)
+      .parJoin(server.connections)
+      .foreachDrop
   }
 
   /** Sets a counter, increments it `count` times, then reads it back, all pipelined: the commands go out as the replies
@@ -96,16 +94,16 @@ object GearsStreamKeyValue {
       io: Io[IpStreams],
       async: Async^,
       support: StreamApp.IoSupport
-  ): Unit = run(tcp.connect(address), address.toString, count)
+  ): Unit = Scope(run(tcp.connect(address), address.toString, count))
 
   /** The same client, connected to a Unix socket path. */
   def run(address: UnixAddress, count: Int)(using
       io: Io[UnixStreams],
       async: Async^,
       support: StreamApp.IoSupport
-  ): Unit = run(unix.connect(address), address.toString, count)
+  ): Unit = Scope(run(unix.connect(address), address.toString, count))
 
-  private def run(connecting: Resource[Connection], address: String, count: Int)(using
+  private def run(server: Connection^, address: String, count: Int)(using
       async: Async^,
       support: StreamApp.IoSupport
   ): Unit = {
@@ -113,21 +111,18 @@ object GearsStreamKeyValue {
     require(count > 0, "count must be positive")
     val commands = "SET counter 0" +: Vector.fill(count)("INCR counter") :+ "GET counter"
     printLine(s"connection in progress to: $address")
-    connecting.use { server =>
-      val sending = Stream(commands.grouped(Burst).toSeq*)
-        .through(StreamFrames.encodeBatch)
-        .through(server.writes) ++ report(s"Pipelined ${commands.length} commands.")
-      val receiving = Stream.evalSink {
-        var received = 0
-        var last = ""
-        for reply <- server.reads.through(StreamFrames.decode()).take(commands.length) do
-          received += 1
-          last = reply
-        if received < commands.length then
-          throw new IOException(s"Server closed the connection after $received replies")
-        printLine(s"Received $received replies; last reply: `$last`")
-      }
-      sending.merge(receiving).foreachDrop // both, to the end of each
+    val sending = Stream(commands.grouped(Burst).toSeq*)
+      .through(StreamFrames.encodeBatch)
+      .through(server.writes) ++ report(s"Pipelined ${commands.length} commands.")
+    val receiving = Stream.evalSink {
+      var received = 0
+      var last = ""
+      for reply <- server.reads.through(StreamFrames.decode()).take(commands.length) do
+        received += 1
+        last = reply
+      if received < commands.length then throw new IOException(s"Server closed the connection after $received replies")
+      printLine(s"Received $received replies; last reply: `$last`")
     }
+    sending.merge(receiving).foreachDrop // both, to the end of each
   }
 }

@@ -9,8 +9,7 @@ import gears.async.streams.ByteChunk
 import gears.async.streams.ByteSink
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
-import gears.async.streams.Pipe
-import gears.async.streams.Resource
+import gears.async.streams.Scope
 import gears.async.streams.Stream
 
 import java.io.IOException
@@ -31,24 +30,24 @@ trait Connection extends ByteSource with ByteSink:
 
 object Connection:
 
-  /** A connection over `socket`, which is acquired with it and released with it, reading into and writing from two of
-    * `buffers`, held for as long as it is open.
+  /** A connection over the socket `open` opens, closed gracefully when the scope ends, reading into and writing from
+    * two of `buffers`, held until then.
     */
-  def resource(using
+  private[net] def opened(using
       io: Io[StreamSockets]
-  )(buffers: Buffers, socket: Resource[io.ops.Connection]): Resource[Connection] =
-    Resource:
+  )(buffers: Buffers^)(open: => io.ops.Connection)(using s: Scope^, a: Async^): Connection^{s} =
+    Scope.extend:
       // The socket first, so that it is closed whatever becomes of the rest, and after the buffers are given back.
-      over(buffers, socket.acquire())
+      over(buffers, Scope.bracket(open)(closeGracefully(_)))
 
-  /** A connection over `sock`, which is the caller's to close, after this block's buffers are given back. */
+  /** A connection over `sock`, which is the caller's to close, after this scope's buffers are given back. */
   private def over(using
       io: Io[StreamSockets]
-  )(buffers: Buffers, sock: io.ops.Connection^)(using o: Resource.Owner^, a: Async^): Connection^{o, sock} =
+  )(buffers: Buffers^, sock: io.ops.Connection^)(using o: Scope^, a: Async^): Connection^{o, sock} =
     // Two buffers for as long as the connection is open, one for each direction: an op is of one buffer, and each
     // direction has one op.
-    val rbuf = buffers.borrowed.acquire()
-    val wbuf = buffers.borrowed.acquire()
+    val rbuf = buffers.borrow()
+    val wbuf = buffers.borrow()
     val reader = ByteSource.reading(sock, rbuf, endsOnce = true)
     val writer = ByteSink.writing(sock, wbuf)
     new Connection {
