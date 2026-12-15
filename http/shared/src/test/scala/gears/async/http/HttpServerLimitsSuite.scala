@@ -1,0 +1,159 @@
+package gears.async.http
+
+import gears.async.Async
+import gears.async.Future
+import gears.async.io.Io
+import gears.async.io.IpAddress
+import gears.async.io.IpSocketAddress
+import gears.async.streams.ByteChunk
+import gears.async.streams.Scope
+import gears.async.streams.Shutdown
+import gears.async.streams.Stream
+import gears.async.streams.net.Connection
+import gears.async.streams.net.tcp
+
+import java.io.IOException
+import scala.concurrent.duration.*
+import scala.util.Success
+
+/** What a server asks of its clients, and how it stops: over TCP on the loopback, the clients speaking HTTP/1.1 over
+  * connections of their own, so that what becomes of a connection is seen.
+  */
+class HttpServerLimitsSuite extends IoSuite:
+
+  /** How a connection that is read ends, and after how long: "end", or "reset" for one that was dropped. */
+  private def ending(connection: Connection)(using Async): (String, FiniteDuration) =
+    val began = System.nanoTime()
+    val seen =
+      try if connection.readOrNull() == null then "end" else "data"
+      catch case _: IOException => "reset"
+    (if seen == "data" then seen else "closed", (System.nanoTime() - began).nanos)
+
+  private def get(http: Http1, target: String)(using Async): (ResponseHead, String) =
+    http.writeRequestHead(RequestHead("GET", target, Seq(Header("Host", "localhost"))))
+    val head = http.readResponseHead()
+    (head, new String(Http1.all(http.responseBody("GET", head)), "UTF-8"))
+
+  test("a client that asks nothing in time is closed on: before its first request, and between one and the next") {
+    Io.run(using backend):
+      Scope {
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        val settings = HttpServer.Settings(requestTimeout = 300.millis, idleTimeout = 600.millis)
+        val handler: HttpHandler = request => HttpResponse(200, Nil, HttpBody.text("ok"))
+        val serving = Future(HttpServer.serve(listener, handler, settings = settings))
+        val address = listener.address.asInstanceOf[IpSocketAddress]
+        // Nothing asked at all, and a head begun and never finished: each is given the time for a request.
+        val silent = Scope(ending(tcp.connect(address)))
+        assert(silent._1 == "closed" && silent._2 >= 250.millis && silent._2 < 2.seconds, s"saying nothing: $silent")
+        val slow = Scope:
+          val connection = tcp.connect(address)
+          connection.write(ByteChunk.wrap("GET / HTTP/1.1\r\nHost: loc".getBytes("UTF-8")))
+          ending(connection)
+        assert(slow._1 == "closed" && slow._2 >= 250.millis && slow._2 < 2.seconds, s"half a head: $slow")
+        // One that asks is answered, however long it took between, within the time a connection is kept for.
+        val kept = Scope:
+          val connection = tcp.connect(address)
+          val http = new Http1(connection)
+          val first = get(http, "/")
+          summon[Io[backend.Interface]].sleep(400) // longer than a request is given, shorter than a connection is kept
+          val second = get(http, "/")
+          (first._2, second._2, ending(connection))
+        assertEquals((kept._1, kept._2), ("ok", "ok"))
+        assert(kept._3._1 == "closed" && kept._3._2 >= 500.millis && kept._3._2 < 3.seconds, s"kept: ${kept._3}")
+        serving.cancel()
+      }
+  }
+
+  test("a body longer than the server takes is refused, whether it says its length or not") {
+    Io.run(using backend):
+      Scope {
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        val handler: HttpHandler =
+          request => HttpResponse(200, Nil, HttpBody.text(s"${Http1.all(request.body).length} bytes"))
+        val serving = Future(HttpServer.serve(listener, handler, settings = HttpServer.Settings(maxBody = 1000)))
+        val authority = s"localhost:${listener.address.asInstanceOf[IpSocketAddress].port}"
+        val client = HttpClient(gears.async.tls.TlsFixtures.trusting)
+        def post(body: HttpBody): (Int, String) = Scope:
+          val response = client.send(HttpRequest("POST", "http", authority, "/", Nil, body))
+          (response.status, new String(Http1.all(response.body), "UTF-8"))
+        val within = post(HttpBody.Bytes(new Array[Byte](1000)))
+        assertEquals(within, (200, "1000 bytes"))
+        val over = post(HttpBody.Bytes(new Array[Byte](1001)))
+        assertEquals(over._1, 413)
+        val pieces = Stream(Seq.fill(4)(ByteChunk.wrap(new Array[Byte](300)))*)
+        val streamed = post(HttpBody.Streamed(pieces))
+        assertEquals(streamed._1, 413)
+        val small = post(HttpBody.Streamed(Stream(ByteChunk.wrap(new Array[Byte](300)))))
+        assertEquals(small, (200, "300 bytes"))
+        serving.cancel()
+      }
+  }
+
+  test("a server asked to stop answers what it was asked, closes what waits, and returns when that is done") {
+    Io.run(using backend):
+      Scope {
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        val shutdown = Shutdown()
+        val asked = Future.Promise[Unit]()
+        val answer = Future.Promise[Unit]()
+        val handler: HttpHandler = request =>
+          if request.target == "/slow" then
+            asked.complete(Success(()))
+            answer.asFuture.await
+          HttpResponse(200, Nil, HttpBody.text(s"answered ${request.target}"))
+        val serving = Future(HttpServer.serve(listener, handler, shutdown = shutdown))
+        val address = listener.address.asInstanceOf[IpSocketAddress]
+        Scope {
+          // One connection that waits between requests, and one whose request is being answered.
+          val waiting = tcp.connect(address)
+          val first = get(new Http1(waiting), "/quick")
+          assertEquals(first._2, "answered /quick")
+          assert(Http1.keptAlive(first._1.version, first._1.headers))
+          val busy = new Http1(tcp.connect(address))
+          busy.writeRequestHead(RequestHead("GET", "/slow", Seq(Header("Host", "localhost"))))
+          asked.asFuture.await
+          val began = System.nanoTime()
+          shutdown.request()
+          val closed = ending(waiting)
+          assert(closed._1 == "closed" && closed._2 < 1.second, s"the connection that waited: $closed")
+          assert(serving.poll().isEmpty, "the server returned with a request unanswered")
+          answer.complete(Success(()))
+          val head = busy.readResponseHead()
+          val text = new String(Http1.all(busy.responseBody("GET", head)), "UTF-8")
+          assertEquals((head.status, text), (200, "answered /slow"))
+          assert(!Http1.keptAlive(head.version, head.headers), "the connection was kept by a server that is stopping")
+          val ended = serving.awaitResult
+          assert(ended.isSuccess, s"the server ended with $ended")
+          assert((System.nanoTime() - began).nanos < 10.seconds, "the server waited its time out")
+        }
+      }
+  }
+
+  test("a server asked to stop gives what it is answering a time, and stops it there") {
+    Io.run(using backend):
+      Scope {
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        val shutdown = Shutdown()
+        val asked = Future.Promise[Unit]()
+        val handler: HttpHandler = request =>
+          asked.complete(Success(()))
+          Future.Promise[Unit]().asFuture.await
+          HttpResponse(200)
+        val settings = HttpServer.Settings(grace = 300.millis)
+        val serving = Future(HttpServer.serve(listener, handler, settings = settings, shutdown = shutdown))
+        Scope {
+          val connection = tcp.connect(listener.address.asInstanceOf[IpSocketAddress])
+          new Http1(connection).writeRequestHead(RequestHead("GET", "/", Seq(Header("Host", "localhost"))))
+          asked.asFuture.await
+          val began = System.nanoTime()
+          shutdown.request()
+          val ended = serving.awaitResult
+          val took = (System.nanoTime() - began).nanos
+          assert(ended.isSuccess, s"the server ended with $ended")
+          assert(took >= 280.millis && took < 5.seconds, s"it stopped after ${took.toMillis} ms")
+          connection.endOfOutput()
+          val seen = ending(connection)
+          assertEquals(seen._1, "closed")
+        }
+      }
+  }

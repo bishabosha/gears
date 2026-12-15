@@ -1,8 +1,13 @@
 package gears.async.http
 
 import gears.async.Async
+import gears.async.io.Interface
+import gears.async.io.Io
+import gears.async.streams.Alarm
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
+import gears.async.streams.Scope
+import gears.async.streams.Shutdown
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
 import gears.async.streams.net.StreamServer
@@ -10,35 +15,126 @@ import gears.async.tls.TlsServer
 
 import java.io.IOException
 import java.util.concurrent.CancellationException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeoutException
+import scala.concurrent.duration.*
 import scala.util.Success
 import scala.util.control.NonFatal
 
 /** A server of HTTP over the streams' connections. */
 object HttpServer:
 
+  /** What a server asks of its clients, and gives them.
+    *
+    * @param requestTimeout
+    *   how long a client has to send the head of its first request, from when it connected
+    * @param idleTimeout
+    *   how long a connection is kept with nothing asked over it, after a response, for the head of the next request
+    * @param maxHead
+    *   the most bytes of a request's head, beyond which it is refused (431)
+    * @param maxBody
+    *   the most bytes of a request's body, beyond which it is refused (413)
+    * @param grace
+    *   how long the requests being answered when the server is asked to stop are given to be answered in
+    */
+  final case class Settings(
+      requestTimeout: FiniteDuration = 30.seconds,
+      idleTimeout: FiniteDuration = 60.seconds,
+      maxHead: Int = 64 * 1024,
+      maxBody: Long = Long.MaxValue,
+      grace: FiniteDuration = 30.seconds
+  )
+
+  /** A connection as the server keeps track of it: the one timer of its waits, and whether it waits for a request. */
+  private final class Session(val alarm: Alarm):
+    // When the wait it is in is over, on `System.nanoTime`'s clock: the alarm's deadline, but for when the alarm is
+    // moved to have the session look at whether the server is stopping.
+    @volatile var due = System.nanoTime() + Never
+    // Nothing is being answered, nor has any of the next request been taken.
+    @volatile var idle = false
+
+    def within(limit: FiniteDuration): Unit =
+      due = System.nanoTime() + limit.toNanos
+      alarm.moveTo(due)
+
+    def unlimited(): Unit =
+      due = System.nanoTime() + Never
+      alarm.moveTo(due)
+
+  private val Never = 365L * 24 * 3600 * 1_000_000_000L
+
+  /** A connection that waited for a request when the server was asked to stop: its end, and nobody's failure. */
+  private final class Stopped extends RuntimeException(null, null, false, false)
+
   /** Serves the connections that `listener` accepts with `handler`, each beside the others, as many at once as the
-    * listener has buffers for, until it is cancelled or the listener fails. With `tls`, each connection is secured with
-    * it first, and a client that fails at that is dropped.
+    * listener has buffers for, until it is cancelled, the listener fails, or `shutdown` is asked for. With `tls`, each
+    * connection is secured with it first, and a client that fails at that is dropped.
     * {{{
     * Scope(HttpServer.serve(tcp.bind(address), handler))
     * }}}
+    * A client that takes too long over the head of a request, or keeps a connection with nothing to ask, is closed on
+    * (`settings`): the times are for what the client is waited on for, and not for how long a handler takes or a body
+    * is sent for.
+    *
+    * When `shutdown` is asked for, no more connections are accepted, those that wait for a request are closed, and
+    * those being answered are answered, told that the connection ends there, and closed. The server then returns: when
+    * the last of them is done, or when their time is out (`settings.grace`), where those left are stopped. A handler
+    * that answers for as long as it is let, as one that sends events does, may look at `shutdown` itself.
     */
-  def serve(listener: StreamServer, handler: HttpHandler, tls: TlsServer | Null = null)(using Async): Unit =
+  def serve(
+      listener: StreamServer,
+      handler: HttpHandler,
+      tls: TlsServer | Null = null,
+      settings: Settings = Settings(),
+      shutdown: Shutdown = Shutdown()
+  )(using io: Io[Interface], async: Async): Unit =
+    val sessions = ConcurrentHashMap[Session, Session]()
     listener
-      .sessions { accepted =>
-        Stream
-          .scoped {
-            val connection = if tls == null then accepted else tls.secure(accepted)
-            Stream.evalSink(serve(connection, secure = tls != null, handler))
-          }
-          // What goes wrong with one connection is that connection's: its session's, so that a listener that fails
-          // to accept is still the server's failure.
-          .handleErrorWith {
-            case _: IOException => Stream.empty
-            case e              => throw e
-          }
-      }
+      .sessions(
+        { accepted =>
+          Stream
+            .scoped {
+              val session = Scope.bracket {
+                val session = new Session(Alarm(System.nanoTime() + Never))
+                sessions.put(session, session)
+                session
+              }(sessions.remove(_))
+              session.within(settings.requestTimeout) // which securing the connection is within, too
+              val served = Stream.evalSink {
+                val connection = if tls == null then accepted else tls.secure(accepted)
+                serve(connection, secure = tls != null, handler, settings, shutdown, session)
+              }
+              // The session's waits, each over when its time is out, or when the server is stopping.
+              val watch = session.alarm.expiries.evalSink { _ =>
+                if shutdown.requested && session.idle then throw new Stopped
+                else if System.nanoTime() - session.due >= 0 then
+                  throw new TimeoutException("The client was waited on for too long")
+                else session.alarm.moveTo(session.due)
+              }
+              served.concurrently(watch).handleErrorWith {
+                // A client that is given up on is not heard to its end.
+                case _: TimeoutException | _: Stopped =>
+                  accepted.abandon()
+                  Stream.empty
+                case e => throw e
+              }
+            }
+            // What goes wrong with one connection is that connection's: its session's, so that a listener that fails
+            // to accept is still the server's failure.
+            .handleErrorWith {
+              case _: IOException => Stream.empty
+              case e              => throw e
+            }
+        },
+        shutdown
+      )
       .parJoin(listener.connections)
+      // Asked to stop, each session is woken to look at whether it has anything to finish.
+      .concurrently(Stream.evalSink {
+        shutdown.join()
+        sessions.keySet().forEach(session => session.alarm.moveTo(System.nanoTime()))
+      })
+      .until(shutdown, settings.grace)
       .foreachDrop
 
   /** Serves `connection` with `handler`, speaking HTTP/1.1: one request after another, until the client ends the
@@ -46,26 +142,69 @@ object HttpServer:
     * secured one, which a request's scheme is by.
     */
   def serve(connection: Connection, secure: Boolean, handler: HttpHandler)(using Async): Unit =
-    val http = new Http1(connection)
+    serve(connection, secure, handler, Settings(), Shutdown(), null)
+
+  private def serve(
+      connection: Connection,
+      secure: Boolean,
+      handler: HttpHandler,
+      settings: Settings,
+      shutdown: Shutdown,
+      session: Session | Null
+  )(using Async): Unit =
+    val http = new Http1(connection, settings.maxHead)
     var more = true
     while more do
       more =
-        try exchange(http, secure, handler)
+        try exchange(http, secure, handler, settings, shutdown, session)
         catch
           case refused: HttpException =>
             // What could not be read is answered, and nothing more is read after it.
+            if session != null then session.unlimited()
             val response = HttpResponse(refused.status, Nil, HttpBody.text(refused.getMessage))
             try write(http, response, "GET", "HTTP/1.1", kept = false)
             catch case e: IOException => ()
             false
+      if more && session != null then session.within(settings.idleTimeout)
     connection.endOfOutput()
 
   /** One request and its response: whether the connection is kept for another. */
-  private def exchange(http: Http1, secure: Boolean, handler: HttpHandler)(using Async): Boolean =
-    val head = http.readRequestHead()
+  private def exchange(
+      http: Http1,
+      secure: Boolean,
+      handler: HttpHandler,
+      settings: Settings,
+      shutdown: Shutdown,
+      session: Session | Null
+  )(using Async): Boolean =
+    // Waiting for a request is where a server that is stopping leaves a connection: said first, and looked at after,
+    // so that either this or the session's watch finds the other.
+    if session != null then session.idle = true
+    val head = if shutdown.requested then null else http.readRequestHead()
+    if session != null then
+      session.idle = false
+      session.unlimited()
     if head == null then false
     else
-      val framed = http.requestBody(head)
+      if Http1.framed(head.headers) match
+          case Http1.Framing.Length(length) => length > settings.maxBody
+          case _                            => false
+      then throw new HttpException(s"A body of more than ${settings.maxBody} bytes", 413)
+      var exceeded = false
+      val framed =
+        val whole = http.requestBody(head)
+        if settings.maxBody == Long.MaxValue then whole
+        else
+          new ByteSource:
+            private var read = 0L
+            def readOrNull()(using Async): Chunk[Byte] | Null =
+              val chunk = whole.readOrNull()
+              if chunk != null then
+                read += chunk.size
+                if read > settings.maxBody then
+                  exceeded = true
+                  throw new HttpException(s"A body of more than ${settings.maxBody} bytes", 413)
+              chunk
       // A client that waits to be told before it sends its body is told as the body is first read.
       var waiting = head.header("Expect").exists(_.equalsIgnoreCase("100-continue"))
       val body =
@@ -92,7 +231,8 @@ object HttpServer:
           case e: HttpException         => HttpResponse(e.status, Nil, HttpBody.text(e.getMessage))
           case NonFatal(e)              => HttpResponse(500)
       // A body that was never asked for is not on its way: the connection is not read further.
-      val kept = !waiting && Http1.keptAlive(head.version, head.headers)
+      // And neither is one cut off for its length. A server that is stopping answers, and keeps nothing.
+      val kept = !waiting && !exceeded && !shutdown.requested && Http1.keptAlive(head.version, head.headers)
       write(http, response, head.method, head.version, kept)
 
   /** Writes `response`, to a request of `method` and `version`: whether the connection is kept after it. */
