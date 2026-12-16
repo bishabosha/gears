@@ -117,6 +117,8 @@ final class ConnectionHandle private (
 
   private[node] def shutdownOutput(): Unit = stream.shutdown()
 
+  private[node] def resetOnClose(): Unit = if !unix then stream.resetOnClose()
+
   private[node] def kind: SocketOption.Kind =
     if unix then SocketOption.Kind.UnixConnection else SocketOption.Kind.Connection
 

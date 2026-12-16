@@ -55,6 +55,9 @@ private[tls] trait Engine:
 
   def cipher: String
 
+  /** The peer's own certificate, encoded, if it gave one. */
+  def peerCertificate: Option[Array[Byte]]
+
   /** Gives back what it holds. Nothing is asked of it after. */
   def free(): Unit
 
