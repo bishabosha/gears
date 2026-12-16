@@ -109,8 +109,8 @@ For both, on 3.10.1, each in a file of its own, the rejections at the line that 
 | the body kept in `var kept: Option[ByteSource^]` | rejected | rejected |
 | the body kept in `var kept: Option[ByteSource^{C}]` | rejected | rejected |
 | a closure over the body kept outside | rejected | rejected |
-| the body kept in a field of something outside | rejected | not tried |
-| the server keeping an answer beyond the request's scope | rejected | (the same server) |
+| the body kept in a field of something outside | rejected | rejected |
+| the server keeping an answer beyond the request's scope | rejected | rejected |
 | an answer of one request's body given for a later request | rejected | rejected |
 
 Set aside on the way:
