@@ -46,6 +46,12 @@ object HttpServer:
     *   asked whether it is there (a ping), and how long it then has to say anything: after which the connection is
     *   given up, and what was being answered over it is stopped. It is how a client that went without a word is found
     *   out while a response goes on, as one of events does. With `null`, which is the default, it is not asked
+    * @param writeTimeout
+    *   how long a client has to take something of what it is sent, each time it is sent some: not how long a response
+    *   may take, which is as long as the client goes on reading it. A connection that takes nothing in that time is
+    *   reset, and what was being answered over it stopped; over HTTP/2, a request whose client reads other requests'
+    *   responses and not its own is given up alone (`RST_STREAM`). With `null`, a client that stops reading is waited
+    *   on
     */
   final case class Settings(
       requestTimeout: FiniteDuration = 30.seconds,
@@ -53,7 +59,8 @@ object HttpServer:
       maxHead: Int = 64 * 1024,
       maxBody: Long = Long.MaxValue,
       grace: FiniteDuration = 30.seconds,
-      keepAlive: FiniteDuration | Null = null
+      keepAlive: FiniteDuration | Null = null,
+      writeTimeout: FiniteDuration | Null = 60.seconds
   )
 
   /** A connection as the server keeps track of it: the one timer of its waits, and whether it waits for a request. */
@@ -219,6 +226,7 @@ object HttpServer:
     val agreed = connection match
       case secured: SecureConnection => secured.protocol.contains("h2")
       case _                         => false
+    connection.writeWithin(settings.writeTimeout)
     var seen = Array.emptyByteArray
     var matching = !secure && !agreed
     while matching && seen.length < Http2.Preface.length do
@@ -231,6 +239,7 @@ object HttpServer:
     if agreed || (matching && seen.length >= Http2.Preface.length) then
       val http2 = new Http2(connection, client = false, seen, settings.maxHead)
       http2.pinging(settings.keepAlive)
+      http2.sendingWithin(settings.writeTimeout)
       if session != null then
         session.idle = true
         // Trusted: the session is this connection's, and is done with when it is.

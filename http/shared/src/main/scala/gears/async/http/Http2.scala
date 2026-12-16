@@ -95,6 +95,8 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     var dropped = false // let go of from this end, which the peer is to be told whatever it has sent
     var due = Long.MaxValue // a client's: when whoever waits on the stream has waited long enough
     var late = false // it has
+    var sendDue = Long.MaxValue // when whoever waits for room to send more of it has waited long enough
+    var sendLate = false // it has
 
   // ---- Waiting, and reading
 
@@ -115,7 +117,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       else if reading.compareAndSet(false, true) then
         try
           if !synchronized(ready) then
-            if client || pingEvery != null then bound()
+            if client || pingEvery != null || stallWithin != null then bound()
             step()
         finally
           reading.set(false)
@@ -152,21 +154,40 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     */
   def pinging(every: FiniteDuration | Null): Unit = pingEvery = every
 
+  // How long the peer has to take something of what is written to it, and to make room for more of a stream.
+  @volatile private var stallWithin: FiniteDuration | Null = null
+
+  /** Gives the peer `limit` to take something of what is sent it, each time. A connection that takes nothing of a write
+    * in that time is given up, for all who wait on it, and reset. A stream the peer makes no room for in that time, by
+    * not reading what it was sent of it, or of the connection, has its write fail with a `TimeoutException`, the
+    * connection and the streams it does read as they were. With `null`, it is waited on.
+    */
+  def sendingWithin(limit: FiniteDuration | Null): Unit =
+    stallWithin = limit
+    connection.writeWithin(limit)
+
   // How long the read that is about to be made may take: until the first of those who wait has waited enough, or the
   // server is to be asked whether it is there.
   private def bound(): Unit =
     val head = headWithin
     val body = bodyWithin
     val ping = pingEvery
-    if head != null || body != null || ping != null then
+    val stall = stallWithin
+    if head != null || body != null || ping != null || stall != null then
       val shortest = math.min(
-        if head == null then Long.MaxValue else head.toNanos,
-        if body == null then Long.MaxValue else body.toNanos
+        math.min(
+          if head == null then Long.MaxValue else head.toNanos,
+          if body == null then Long.MaxValue else body.toNanos
+        ),
+        if stall == null then Long.MaxValue else stall.toNanos
       )
       val now = System.nanoTime()
       val (due, next) = synchronized {
         var due = Long.MaxValue
-        streams.values().forEach(flow => if flow.due < due then due = flow.due)
+        streams.values().forEach { flow =>
+          if flow.due < due then due = flow.due
+          if flow.sendDue < due then due = flow.sendDue
+        }
         val asking = ping != null && (client || !streams.isEmpty)
         (due, if !asking then Long.MaxValue else (if asked != 0L then asked else heard) + ping.nn.toNanos - now)
       }
@@ -301,7 +322,10 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       case e: TimeoutException =>
         synchronized {
           val now = System.nanoTime()
-          streams.values().forEach(flow => if flow.due <= now then flow.late = true)
+          streams.values().forEach { flow =>
+            if flow.due <= now then flow.late = true
+            if flow.sendDue <= now then flow.sendLate = true
+          }
         }
         quiet()
 
@@ -484,6 +508,12 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
   private def put(bytes: Array[Byte])(using Async^): Unit =
     val guard = writing.acquire()
     try connection.write(ByteChunk.wrap(bytes))
+    catch
+      // Part of a frame may have gone: nothing more can be said over the connection, by anyone.
+      case e: TimeoutException =>
+        fail(new IOException(s"The peer took nothing of what was written within $stallWithin", e))
+        told()
+        throw e
     finally guard.release()
 
   private def header(into: Array[Byte], at: Int, length: Int, kind: Int, flags: Int, stream: Int): Unit =
@@ -541,10 +571,17 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
   private def putData(flow: Flow, bytes: Array[Byte], last: Boolean)(using Async^): Unit =
     var offset = 0
     while offset < bytes.length do
-      await(dead || flow.reset != null || (sendWindow > 0 && flow.sendWindow > 0))
+      val stall = stallWithin
+      if stall != null then synchronized { flow.sendDue = System.nanoTime() + stall.toNanos }
+      await(dead || flow.reset != null || (sendWindow > 0 && flow.sendWindow > 0) || flow.sendLate)
       val size = synchronized {
+        val late = flow.sendLate
+        flow.sendDue = Long.MaxValue
+        flow.sendLate = false
         if flow.reset != null then throw flow.reset.nn
         if failure != null then throw failure.nn
+        if late && !(sendWindow > 0 && flow.sendWindow > 0) then
+          throw new TimeoutException(s"The peer made no room for more of the stream within $stall")
         val size =
           math.min(math.min(bytes.length - offset, peerFrame).toLong, math.min(sendWindow, flow.sendWindow)).toInt
         sendWindow -= size
