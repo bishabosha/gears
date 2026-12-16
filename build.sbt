@@ -82,7 +82,10 @@ lazy val jsWasmSettings = Seq(
       .Config()
       .withArgs(
         List(
-          "--stack-size=204800"
+          "--stack-size=204800",
+          // Without it, Node 26 (26.0.0 and 26.15.0) ends some test runs with "SuspendError: trying to suspend JS
+          // frames", at a plain await on a stack that is all Wasm: which run depends on the layout of the code.
+          "--experimental-wasm-growable-stacks"
         )
       )
     new NodeJSEnv(config)
