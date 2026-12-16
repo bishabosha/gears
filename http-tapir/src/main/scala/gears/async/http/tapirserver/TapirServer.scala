@@ -66,11 +66,12 @@ import sttp.ws.WebSocketFrame
   * of several parts are not taken or made yet.
   *
   * A web socket is an endpoint whose output is `webSocketBody` of `GearsStreams`: a function of the stream of what is
-  * received to the stream of what is sent, which is over HTTP/1.1 only, as web sockets are here. The socket is read
-  * whether or not the function reads what it is given, so pings are answered and its closing is seen, and it is pinged
-  * as the endpoint says (`autoPing`). When the other end closes it, the function's stream is stopped; a message that
-  * the endpoint cannot read closes it (1007). Messages come whole, and pings and pongs are the socket's own business:
-  * an endpoint that asks to be given them (`autoPongOnPing(false)`, `ignorePong(false)`) is one this server fails.
+  * received to the stream of what is sent, over HTTP/1.1 or as a stream of a connection that speaks HTTP/2. The socket
+  * is read whether or not the function reads what it is given, so pings are answered and its closing is seen, and it is
+  * pinged as the endpoint says (`autoPing`). When the other end closes it, the function's stream is stopped; a message
+  * that the endpoint cannot read closes it (1007). Messages come whole, and pings and pongs are the socket's own
+  * business: an endpoint that asks to be given them (`autoPongOnPing(false)`, `ignorePong(false)`) is one this server
+  * fails.
   *
   * What tapir has no word for is asked of the request, by inputs of this server's own: `connection`, `requestTrailers`
   * and `responseTrailers`. Tapir's own `connectionInfo` says whether the connection is secured and no more, its

@@ -277,6 +277,7 @@ class TapirServerSuite extends IoSuite:
     Io.run(using backend):
       for secure <- Seq(false, true) do
         serving(secure) { port =>
+          // Secured, the connection speaks HTTP/2 and the socket is a stream of it; plain, it is a connection of its own.
           val client = HttpClient(TlsFixtures.trusting)
           val at = s"${if secure then "wss" else "ws"}://localhost:$port"
           Scope:
@@ -291,6 +292,7 @@ class TapirServerSuite extends IoSuite:
           Scope:
             assertEquals(get(client, scheme, port, "/reversing").status, 400)
           assertEquals(Scope(text(get(client, scheme, port, "/hello?name=after").body)), "hello, after")
+          if secure then assertEquals(client.opened, 1)
         }
   }
 
