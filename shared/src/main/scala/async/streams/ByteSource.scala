@@ -7,6 +7,7 @@ import gears.async.io.Io
 
 import java.io.IOException
 import java.nio.ByteBuffer
+import scala.concurrent.duration.FiniteDuration
 
 import language.experimental.captureChecking
 import caps.unsafe.unsafeAssumePure
@@ -69,6 +70,20 @@ trait ByteSink:
 
 object ByteSource:
 
+  /** A source whose reads can be given a time. */
+  private[streams] trait Timed extends ByteSource:
+
+    /** Gives each read from here on `limit` to have something in, or no limit, with `null`: one that has nothing by
+      * then fails with a `TimeoutException`, and has read nothing.
+      */
+    def within(limit: FiniteDuration | Null): Unit
+
+    /** Gives the reads from here on until `nanoTime`, on `System.nanoTime`'s clock, between them: each has what is left
+      * until then, and one begun after it, or with nothing by then, fails with a `TimeoutException`. `within` takes it
+      * back.
+      */
+    def until(nanoTime: Long): Unit
+
   /** What is read from `handle` into `buf`, which is this source's for as long as it is used: one read op, performed by
     * one reader at a time. With `endsOnce` the end, once read, is the end from then on; without, each read asks again,
     * for what may have an end and then more, as a FIFO has between its writers.
@@ -79,18 +94,34 @@ object ByteSource:
       handle: io.ops.Readable^,
       buf: ByteBuffer^,
       endsOnce: Boolean
-  ): ByteSource^{handle, buf} =
+  ): Timed^{handle, buf} =
     val readOp = io.ops.read(handle, buf)
     val reading = Semaphore(1) // the op and its buffer are one reader's at a time
     var atEnd = false // under `reading`
-    new ByteSource:
+    @volatile var limit: FiniteDuration | Null = null
+    @volatile var by = 0L // when the reads are to be done by, or 0 where each has its own time, or none
+    def readSome()(using Async^): Unit =
+      val deadline = by
+      if deadline != 0L then
+        val left = deadline - System.nanoTime()
+        if left <= 0 then throw new java.util.concurrent.TimeoutException("Nothing more was read in the time there was")
+        io.perform(readOp, FiniteDuration(left, java.util.concurrent.TimeUnit.NANOSECONDS))
+      else
+        val within = limit
+        if within == null then io.perform(readOp) else io.perform(readOp, within)
+    new Timed:
+      def within(limit0: FiniteDuration | Null): Unit =
+        limit = limit0
+        by = 0L
+      def until(nanoTime: Long): Unit = by = if nanoTime == 0L then 1L else nanoTime
+
       def readOrNull()(using Async^): Chunk[Byte] | Null =
         val turn = reading.acquire()
         try
           if atEnd then null
           else
             buf.clear()
-            io.perform(readOp)
+            readSome()
             buf.flip()
             if buf.hasRemaining then ByteChunk.fromBuffer(buf) // copied: the buffer is for the next read
             else // a read that adds nothing is the end
@@ -104,7 +135,7 @@ object ByteSource:
           if atEnd then false
           else
             buf.clear()
-            io.perform(readOp)
+            readSome()
             buf.flip()
             if buf.hasRemaining then
               f(buf)
@@ -123,6 +154,12 @@ object ByteSink:
       */
     def once(body: Async^ ?=> Unit)(using Async^): Unit
 
+    /** Gives each write op from here on `limit` to take something in, or no limit, with `null`: one that has taken
+      * nothing by then fails with a `TimeoutException`. Some of what was being written may have gone and some not, so
+      * nothing more can be written after.
+      */
+    def within(limit: FiniteDuration | Null): Unit
+
   /** What is written to `handle` from `buf`, which is this sink's for as long as it is used: one write op, performed by
     * one writer at a time, a buffer's worth at a time.
     */
@@ -137,7 +174,13 @@ object ByteSink:
     // that writes from a buffer of its own does: under `writing`.
     var lentFrom: ByteBuffer | Null = null
     var lentOp: (io.ops.Op & gears.async.io.Repeatable) | Null = null
+    @volatile var limit: FiniteDuration | Null = null
+    def some(op: io.ops.Op)(using Async^): Unit =
+      val within = limit
+      if within == null then io.perform(op) else io.perform(op, within)
     new Turns:
+      def within(limit0: FiniteDuration | Null): Unit = limit = limit0
+
       def write(bytes: Chunk[Byte])(using Async^): Unit =
         val turn = writing.acquire()
         try
@@ -150,7 +193,7 @@ object ByteSink:
               buf.clear()
               ByteChunk.copyToBuffer(now, buf)
               buf.flip()
-              while buf.hasRemaining() do io.perform(writeOp) // a write may take only part of what remains
+              while buf.hasRemaining() do some(writeOp) // a write may take only part of what remains
               rest = later
           catch
             case e: Throwable =>
@@ -170,7 +213,7 @@ object ByteSink:
             lentOp = io.ops.write(handle, src)
             lentFrom = unsafeAssumePure(src) // kept to tell whether the next write is from the same one
           val op = lentOp.nn
-          try while src.hasRemaining() do io.perform(op)
+          try while src.hasRemaining() do some(op)
           catch
             case e: Throwable =>
               broken = e match
