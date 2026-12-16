@@ -12,6 +12,7 @@ import gears.async.http.HttpRequest
 import gears.async.http.HttpResponse
 import gears.async.http.HttpServer
 import gears.async.http.IoSuite
+import gears.async.http.Multipart
 import gears.async.http.ReceivedBody
 import gears.async.http.ServerSentEvent
 import gears.async.http.ServerSentEvents
@@ -36,6 +37,7 @@ import scala.concurrent.duration.*
 
 import sttp.model.StatusCode
 import sttp.tapir.CodecFormat
+import sttp.tapir.generic.auto.*
 import sttp.tapir.server.ServerEndpoint
 import sttp.ws.WebSocketFrame
 
@@ -142,6 +144,24 @@ class TapirServerSuite extends IoSuite:
       )
       .serverLogicSuccess[Direct](_ => (received: Stream[String]) => received)
 
+  /** The parts it is sent, as they come, sent back with their names in capitals and what they carry turned round. */
+  private val turning: Served =
+    endpoint.post
+      .in("turning")
+      .in(multipartBody)
+      .out(multipartBody)
+      .serverLogicSuccess[Direct] { parts =>
+        parts.map(part => part.copy(name = part.name.toUpperCase, body = part.body.reverse))
+      }
+
+  /** Parts read as what they are, by their names: text, a number, and bytes. */
+  private val filed: Served =
+    endpoint.post
+      .in("filed")
+      .in(multipartBody[TapirServerSuite.Filed])
+      .out(stringBody)
+      .serverLogicSuccess[Direct](filed => s"${filed.title} ${filed.count} ${filed.data.length}")
+
   private val whoami: Served =
     endpoint.get
       .in("whoami")
@@ -177,7 +197,22 @@ class TapirServerSuite extends IoSuite:
       }
 
   private def endpoints(using AsyncOperations) =
-    List(hello, version, failing, refusing, events, ticking, reversing, counting, pushing, ponging, whoami, trailed)
+    List(
+      hello,
+      version,
+      failing,
+      refusing,
+      events,
+      ticking,
+      reversing,
+      counting,
+      pushing,
+      ponging,
+      turning,
+      filed,
+      whoami,
+      trailed
+    )
 
   /** The endpoints served, plainly or secured, and where: `body` is given the port. */
   private def serving[T](secure: Boolean = false)(body: Int => (Scope, Async.Spawn) ?=> T)(using
@@ -374,6 +409,69 @@ class TapirServerSuite extends IoSuite:
       }
   }
 
+  test("a body of several parts is read into its parts, and made of them") {
+    Io.run(using backend):
+      serving() { port =>
+        for settings <- Seq(HttpClient.Settings(), second) do
+          val client = HttpClient(settings = settings)
+          def post(target: String, kind: String, body: Array[Byte]): (Int, Seq[Header], Array[Byte]) = Scope:
+            val request = HttpRequest(
+              "POST",
+              "http",
+              s"localhost:$port",
+              target,
+              Seq(Header("Content-Type", kind)),
+              HttpBody.Bytes(body)
+            )
+            val response = client.send(request)
+            (response.status, response.headers, Http1.all(response.body))
+          // Bytes of every value, which are a part's whatever they are: line ends, and dashes, and most of the boundary.
+          val every = Array.tabulate[Byte](600)(i => i.toByte) ++ "\r\n--xy\r\n--".getBytes(UTF_8)
+          val sent = new java.io.ByteArrayOutputStream
+          def line(line: String): Unit = sent.write((line + "\r\n").getBytes(UTF_8))
+          line("what comes before the first part is passed over")
+          line("--xyz")
+          line("Content-Disposition: form-data; name=\"title\"")
+          line("")
+          line("héllo; there")
+          line("--xyz")
+          line("Content-Disposition: form-data; name=\"data\"; filename=\"a \\\"b\\\"; c.bin\"")
+          line("Content-Type: application/octet-stream")
+          line("")
+          sent.write(every)
+          line("")
+          line("--xyz")
+          line("Content-Disposition: form-data; name=\"count\"")
+          line("")
+          line("42")
+          line("--xyz--")
+          val (status, headers, body) = post("/turning", "multipart/form-data; boundary=xyz", sent.toByteArray)
+          assertEquals(status, 200, new String(body, UTF_8))
+          // What it made says what is between its parts, and is read back as them: in whatever order tapir has them.
+          val kind = headers.find(_.name.equalsIgnoreCase("Content-Type")).map(_.value).getOrElse("")
+          assert(kind.startsWith("multipart/form-data; boundary=gears-"), kind)
+          val made = Multipart.parse(body, Multipart.boundary(kind).get)
+          assertEquals(made.flatMap(_.name).toSet, Set("TITLE", "DATA", "COUNT"))
+          def named(name: String) = made.find(_.name.contains(name)).get
+          assert(java.util.Arrays.equals(named("TITLE").body, "héllo; there".getBytes(UTF_8).reverse))
+          assertEquals(named("DATA").fileName, Some("a \"b\"; c.bin"))
+          assertEquals(named("DATA").contentType, Some("application/octet-stream"))
+          assert(java.util.Arrays.equals(named("DATA").body, every.reverse), "the bytes of a part")
+          assertEquals(named("COUNT").text, "24")
+          // Read as what an endpoint says its parts are.
+          val (filed, _, said) = post("/filed", "multipart/form-data; boundary=\"xyz\"", sent.toByteArray)
+          assertEquals((filed, new String(said, UTF_8)), (200, s"héllo; there 42 ${every.length}"))
+          // What is not such a body, or lacks a part an endpoint needs, is the request's fault.
+          assertEquals(post("/turning", "multipart/form-data", sent.toByteArray)(0), 400)
+          assertEquals(post("/turning", "multipart/form-data; boundary=other", sent.toByteArray)(0), 400)
+          val cut = sent.toByteArray.take(sent.size - 40)
+          assertEquals(post("/turning", "multipart/form-data; boundary=xyz", cut)(0), 400)
+          val one = "--xyz\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nalone\r\n--xyz--\r\n"
+          assertEquals(post("/filed", "multipart/form-data; boundary=xyz", one.getBytes(UTF_8))(0), 400)
+          assertEquals(Scope(text(get(client, "http", port, "/hello?name=after").body)), "hello, after")
+      }
+  }
+
   test("an endpoint is told of the connection its request came over, and how it is secured") {
     Io.run(using backend):
       serving() { port =>
@@ -411,3 +509,7 @@ class TapirServerSuite extends IoSuite:
             assertEquals(plain.body.trailers, Nil)
       }
   }
+
+object TapirServerSuite:
+  /** What an endpoint reads the parts of a body as. */
+  final case class Filed(title: String, count: Int, data: Array[Byte])

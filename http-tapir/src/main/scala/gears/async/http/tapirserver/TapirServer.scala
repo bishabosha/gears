@@ -10,6 +10,8 @@ import gears.async.http.HttpException
 import gears.async.http.HttpHandler
 import gears.async.http.HttpRequest
 import gears.async.http.HttpResponse
+import gears.async.http.Multipart
+import gears.async.http.MultipartPart
 import gears.async.http.ReceivedBody
 import gears.async.http.WebSocket
 import gears.async.http.WebSocketMessage
@@ -25,6 +27,7 @@ import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
+import java.nio.charset.StandardCharsets.ISO_8859_1
 import scala.util.Try
 
 import sttp.capabilities.Streams
@@ -32,6 +35,7 @@ import sttp.capabilities.WebSockets
 import sttp.model.HasHeaders
 import sttp.model.Header
 import sttp.model.Method
+import sttp.model.Part
 import sttp.model.QueryParams
 import sttp.model.Uri
 import sttp.monad.MonadError
@@ -62,8 +66,9 @@ import sttp.ws.WebSocketFrame
   * val hello = endpoint.get.in("hello").out(stringBody).serverLogicSuccess[Direct](_ => "hello")
   * Scope(HttpServer.serve(tcp.bind(address), TapirServer.handler(List(hello))))
   * }}}
-  * It makes requests and responses of tapir's out of those of `gears.async.http`, and nothing else. Bodies of files and
-  * of several parts are not taken or made yet.
+  * It makes requests and responses of tapir's out of those of `gears.async.http`, and nothing else. A body of several
+  * parts (`multipartBody`) is taken and made whole, in memory, up to what the endpoint allows (`maxLength`); bodies
+  * that are files are not taken or made yet, nor are parts that are.
   *
   * A web socket is an endpoint whose output is `webSocketBody` of `GearsStreams`: a function of the stream of what is
   * received to the stream of what is sent, over HTTP/1.1 or as a stream of a connection that speaks HTTP/2. The socket
@@ -158,8 +163,15 @@ object TapirServer:
         .put(Trailing, trailed)
       interpreter(Request(request, uri(request), attributes, incoming.connection.version)) match
         case RequestResult.Response(response, _) =>
-          val headers = response.headers.map(header => gears.async.http.Header(header.name, header.value))
           val body = response.body.getOrElse(HttpBody.Empty)
+          // A body of several parts says in its head what is between them, which only the body knows.
+          val between = TapirServer.between(body)
+          val headers = response.headers.map { header =>
+            val several = header.name.equalsIgnoreCase("Content-Type") && between.nonEmpty &&
+              header.value.trim.toLowerCase.startsWith("multipart/") && Multipart.boundary(header.value).isEmpty
+            gears.async.http
+              .Header(header.name, if several then s"${header.value}; boundary=${between.get}" else header.value)
+          }
           socket(body, Nil) match
             case Some((socket, after)) =>
               // The endpoint's answer is a web socket: whether the request asked for one is the socket's to say.
@@ -280,6 +292,14 @@ object TapirServer:
     def withUnderlying(underlying: Any): ServerRequest =
       copy(request = underlying.asInstanceOf[HttpRequest[ByteSource]])
 
+  /** What is between the parts of `body`, if it is a body of several parts made here: which its first line says. */
+  private def between(body: HttpBody): Option[String] = body match
+    case HttpBody.Listened(inner, _)                                                     => between(inner)
+    case HttpBody.Bytes(bytes) if bytes.length > 8 && bytes(0) == '-' && bytes(1) == '-' =>
+      val line = bytes.indexOf('\r'.toByte)
+      if line < 0 then None else Some(new String(bytes, 2, line - 2, ISO_8859_1)).filter(_.startsWith("gears-"))
+    case _ => None
+
   private def notYet(what: String): Nothing =
     throw new UnsupportedOperationException(s"$what is not taken or made by this server yet")
 
@@ -298,8 +318,36 @@ object TapirServer:
         case RawBodyType.InputStreamRangeBody =>
           val read = bytes
           RawValue(InputStreamRange(() => new ByteArrayInputStream(read)))
-        case RawBodyType.FileBody         => notYet("A body that is a file")
-        case _: RawBodyType.MultipartBody => notYet("A body of several parts")
+        case RawBodyType.FileBody               => notYet("A body that is a file")
+        case several: RawBodyType.MultipartBody =>
+          val boundary = request
+            .header("Content-Type")
+            .flatMap(Multipart.boundary)
+            .getOrElse(throw new HttpException("A body of several parts that does not say what is between them", 400))
+          val parts = Multipart.parse(bytes, boundary).flatMap { read =>
+            for
+              name <- read.name
+              kind <- several.partType(name)
+            yield Part(
+              name,
+              part(kind, read.body),
+              read.disposition - "name",
+              read.headers
+                .filterNot(_.name.equalsIgnoreCase("Content-Disposition"))
+                .map(header => Header(header.name, header.value))
+            )
+          }
+          RawValue(parts)
+
+    // What a part is to an endpoint, by the kind of body its codec reads.
+    private def part(kind: RawBodyType[?], bytes: Array[Byte]): Any = kind match
+      case RawBodyType.StringBody(charset)  => new String(bytes, charset)
+      case RawBodyType.ByteArrayBody        => bytes
+      case RawBodyType.ByteBufferBody       => ByteBuffer.wrap(bytes)
+      case RawBodyType.InputStreamBody      => new ByteArrayInputStream(bytes)
+      case RawBodyType.InputStreamRangeBody => InputStreamRange(() => new ByteArrayInputStream(bytes))
+      case RawBodyType.FileBody             => notYet("A part that is a file")
+      case _: RawBodyType.MultipartBody     => notYet("A part that is of several parts itself")
 
     def toStream(request: ServerRequest, maxBytes: Option[Long]): streams.BinaryStream =
       val source = body(request)
@@ -330,10 +378,34 @@ object TapirServer:
           val bytes = new Array[Byte](v.remaining)
           v.duplicate().get(bytes)
           HttpBody.Bytes(bytes)
-        case RawBodyType.InputStreamBody      => HttpBody.Bytes(all(v))
-        case RawBodyType.InputStreamRangeBody => HttpBody.Bytes(all(v.inputStreamFromRangeStart()))
-        case RawBodyType.FileBody             => notYet("A body that is a file")
-        case _: RawBodyType.MultipartBody     => notYet("A body of several parts")
+        case RawBodyType.InputStreamBody        => HttpBody.Bytes(all(v))
+        case RawBodyType.InputStreamRangeBody   => HttpBody.Bytes(all(v.inputStreamFromRangeStart()))
+        case RawBodyType.FileBody               => notYet("A body that is a file")
+        case several: RawBodyType.MultipartBody =>
+          // Told apart by what no part has in it: the handler reads it back from the body, for the head to say.
+          val parts = v.flatMap { part =>
+            several.partType(part.name).map { kind =>
+              val headers = Seq(gears.async.http.Header("Content-Disposition", part.contentDispositionHeaderValue)) ++
+                part.headers
+                  .filterNot(_.name.equalsIgnoreCase("Content-Disposition"))
+                  .map(header => gears.async.http.Header(header.name, header.value))
+              MultipartPart(headers, bytes(kind, part.body))
+            }
+          }
+          HttpBody.Bytes(Multipart.bytes(parts, Multipart.boundaryFor(parts)))
+
+    // The bytes of a part, by the kind of body its codec made.
+    private def bytes(kind: RawBodyType[?], value: Any): Array[Byte] = (kind, value) match
+      case (RawBodyType.StringBody(charset), text: String)  => text.getBytes(charset)
+      case (RawBodyType.ByteArrayBody, bytes: Array[Byte])  => bytes
+      case (RawBodyType.ByteBufferBody, buffer: ByteBuffer) =>
+        val bytes = new Array[Byte](buffer.remaining)
+        buffer.duplicate().get(bytes)
+        bytes
+      case (RawBodyType.InputStreamBody, stream: InputStream)          => all(stream)
+      case (RawBodyType.InputStreamRangeBody, range: InputStreamRange) => all(range.inputStreamFromRangeStart())
+      case (RawBodyType.FileBody, _)                                   => notYet("A part that is a file")
+      case _ => notYet("A part that is of several parts itself")
 
     def fromStreamValue(
         v: streams.BinaryStream,
