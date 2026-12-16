@@ -211,9 +211,31 @@ On 3.10.1, each in a file of its own, the server giving each request in a scope 
 | an answer of one request's body given for a later request | rejected, at the assignment | rejected, at the handler |
 | the server keeping an answer beyond the request's scope | rejected, at the assignment | |
 
-What it asks of the real types, none of it tried: `HttpRequest[+B]` is a case class with `body: B`, shared with the
-client, and a field of type `B` cannot be of `this`; so a server's request would be a class of its own. The real
-`HttpBody`, web sockets and the HTTP/2 server are not tried against it.
+**With `HttpRequest[+B]` over it.** The real `HttpRequest`, `HttpResponse` and `HttpBody` are kept as they are, and
+the capability is what a server gives, underneath them (`handler-scope-spikes/request-capability/wrapped`):
+
+```scala
+final class Incoming(val head: HttpRequest[Unit], source: ByteSource^):
+  def body: ByteSource^{this} = source
+  def request: HttpRequest[ByteSource^{this}] = head.copy(body = body)
+  def read[A](make: Array[Byte] -> A)(using Async^): HttpRequest[A]   // read to its end: plain data
+
+type Handler[C^] = (a: Async^) ?->{C} (incoming: Incoming^) ->{a, C} HttpResponse[HttpBody^{incoming, C}]
+
+object Handler:
+  def of[C^, A](make: Array[Byte] -> A)(
+      answer: (a: Async^) ?->{C} HttpRequest[A] ->{a, C} HttpResponse[HttpBody^{C}]
+  ): Handler[C] = (incoming: Incoming^) => answer(incoming.read(make))
+```
+
+Compiled, nothing cast: a handler of `HttpRequest[String]` as a bare lambda, one that keeps such requests in a `var`,
+the echo by `HttpBody.Source(incoming.request.body)` and by `HttpBody.Streamed(... .reads)` as bare lambdas, and a
+wrapper passing on an `Incoming` made of the first one's body. Rejected, with the parameter's type written (at the
+line that leaks) and bare (at the handler): `incoming.request` kept as `HttpRequest[ByteSource^{C}]` and as
+`HttpRequest[ByteSource^]`, its body kept, the `Incoming` kept, a closure over the body kept, an answer of one
+request's body given for a later request; and the server keeping an answer beyond the request's scope.
+
+Not tried against it: web sockets and upgrades, `ContentEncoding.handler`, and the HTTP/1 and HTTP/2 servers.
 
 ## As built
 
