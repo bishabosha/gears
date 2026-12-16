@@ -264,6 +264,18 @@ private[nio] object NioSockets {
         case network                                              => NioAddresses.of(network.getLocalAddress())
     finally socket.releaseWork()
   }
+
+  /** Has the close of a TCP connection reset it: no time to linger in, which is how the system is asked for one. */
+  def resetOnClose(socket: NioSocket): Unit = {
+    socket.claimWork()
+    try
+      socket.network match
+        case connection: SocketChannel
+            if connection.supportedOptions().contains(java.net.StandardSocketOptions.SO_LINGER) =>
+          connection.setOption(java.net.StandardSocketOptions.SO_LINGER, Integer.valueOf(0)): Unit
+        case _ => ()
+    finally socket.releaseWork()
+  }
 }
 
 /** This backend's datagram sockets, non-blocking, over the JDK's datagram channels. */

@@ -272,4 +272,8 @@ private[tls] object Platform:
 
     def cipher: String = engine.getSession.getCipherSuite
 
+    def peerCertificate: Option[Array[Byte]] =
+      try engine.getSession.getPeerCertificates.headOption.map(_.getEncoded)
+      catch case _: javax.net.ssl.SSLPeerUnverifiedException => None
+
     def free(): Unit = ()
