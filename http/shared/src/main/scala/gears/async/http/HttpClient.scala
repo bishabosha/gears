@@ -240,10 +240,9 @@ object HttpClient:
     *   and all that wait on it fail. With `null`, which is the default, it is not asked, and a server that went without
     *   a word is found out by the timeouts, or by the socket's keepalive
     * @param connectTimeout
-    *   how long a connection has to be made in, to whichever of the server's addresses answers: and, where it is
-    *   secured, what is left of that for each wait on the server while it is. What is not made in time fails the
-    *   request, with an `IOException` where no address answered, and a `TimeoutException` where one did and then said
-    *   nothing
+    *   how long a connection has to be made in, to whichever of the server's addresses answers, and, where it is
+    *   secured, to be secured in: the whole of it. What is not made in time fails the request, with an `IOException`
+    *   where no address answered, and a `TimeoutException` where one did and was not secured in time
     * @param writeTimeout
     *   how long a server has to take something of a request, each time it is sent some: one that takes nothing in that
     *   time fails the request with a `TimeoutException`, and its connection is reset. With `null`, which is the
