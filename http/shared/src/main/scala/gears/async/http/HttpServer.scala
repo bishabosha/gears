@@ -41,13 +41,19 @@ object HttpServer:
     *   the most bytes of a request's body, beyond which it is refused (413)
     * @param grace
     *   how long the requests being answered when the server is asked to stop are given to be answered in
+    * @param keepAlive
+    *   how long a client that speaks HTTP/2 may say nothing, while a request of its is being answered, before it is
+    *   asked whether it is there (a ping), and how long it then has to say anything: after which the connection is
+    *   given up, and what was being answered over it is stopped. It is how a client that went without a word is found
+    *   out while a response goes on, as one of events does. With `null`, which is the default, it is not asked
     */
   final case class Settings(
       requestTimeout: FiniteDuration = 30.seconds,
       idleTimeout: FiniteDuration = 60.seconds,
       maxHead: Int = 64 * 1024,
       maxBody: Long = Long.MaxValue,
-      grace: FiniteDuration = 30.seconds
+      grace: FiniteDuration = 30.seconds,
+      keepAlive: FiniteDuration | Null = null
   )
 
   /** A connection as the server keeps track of it: the one timer of its waits, and whether it waits for a request. */
@@ -185,6 +191,7 @@ object HttpServer:
         matching = Http2.prefaced(seen, 0, most)
     if agreed || (matching && seen.length >= Http2.Preface.length) then
       val http2 = new Http2(connection, client = false, seen, settings.maxHead)
+      http2.pinging(settings.keepAlive)
       if session != null then
         session.idle = true
         // Trusted: the session is this connection's, and is done with when it is.

@@ -207,6 +207,43 @@ class Http2Suite extends IoSuite:
         silent.cancel()
   }
 
+  test("a client that is quiet while it is answered is asked whether it is there, and given up if it says nothing") {
+    Io.run(using backend):
+      Scope:
+        val ended = Future.Promise[scala.util.Try[Unit]]()
+        val line = ByteChunk.wrap("tick\n".getBytes("UTF-8"))
+        val held: HttpHandler = HttpHandler: request =>
+          request.target match
+            case "/held" =>
+              val ticks = HttpBody.Streamed(Stream.ticks(1.second).map(_ => line))
+              HttpResponse(200, Nil, HttpBody.Listened(ticks, result => ended.complete(scala.util.Success(result))))
+            case _ =>
+              summon[AsyncOperations].sleep(400)
+              HttpResponse(200, Nil, HttpBody.text("at last"))
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        val settings = HttpServer.Settings(keepAlive = 100.millis)
+        val serving = Future(HttpServer.serve(listener, held, settings = settings))
+        val address = listener.address.asInstanceOf[IpSocketAddress]
+        val authority = s"localhost:${address.port}"
+        // A client that waits for its response reads, and so answers: it is there all the while, and after.
+        val client = HttpClient(settings = direct)
+        assertEquals(text(client, HttpRequest("GET", "http", authority, "/slow", Nil, HttpBody.Empty)), "at last")
+        summon[AsyncOperations].sleep(400) // with nothing under way, and nobody reading: not asked after
+        assertEquals(text(client, HttpRequest("GET", "http", authority, "/slow", Nil, HttpBody.Empty)), "at last")
+        assertEquals(client.opened, 1)
+        // And one that has the head of a response and reads no more of it: nothing answers for it.
+        Scope:
+          val http2 = new Http2(tcp.connect(address), client = true, Array.emptyByteArray, 64 * 1024)
+          val answer = http2.exchange(HttpRequest("GET", "http", authority, "/held", Nil, HttpBody.Empty))
+          assertEquals(answer.status, 200)
+          val began = System.nanoTime()
+          val result = ended.asFuture.await
+          val took = (System.nanoTime() - began).nanos
+          assert(result.isFailure, s"the response to a client that went quiet: $result")
+          assert(took < 2.seconds, s"given up after $took")
+        serving.cancel()
+  }
+
   test("a server that is asked to stop answers what it was asked, and takes no more") {
     Io.run(using backend):
       val shutdown = Shutdown()
