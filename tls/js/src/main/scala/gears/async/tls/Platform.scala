@@ -381,6 +381,8 @@ private final class NodeSecured(
   def peerAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = under.peerAddress
 
   def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = under.readWithin(limit)
+  def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit =
+    under.writeWithin(limit)
 
   def endOfOutput()(using Async): Unit =
     val turn = writing.acquire()
