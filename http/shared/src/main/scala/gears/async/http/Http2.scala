@@ -87,6 +87,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     var trailers = Seq.empty[Header] // what came after the body
     var ended = false // the peer has sent all it will
     var sent = false // and so has this end
+    var answering: Future[Unit] | Null = null // a server's: what answers it, to be stopped if the peer gives it up
     var reset: IOException | Null = null
     var window = Window // how much more the peer may send
     var consumed = 0 // what was taken and not yet said to be
@@ -217,6 +218,11 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
 
   // How many more frames the peer may send of those that cost it nothing and this end something, each an answer or a
   // stream undone: it is given them back as time goes by. Whoever reads the connection's.
+  // Under the lock: how many window updates the peer has sent, how many frames of data this end has, and how many
+  // streams there have been.
+  private var updates = 0L
+  private var dataSent = 0L
+  private var flows = 0L
   private var spare = Http2.Burst
   private var spared = System.nanoTime()
 
@@ -371,6 +377,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
           if refusing || streams.size >= Streams then true
           else
             val flow = new Flow(stream, peerWindow.toLong)
+            flows += 1
             flow.head = headers
             flow.ended = last
             streams.put(stream, flow)
@@ -386,13 +393,17 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       if stream == 0 then error("A reset of no stream", Protocol)
       idle("resets")
       val code = int(start)
-      synchronized {
+      val answering = synchronized {
         val flow = streams.get(stream)
         if flow != null && flow.reset == null then
           flow.reset =
             if code == RefusedStream then new Http2Refused("The request was not taken")
             else new IOException(s"The peer gave the stream up (${named(code)})")
+          flow.answering
+        else null
       }
+      // Nobody is left to answer: what was answering stops, and no longer counts against what the peer may ask.
+      if answering != null then answering.cancel()
     case Settings =>
       if stream != 0 then error("Settings that are of a stream", Protocol)
       if (flags & Ack) != 0 then
@@ -452,6 +463,11 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       val more = int(start) & 0x7fffffff
       if more == 0 then error("A window update of nothing", Protocol)
       synchronized {
+        // Room is given back for data that was sent, and for streams begun: a peer with more of it to give than
+        // those account for gives it to no purpose but to be read.
+        updates += 1
+        if updates > Http2.Updates * (1 + flows + dataSent) then
+          error("More window updates than there was anything sent to make room for", EnhanceYourCalm)
         if stream == 0 then
           sendWindow += more
           if sendWindow > Int.MaxValue then error("A window larger than a window can be", FlowControl)
@@ -537,7 +553,10 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       }
       val end = last && offset + size == bytes.length
       put(framed(Data, if end then EndStream else 0, flow.id, bytes, offset, size))
-      if end then synchronized(flow.sent = true)
+      synchronized {
+        dataSent += 1
+        if end then flow.sent = true
+      }
       offset += size
     if last && bytes.length == 0 then
       synchronized {
@@ -776,6 +795,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
         if finished || peerLeft != Int.MaxValue then throw new Http2Refused("The server is leaving")
         if streams.size >= peerStreams then throw new Http2Refused("The server takes no more requests at once")
         val flow = new Flow(nextStream, peerWindow.toLong)
+        flows += 1
         nextStream += 2
         streams.put(flow.id, flow)
         flow
@@ -825,7 +845,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
         while flow != null do
           val serving = flow
           busy(true)
-          Future {
+          val answering = Future {
             // What the client is told if the stream is let go before its response has ended: that it was cut, where
             // the response failed, which is how it knows that what it has is not all of it.
             var code = NoError
@@ -840,6 +860,12 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
               catch case _: CancellationException => ()
               if active == 0 then busy(false)
           }
+          // Given up already, or since: it is stopped, as it is when that comes later.
+          val gone = synchronized {
+            serving.answering = unsafeAssumePure(answering)
+            serving.reset != null
+          }
+          if gone then answering.cancel()
           flow = synchronized(accepted.pollFirst())
         more = !synchronized(dead)
     }
@@ -983,6 +1009,9 @@ private[http] object Http2:
   /** How many frames that ask for nothing a peer may send at once, and how many more each second after. */
   private[http] inline val Burst = 1000
   private[http] inline val Refill = 50
+
+  /** How many window updates a peer may send for each frame of data it was sent, and each stream there has been. */
+  private[http] inline val Updates = 10
 
   inline val NoError = 0
   private inline val Protocol = 1
