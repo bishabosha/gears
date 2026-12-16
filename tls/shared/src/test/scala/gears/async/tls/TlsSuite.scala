@@ -197,18 +197,52 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
               val connection = server.secure(far)
               val heard = string(connection.readOrNull())
               connection.write(text(heard.reverse))
-              heard
+              (heard, connection.peerCertificate.map(_.toSeq))
+            }
+          }
+          val servers = Scope {
+            val connection = client.secure(near, "localhost")
+            connection.write(text("hello"))
+            assertEquals(string(connection.readOrNull()), "olleh")
+            connection.peerCertificate.map(_.toSeq)
+          }
+          val (heard, clients) = serving.await
+          assertEquals(heard, "hello")
+          // Each end has the other's certificate, as it is encoded: here they are the one certificate.
+          assertEquals(clients, Some(encoded(TlsPems.localhostCertificate)))
+          assertEquals(servers, Some(encoded(TlsPems.localhostCertificate)))
+        }
+      }
+  }
+
+  test("a client that was asked for no certificate has given none") {
+    Async.fromSync:
+      val (near, far) = pair()
+      Scope {
+        val server = Tls.server(localhost)
+        Scope {
+          val client = Tls.client(clientWithCertificate)
+          val serving = Future {
+            Scope {
+              val connection = server.secure(far)
+              connection.write(text(string(connection.readOrNull())))
+              connection.peerCertificate.map(_.toSeq)
             }
           }
           Scope {
             val connection = client.secure(near, "localhost")
             connection.write(text("hello"))
-            assertEquals(string(connection.readOrNull()), "olleh")
+            assertEquals(string(connection.readOrNull()), "hello")
           }
-          assertEquals(serving.await, "hello")
+          assertEquals(serving.await, None)
         }
       }
   }
+
+  /** The first certificate of `pem`, as it is encoded. */
+  private def encoded(pem: String): Seq[Byte] =
+    val lines = pem.linesIterator.map(_.trim).dropWhile(!_.startsWith("-----BEGIN")).drop(1)
+    java.util.Base64.getDecoder.decode(lines.takeWhile(!_.startsWith("-----END")).mkString).toSeq
 
   /** What a client is told by a server that refused its certificate, or its lack of one: its handshake fails, or, as
     * with TLS 1.3, its next read does.

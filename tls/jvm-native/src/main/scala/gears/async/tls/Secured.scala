@@ -132,6 +132,20 @@ private[tls] final class Secured(engine: Engine^, under: Connection^) extends Se
   def write(bytes: Chunk[Byte])(using Async^): Unit =
     if bytes.nonEmpty then writeBuffer(ByteBuffer.wrap(bytes.toArray))
 
+  def abandon(): Unit = under.abandon()
+
+  def reset(): Unit = under.reset()
+
+  def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = under.localAddress
+
+  def peerAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = under.peerAddress
+
+  def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = under.readWithin(limit)
+
+  def readUntil(nanoTime: Long): Unit = under.readUntil(nanoTime)
+
+  def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = under.writeWithin(limit)
+
   def endOfOutput()(using Async^): Unit =
     val turn = writing.acquire()
     try
@@ -178,6 +192,7 @@ private[tls] final class Secured(engine: Engine^, under: Connection^) extends Se
   def protocol: Option[String] = locked(engine.protocol)
   def version: String = locked(engine.version)
   def cipher: String = locked(engine.cipher)
+  def peerCertificate: Option[Array[Byte]] = locked(engine.peerCertificate)
 
 private[tls] object Secured:
 

@@ -134,6 +134,11 @@ object ReferenceOps
     else Addresses.ip(handle.socket.getRemoteAddress())
   }
 
+  def resetOnClose(handle: ConnectionHandle): Unit = {
+    handle.checkOpen()
+    if !handle.unix then handle.socket.setOption(java.net.StandardSocketOptions.SO_LINGER, Integer.valueOf(0)): Unit
+  }
+
   def connect(address: IpSocketAddress, options: SocketOptions, into: Slot[ConnectionHandle]): RefOp = {
     Addresses.checked(address)
     Options.check(options, Kind.Connection)

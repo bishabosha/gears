@@ -4,7 +4,8 @@
 # `uncaught*`: what leaks and compiles all the same, kept so that it is known when one of them no longer does.
 #
 # Run from the repository's root, after `sbt rootJVM/compile`. Needs `scala-cli`. Where there is a TLS module, its
-# cases (`tls/shared/src/test/rejected`) are checked too, after `sbt tlsJVM/compile`.
+# cases (`tls/shared/src/test/rejected`) are checked too, after `sbt tlsJVM/compile`, and likewise an HTTP module's
+# (`http/shared/src/test/rejected`), after `sbt httpJVM/compile`.
 classes=target/out/jvm/scala-3.10.1/gears/classes
 here=$(dirname "$0")
 [ -d "$classes" ] || { echo "no classes at $classes: run sbt rootJVM/compile first"; exit 2; }
@@ -15,6 +16,13 @@ if [ -d "$tls" ]; then
   [ -d "$tlsClasses" ] || { echo "no classes at $tlsClasses: run sbt tlsJVM/compile first"; exit 2; }
   classes="$classes:$tlsClasses"
   files="$files $tls/*.scala"
+fi
+http=http/shared/src/test/rejected
+if [ -d "$http" ]; then
+  httpClasses=target/out/jvm/scala-3.10.1/gears-http/classes
+  [ -d "$httpClasses" ] || { echo "no classes at $httpClasses: run sbt httpJVM/compile first"; exit 2; }
+  classes="$classes:$httpClasses"
+  files="$files $http/*.scala"
 fi
 root=$(pwd)
 classpath=$(echo "$classes" | sed "s|^|$root/|; s|:|:$root/|g")

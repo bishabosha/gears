@@ -9,6 +9,7 @@ import gears.async.io.StreamSockets
 import gears.async.io.UnixAddress
 import gears.async.streams.Buffers
 import gears.async.streams.Scope
+import gears.async.streams.Shutdown
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 
@@ -51,6 +52,27 @@ sealed trait StreamServer:
       serve: (c: Connection^) ->{C} Stream[B]^{c, C}
   ): Stream[Stream[B]^{this, C}]^{this, C} =
     Stream(Stream.scoped(serve(accept()))).repeat
+
+  /** The server's work until `shutdown` is asked for, and then what is left of it: no more connections are accepted
+    * from there, those that wait to accept one end with none, and the streams of the connections that were accepted run
+    * to their own ends. So joined, the server's stream ends once the last of its clients is served:
+    * {{{
+    * server.sessions(serve, shutdown).parJoin(server.connections).until(shutdown, grace = 10.seconds)
+    * }}}
+    * where the `until` stops those that are not done in time. What `serve` makes may look at `shutdown` itself, to end
+    * sooner: a connection that is kept between one request and the next is one nobody waits on.
+    */
+  final def sessions[B, C^](
+      serve: (c: Connection^) ->{C} Stream[B]^{c, C},
+      shutdown: Shutdown
+  ): Stream[Stream[B]^{this, C}]^{this, C} =
+    val session: Stream[B]^{this, C} = Stream.scoped {
+      // The accept alone is what the request stops. A connection accepted as it came is closed with the scope.
+      shutdown.interrupts(accept()) match
+        case Some(connection) => serve(connection)
+        case None             => Stream.empty
+    }
+    Stream(session).repeat.takeWhile(_ => !shutdown.requested)
 
 object StreamServer:
 
