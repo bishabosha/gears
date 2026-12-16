@@ -215,6 +215,8 @@ object HttpClient:
     *   how long a server has to take something of a request, each time it is sent some: one that takes nothing in that
     *   time fails the request with a `TimeoutException`, and its connection is reset. With `null`, which is the
     *   default, a server that stops reading is waited on
+    * @param http2Limits
+    *   how much a server that speaks HTTP/2 may send of what asks for nothing, before its connection is given up
     */
   final case class Settings(
       responseTimeout: FiniteDuration | Null = 60.seconds,
@@ -226,7 +228,8 @@ object HttpClient:
       socket: SocketOptions = SocketOptions.default,
       keepAlive: FiniteDuration | Null = null,
       connectTimeout: FiniteDuration = 30.seconds,
-      writeTimeout: FiniteDuration | Null = null
+      writeTimeout: FiniteDuration | Null = null,
+      http2Limits: Http2Limits = Http2Limits()
   )
 
   /** Where a connection is to: whether it is secured, the host, and the port. */
@@ -287,6 +290,7 @@ object HttpClient:
         http2.within(settings.responseTimeout, settings.bodyTimeout)
         http2.pinging(settings.keepAlive)
         http2.sendingWithin(settings.writeTimeout)
+        http2.limiting(settings.http2Limits)
         new Kept(kept, null, http2)
       else new Kept(kept, new Http1(kept), null)
     }

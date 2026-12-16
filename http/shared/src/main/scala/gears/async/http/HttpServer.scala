@@ -52,6 +52,8 @@ object HttpServer:
     *   reset, and what was being answered over it stopped; over HTTP/2, a request whose client reads other requests'
     *   responses and not its own is given up alone (`RST_STREAM`). With `null`, a client that stops reading is waited
     *   on
+    * @param http2Limits
+    *   how much a client that speaks HTTP/2 may send of what asks for nothing, before its connection is ended
     */
   final case class Settings(
       requestTimeout: FiniteDuration = 30.seconds,
@@ -60,7 +62,8 @@ object HttpServer:
       maxBody: Long = Long.MaxValue,
       grace: FiniteDuration = 30.seconds,
       keepAlive: FiniteDuration | Null = null,
-      writeTimeout: FiniteDuration | Null = 60.seconds
+      writeTimeout: FiniteDuration | Null = 60.seconds,
+      http2Limits: Http2Limits = Http2Limits()
   )
 
   /** A connection as the server keeps track of it: the one timer of its waits, and whether it waits for a request. */
@@ -240,6 +243,7 @@ object HttpServer:
       val http2 = new Http2(connection, client = false, seen, settings.maxHead)
       http2.pinging(settings.keepAlive)
       http2.sendingWithin(settings.writeTimeout)
+      http2.limiting(settings.http2Limits)
       if session != null then
         session.idle = true
         // Trusted: the session is this connection's, and is done with when it is.

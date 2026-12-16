@@ -311,6 +311,9 @@ class Http2Suite extends IoSuite:
 
   private def ping = frame(6, 0, 0, new Array[Byte](8))
 
+  /** How many frames that ask for nothing a peer may send at once, unless a server says otherwise. */
+  private val Burst = Http2Limits().idleFrames
+
   test(
     "a client that sends more pings than it has any use for has its connection ended, and one that sends some has not"
   ) {
@@ -318,8 +321,8 @@ class Http2Suite extends IoSuite:
       serving() { (authority, _) =>
         val port = authority.substring(authority.indexOf(':') + 1).toInt
         assertEquals(sent(port, Seq.fill(200)(ping), 200), (200, None))
-        val (answered, left) = sent(port, Seq.fill(3 * Http2.Burst)(ping), 3 * Http2.Burst)
-        assert(answered < Http2.Burst + 200, s"$answered pings were answered")
+        val (answered, left) = sent(port, Seq.fill(3 * Burst)(ping), 3 * Burst)
+        assert(answered < Burst + 200, s"$answered pings were answered")
         assertEquals(left, Some(11), "why the server left: ENHANCE_YOUR_CALM")
       }
   }
@@ -337,11 +340,64 @@ class Http2Suite extends IoSuite:
         for (name, one) <- kinds do
           // Some, and then a ping to see that the server is still there: and far too many, after which it is not.
           assertEquals(sent(port, Seq.fill(200)(one) :+ ping, 1), (1, None), name)
-          assertEquals(sent(port, Seq.fill(3 * Http2.Burst)(one) :+ ping, 1), (0, Some(11)), name)
+          assertEquals(sent(port, Seq.fill(3 * Burst)(one) :+ ping, 1), (0, Some(11)), name)
         // They are counted together: too many between them is too many.
-        val mixed = Seq.fill(Http2.Burst)(kinds.map(_(1))).flatten
+        val mixed = Seq.fill(Burst)(kinds.map(_(1))).flatten
         assertEquals(sent(port, mixed :+ ping, 1), (0, Some(11)), "of each, in turn")
       }
+  }
+
+  test("a server holds its clients to the limits it was given, stricter or laxer than they are otherwise") {
+    Io.run(using backend):
+      def pinged(limits: Http2Limits, pings: Int): (Int, Option[Int]) =
+        serving(settings = HttpServer.Settings(http2Limits = limits)) { (authority, _) =>
+          val port = authority.substring(authority.indexOf(':') + 1).toInt
+          sent(port, Seq.fill(pings)(ping), pings)
+        }
+      // Stricter: twenty at once and none given back, where a thousand would otherwise be nothing. The settings a
+      // client begins with are one of them.
+      val strict = Http2Limits(idleFrames = 20, idleFramesPerSecond = 0)
+      assertEquals(pinged(strict, 19), (19, None))
+      val (answered, left) = pinged(strict, 200)
+      assertEquals(left, Some(11))
+      assert(answered <= 20, s"$answered pings were answered, of the 20 there were to be")
+      // Laxer: three times what would otherwise end the connection, all answered.
+      val lax = Http2Limits(idleFrames = 4 * Burst)
+      assertEquals(pinged(lax, 3 * Burst), (3 * Burst, None))
+      // And of window updates: more than there would otherwise be, and all taken.
+      val updates = Seq.fill(200)(frame(8, 0, 0, Array[Byte](0, 0, 0, 1)))
+      val taking = serving(settings = HttpServer.Settings(http2Limits = Http2Limits(windowUpdatesPerFrame = 500))) {
+        (authority, _) => sent(authority.substring(authority.indexOf(':') + 1).toInt, updates :+ ping, 1)
+      }
+      assertEquals(taking, (1, None))
+      intercept[IllegalArgumentException](Http2Limits(idleFrames = 0))
+      intercept[IllegalArgumentException](Http2Limits(idleFramesPerSecond = -1))
+      intercept[IllegalArgumentException](Http2Limits(windowUpdatesPerFrame = 0))
+  }
+
+  test("a client holds its servers to the limits it was given, too") {
+    Io.run(using backend):
+      // A server that answers nothing, and sends two hundred pings.
+      def asked(limits: Http2Limits): Throwable = Scope:
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        val pinging = Future:
+          Scope:
+            val connection = listener.accept()
+            val out = new java.io.ByteArrayOutputStream()
+            out.write(frame(4, 0, 0, Array.emptyByteArray))
+            for _ <- 1 to 200 do out.write(ping)
+            connection.write(ByteChunk.wrap(out.toByteArray))
+            while connection.readOrNull() != null do ()
+        val authority = s"localhost:${listener.address.asInstanceOf[IpSocketAddress].port}"
+        val client = HttpClient(settings = direct.copy(responseTimeout = 1.second, http2Limits = limits))
+        val failed = scala.util.Try(text(client, HttpRequest("GET", "http", authority, "/", Nil, HttpBody.Empty)))
+        pinging.cancel()
+        failed.failed.get
+      // As it is otherwise, they are nothing, and what fails the request is that it is not answered.
+      val patient = asked(Http2Limits())
+      assert(patient.isInstanceOf[java.util.concurrent.TimeoutException], s"with room for them: $patient")
+      val strict = asked(Http2Limits(idleFrames = 20, idleFramesPerSecond = 0))
+      assert(strict.isInstanceOf[java.io.IOException] && strict.getMessage.contains("pings"), s"with none: $strict")
   }
 
   test("a client that gives back room it was sent nothing to make has its connection ended") {
