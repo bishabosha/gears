@@ -66,7 +66,66 @@ call's own and cannot be kept:
 def streamed[C^](answer: (a: Async^) ?->{C} ByteSource^ ->{a, C} HttpResponse[HttpBody^{C}]): HttpHandlerOf[C]^{C}
 ```
 
-Such a lambda cannot answer with the body it was given (the echo): for that the trait is written out.
+As first written, with the body's capture set left out of the result, such a lambda could not answer with the body it
+was given (the echo). It can: see "The echo, as a lambda" below.
+
+## The echo, as a lambda
+
+A route that answers with the body it was given, written as a lambda, with nothing cast and every way of keeping the
+body still rejected. Two forms do it (`handler-scope-spikes/echo`).
+
+**The body as the lambda's parameter, its type written.** The function's type names the body in its result:
+
+```scala
+def streamed[C^](path: String)(
+    answer: (a: Async^) ?->{C} (body: ByteSource^) ->{a, C} Out[{body, C}]
+): Route[C]^{C}
+
+Route.streamed("/echo")((body: ByteSource^) => Res(200, Some(body)))
+```
+
+The `: ByteSource^` is needed. Without it (`body => Res(200, Some(body))`) the lambda is rejected, "capability
+`fresh` cannot flow into capture set {body, C}": under the `Async` context function the parameter's type is inferred
+with a capture set of its own. Without the context function the bare lambda compiles, but then the route has no
+`Async` to read with.
+
+**The body at hand, as `Async` is.** The body is a context parameter beside `Async`, so the function type is one
+dependent context function, and is not curried:
+
+```scala
+def streamed[C^](path: String)(answer: (a: Async^, body: ByteSource^) ?->{C} Out[{body, C}]): Route[C]^{C}
+def body(using it: ByteSource^): ByteSource^{it} = it
+
+Route.streamed("/echo")(Res(200, Some(Route.body)))
+```
+
+No parameter is written at all. Whether that is still "a lambda" is a matter of taste: it is a block.
+
+For both, on 3.10.1, each in a file of its own, the rejections at the line that leaks:
+
+| Case | parameter | at hand |
+|---|---|---|
+| the router, the echo, a route that reads, the server with no cast | compiles | compiles |
+| the body kept in `var kept: Option[ByteSource^]` | rejected | rejected |
+| the body kept in `var kept: Option[ByteSource^{C}]` | rejected | rejected |
+| a closure over the body kept outside | rejected | rejected |
+| the body kept in a field of something outside | rejected | not tried |
+| the server keeping an answer beyond the request's scope | rejected | (the same server) |
+| an answer of one request's body given for a later request | rejected | rejected |
+
+Set aside on the way:
+
+- **A single-method trait for the function**, `trait Streamed[C^] { def apply(body: ByteSource^): Out[{body, C}] }`,
+  so that `body => Res(200, Some(body))` is its lambda. The bare lambda compiles, and the first five leaks are
+  rejected, but the last compiles: an answer of an earlier request's body, kept in `var last: Option[Out[C]]`, is
+  given for a later request (`echo/unsound-single-method-trait.scala`). The lambda of a single-method trait is not
+  checked as a function's is. Not to be used.
+- The capture parameter of a route has to be written where it is not a function's: `Route.streamed[C](...)` in a
+  body that is a block. Within `routes[C](...)` it is inferred for the function forms.
+- `(body: ByteSource^) ->{C} Async^ ?->{body, C} Out[{body, C}]`: "a curried dependent context function type. Such
+  types are not yet supported".
+- `(body: ByteSource^, a: Async^) ->{C} Out[{body, C}]` compiles, the echo as `(body, a) => ...`, with `Async`
+  passed by hand to every read.
 
 ## What was tried and set aside
 
