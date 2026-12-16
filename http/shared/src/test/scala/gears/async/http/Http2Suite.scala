@@ -179,6 +179,34 @@ class Http2Suite extends IoSuite:
       assert(took < 1500.millis, s"two rounds of four requests of 250ms, each at once, took $took")
   }
 
+  test("a server that is quiet is asked whether it is there, and given up if it says nothing") {
+    Io.run(using backend):
+      val pinging = direct.copy(responseTimeout = null, keepAlive = 100.millis)
+      // One that answers: slower than the client asks after it, and there all the while.
+      serving() { (authority, _) =>
+        val client = HttpClient(settings = pinging)
+        assertEquals(text(client, HttpRequest("GET", "http", authority, "/slow", Nil, HttpBody.Empty)), "at last")
+        assertEquals(text(client, HttpRequest("GET", "http", authority, "/hello", Nil, HttpBody.Empty)), "hello")
+        assertEquals(client.opened, 1)
+      }
+      // And one that takes what it is sent and says nothing.
+      Scope:
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        val silent = Future:
+          Scope:
+            val connection = listener.accept()
+            while connection.readOrNull() != null do ()
+        val authority = s"localhost:${listener.address.asInstanceOf[IpSocketAddress].port}"
+        val client = HttpClient(settings = pinging)
+        val began = System.nanoTime()
+        val asked = scala.util.Try(text(client, HttpRequest("GET", "http", authority, "/hello", Nil, HttpBody.Empty)))
+        val took = (System.nanoTime() - began).nanos
+        assert(asked.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"of a silent server: $asked")
+        assert(asked.failed.get.getMessage.contains("ping"), asked.failed.get.getMessage)
+        assert(took >= 190.millis && took < 2.seconds, s"given up after $took")
+        silent.cancel()
+  }
+
   test("a server that is asked to stop answers what it was asked, and takes no more") {
     Io.run(using backend):
       val shutdown = Shutdown()
