@@ -78,6 +78,12 @@ object ByteSource:
       */
     def within(limit: FiniteDuration | Null): Unit
 
+    /** Gives the reads from here on until `nanoTime`, on `System.nanoTime`'s clock, between them: each has what is left
+      * until then, and one begun after it, or with nothing by then, fails with a `TimeoutException`. `within` takes it
+      * back.
+      */
+    def until(nanoTime: Long): Unit
+
   /** What is read from `handle` into `buf`, which is this source's for as long as it is used: one read op, performed by
     * one reader at a time. With `endsOnce` the end, once read, is the end from then on; without, each read asks again,
     * for what may have an end and then more, as a FIFO has between its writers.
@@ -93,11 +99,21 @@ object ByteSource:
     val reading = Semaphore(1) // the op and its buffer are one reader's at a time
     var atEnd = false // under `reading`
     @volatile var limit: FiniteDuration | Null = null
+    @volatile var by = 0L // when the reads are to be done by, or 0 where each has its own time, or none
     def readSome()(using Async^): Unit =
-      val within = limit
-      if within == null then io.perform(readOp) else io.perform(readOp, within)
+      val deadline = by
+      if deadline != 0L then
+        val left = deadline - System.nanoTime()
+        if left <= 0 then throw new java.util.concurrent.TimeoutException("Nothing more was read in the time there was")
+        io.perform(readOp, FiniteDuration(left, java.util.concurrent.TimeUnit.NANOSECONDS))
+      else
+        val within = limit
+        if within == null then io.perform(readOp) else io.perform(readOp, within)
     new Timed:
-      def within(limit0: FiniteDuration | Null): Unit = limit = limit0
+      def within(limit0: FiniteDuration | Null): Unit =
+        limit = limit0
+        by = 0L
+      def until(nanoTime: Long): Unit = by = if nanoTime == 0L then 1L else nanoTime
 
       def readOrNull()(using Async^): Chunk[Byte] | Null =
         val turn = reading.acquire()
