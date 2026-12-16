@@ -18,6 +18,9 @@ import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.*
 
+import language.experimental.captureChecking
+import caps.unsafe.unsafeAssumePure
+
 /** A client of HTTP over the streams' connections, plain and secured.
   * {{{
   * Scope:
@@ -29,10 +32,10 @@ import scala.concurrent.duration.*
   * same server (`HttpClient.Settings`), for as long as the scope the client was made in.
   */
 final class HttpClient private (
-    tls: TlsClient,
+    tls: TlsClient^,
     compressed: Boolean,
     settings: HttpClient.Settings,
-    pool: Pool[HttpClient.Key, HttpClient.Kept],
+    pool: Pool[HttpClient.Key, HttpClient.Kept]^,
     connections: AtomicInteger
 )(using
     io: Io[IpStreams & Resolving],
@@ -43,7 +46,7 @@ final class HttpClient private (
   def opened: Int = connections.get()
 
   /** A connection to where `request` is to be sent, secured if its scheme is `https`. */
-  private def connect(request: HttpRequest[?])(using Scope, Async): Connection =
+  private def connect(request: HttpRequest[?])(using s: Scope^, a: Async^): Connection^{s, this} =
     val secure = HttpClient.secure(request)
     val (host, port) = HttpClient.hostAndPort(request.authority, if secure then 443 else 80)
     if secure then tls.connect(host, port) else tcp.connect(host, port)
@@ -52,7 +55,10 @@ final class HttpClient private (
     * of what the server answers, and the connection, which is the other protocol's if the answer is 101: with whatever
     * the server sent after its head. The connection is closed when the scope ends.
     */
-  private[http] def upgrade(request: HttpRequest[?], protocol: String)(using Scope, Async): (ResponseHead, Connection) =
+  private[http] def upgrade(request: HttpRequest[?], protocol: String)(using
+      s: Scope^,
+      a: Async^
+  ): HttpClient.Upgraded^{s, this} =
     Scope.extend:
       val http = new Http1(connect(request))
       val headers = Seq(Header("Host", request.authority)) ++
@@ -63,7 +69,7 @@ final class HttpClient private (
       )
       var head = http.readResponseHead()
       while head.status == 100 do head = http.readResponseHead()
-      (head, http.upgraded())
+      new HttpClient.Upgraded(head, http.upgraded())
 
   /** Sends `request` to its authority, over a connection that is secured if its scheme is `https`, and gives its
     * response, whose body is read within the scope. When the scope ends, the connection is kept for another request if
@@ -78,7 +84,7 @@ final class HttpClient private (
     * Unless the client was made not to, or the request says itself what it accepts (`Accept-Encoding`), the response is
     * asked for compressed, and its body is given as it was before it was compressed.
     */
-  def send(request: HttpRequest[HttpBody])(using Scope, Async): HttpResponse[ByteSource] =
+  def send[C^](request: HttpRequest[HttpBody^{C}])(using s: Scope^, a: Async^): HttpResponse[ByteSource^{s, this}] =
     val secure = HttpClient.secure(request)
     val (host, port) = HttpClient.hostAndPort(request.authority, if secure then 443 else 80)
     val key = (secure, host.toLowerCase, port)
@@ -88,10 +94,22 @@ final class HttpClient private (
     try attempt(key, request, fresh = false, again)
     catch case stale: HttpClient.Stale => attempt(key, request, fresh = true, again = false)
 
-  private def attempt(key: HttpClient.Key, request: HttpRequest[HttpBody], fresh: Boolean, again: Boolean)(using
-      Scope,
-      Async
-  ): HttpResponse[ByteSource] = Scope.extend:
+  private def attempt[C^](key: HttpClient.Key, request: HttpRequest[HttpBody^{C}], fresh: Boolean, again: Boolean)(using
+      s: Scope^,
+      a: Async^
+  ): HttpResponse[ByteSource^{s, this}] =
+    // The head is the caller's to keep, and the body the scope's: they leave the attempt apart.
+    var head: HttpResponse[Unit] | Null = null
+    val body: ByteSource^{s, this} = Scope.extend(attempted(key, request, fresh, again, answer => head = answer))
+    head.nn.copy(body = body)
+
+  private def attempted[C^](
+      key: HttpClient.Key,
+      request: HttpRequest[HttpBody^{C}],
+      fresh: Boolean,
+      again: Boolean,
+      told: HttpResponse[Unit] => Unit
+  )(using s: Scope^, a: Async^): ByteSource^{s, this} =
     val lease = pool.lease(key, fresh)
     val http = lease.value.http
     val connection = lease.value.connection
@@ -99,10 +117,11 @@ final class HttpClient private (
     var keepable = false
     // Before the lease is given back: whether its connection is one to keep, and if not, whether to wait for it.
     Scope.bracket(lease) { lease =>
-      if answered && keepable && !http.bodyUnread && !http.connectionEnded then
-        connection.readWithin(null)
+      val kept = lease.value
+      if answered && keepable && !kept.http.bodyUnread && !kept.http.connectionEnded then
+        kept.connection.readWithin(null)
         lease.keep()
-      else if !answered || http.bodyUnread then connection.abandon()
+      else if !answered || kept.http.bodyUnread then kept.connection.abandon()
     }
     val asking =
       if !compressed || request.header("Accept-Encoding").nonEmpty then request
@@ -116,13 +135,18 @@ final class HttpClient private (
     answered = true
     keepable = kept
     connection.readWithin(settings.bodyTimeout)
-    if asking eq request then response
-    else
-      response.header("Content-Encoding").map(_.trim).filter(ContentEncoding.known) match
-        case None    => response
-        case Some(_) =>
-          val body = Scope.bracket(ContentEncoding.decode(response.body))(_.close())
-          response.copy(headers = response.headers.filterNot(_.name.equalsIgnoreCase("Content-Encoding")), body = body)
+    val coded =
+      if asking eq request then None
+      else response.header("Content-Encoding").map(_.trim).filter(ContentEncoding.known)
+    coded match
+      case None =>
+        told(response.copy(body = ()))
+        response.body
+      case Some(_) =>
+        told(
+          response.copy(headers = response.headers.filterNot(_.name.equalsIgnoreCase("Content-Encoding")), body = ())
+        )
+        Scope.bracket(ContentEncoding.decode(response.body))(_.close())
 
 object HttpClient:
 
@@ -149,7 +173,10 @@ object HttpClient:
   /** Where a connection is to: whether it is secured, the host, and the port. */
   private[http] type Key = (Boolean, String, Int)
 
-  /** A connection as it is kept: with what was read from it and not yet taken. */
+  /** What a server answered a request to change protocol with, and the connection. */
+  private[http] final class Upgraded(val head: ResponseHead, val connection: Connection^)
+
+  /** A connection as it is kept: with what was read from it and not yet taken. Whoever has the lease of it has it. */
   private[http] final class Kept(val connection: Connection, val http: Http1)
 
   /** A request failed on a connection that had been kept, before any of its response came. */
@@ -174,13 +201,15 @@ object HttpClient:
   )(using
       io: Io[IpStreams & Resolving],
       support: StreamApp.IoSupport
-  )(using Scope, Async): HttpClient =
+  )(using s: Scope^, a: Async^): HttpClient^{s} =
     val tls = Tls.client(context)
     val opened = AtomicInteger(0)
     val pool = Pool[Key, Kept](settings.idleTimeout, settings.kept) { (secure, host, port) =>
       val connection = if secure then tls.connect(host, port) else tcp.connect(host, port)
       opened.incrementAndGet()
-      new Kept(connection, new Http1(connection))
+      // Trusted: the connection is of a scope of the pool's own, which lasts as long as any lease of it does.
+      val kept: Connection = unsafeAssumePure(connection)
+      new Kept(kept, new Http1(kept))
     }
     new HttpClient(tls, compressed, settings, pool, opened)
 
@@ -198,9 +227,9 @@ object HttpClient:
   /** One request and the head of its response, over `http`, and whether the connection is one for another request once
     * the response's body is read: which the server is told it is not, without `keep`.
     */
-  private[http] def exchange(http: Http1, request: HttpRequest[HttpBody], keep: Boolean)(using
-      Async
-  ): (HttpResponse[ByteSource], Boolean) =
+  private[http] def exchange[C^](http: Http1^, request: HttpRequest[HttpBody^{C}], keep: Boolean)(using
+      Async^
+  ): (HttpResponse[ByteSource^{http}], Boolean) =
     val length = request.body.length
     val bodiless = length.contains(0L)
     val framing =

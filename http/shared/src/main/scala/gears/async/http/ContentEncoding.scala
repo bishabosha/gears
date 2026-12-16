@@ -10,6 +10,9 @@ import gears.async.streams.Stream
 import java.io.ByteArrayOutputStream
 import scala.util.Try
 
+import language.experimental.captureChecking
+import caps.unsafe.unsafeAssumePure
+
 /** Bodies that are compressed on their way (`Content-Encoding`): `gzip`, and `deflate`, with the platform's own zlib.
   *
   * A client asks for them and reads them without being told to (`HttpClient`). A server compresses what it answers
@@ -38,7 +41,7 @@ object ContentEncoding:
   /** `bytes` compressed as `coding`, a piece to each that has something to say: what was written so far can be read
     * from what was emitted so far.
     */
-  def encode(coding: String)(bytes: Stream[Chunk[Byte]]): Stream[Chunk[Byte]] =
+  def encode(coding: String)(bytes: Stream[Chunk[Byte]]^): Stream[Chunk[Byte]]^{bytes} =
     val name = named(coding)
     if name == null then unknown(coding)
     Stream.withEmitter[Chunk[Byte]] { emit =>
@@ -53,7 +56,7 @@ object ContentEncoding:
     }
 
   /** `bytes` compressed as `coding`, in one piece. */
-  def encode(coding: String, bytes: Array[Byte])(using Async): Array[Byte] =
+  def encode(coding: String, bytes: Array[Byte])(using Async^): Array[Byte] =
     val name = named(coding)
     if name == null then unknown(coding)
     val coder = Zlib.compressor(gzip = name == Gzip)
@@ -67,11 +70,11 @@ object ContentEncoding:
   /** What a source of compressed bytes is of, read as it is read. It holds memory of the platform's until it has been
     * read to its end, or is closed.
     */
-  final class Decoded private[ContentEncoding] (source: ByteSource) extends ByteSource:
+  final class Decoded private[ContentEncoding] (source: ByteSource^) extends ByteSource:
     private val coder = Zlib.decompressor()
     private var ended = false
 
-    def readOrNull()(using Async): Chunk[Byte] | Null =
+    def readOrNull()(using Async^): Chunk[Byte] | Null =
       var out: Chunk[Byte] | Null = null
       while out == null && !ended do
         val chunk = source.readOrNull()
@@ -91,7 +94,7 @@ object ContentEncoding:
   /** What `source` is of, which is compressed as `gzip` or `deflate`: it is told which by how the bytes begin. Bytes
     * that are not what they should be, or are cut short, fail the read that finds it, with an `IOException`.
     */
-  def decode(source: ByteSource): Decoded = new Decoded(source)
+  def decode(source: ByteSource^): Decoded^{source} = new Decoded(source)
 
   /** The coding to answer with, of those here, that a request's `Accept-Encoding` likes best, `gzip` where it likes
     * them alike: none where it names none of them, or has no such header.
@@ -123,18 +126,23 @@ object ContentEncoding:
     k.startsWith("image/") && !k.startsWith("image/svg") || k.startsWith("video/") || k.startsWith("audio/") ||
     k.contains("zip") || k.contains("compress") || k.startsWith("font/woff")
 
+  // Trusted, in these three: a body compressed is made of the body it was, and of nothing else, which taking a body
+  // apart loses sight of. What `handler` gives back is of what it was given (`C`).
+  private def trusted[C^](body: HttpBody^{C}): HttpBody = unsafeAssumePure(body)
+
   private def stream(body: HttpBody): Stream[Chunk[Byte]] = body match
     case HttpBody.Empty               => Stream()
     case HttpBody.Bytes(bytes)        => Stream(ByteChunk.wrap(bytes))
-    case HttpBody.Source(source, _)   => source.reads
-    case HttpBody.Streamed(stream, _) => stream
-    case HttpBody.Listened(body, _)   => stream(body)
+    case HttpBody.Source(source, _)   => unsafeAssumePure(source.reads)
+    case HttpBody.Streamed(stream, _) => unsafeAssumePure(stream)
+    case HttpBody.Listened(body, _)   => stream(unsafeAssumePure(body))
     case HttpBody.Upgrade(_)          => Stream()
 
-  private def encoded(coding: String, body: HttpBody)(using Async): HttpBody = body match
+  private def encoded(coding: String, body: HttpBody)(using Async^): HttpBody = body match
     case HttpBody.Bytes(bytes)          => HttpBody.Bytes(encode(coding, bytes))
-    case HttpBody.Listened(body, after) => HttpBody.Listened(encoded(coding, body), after)
-    case other                          => HttpBody.Streamed(encode(coding)(stream(other)))
+    case HttpBody.Listened(body, after) =>
+      unsafeAssumePure(HttpBody.Listened(encoded(coding, unsafeAssumePure(body)), after))
+    case other => unsafeAssumePure(HttpBody.Streamed(encode(coding)(stream(other))))
 
   /** `handler`, with bodies compressed on their way in and out.
     *
@@ -144,8 +152,8 @@ object ContentEncoding:
     * already, by its `Content-Encoding` or by its kind, an answer with no body, or a request that accepts none of the
     * ways here.
     */
-  def handler(handler: HttpHandler, minimum: Int = 1024): HttpHandler =
-    HttpHandler: request =>
+  def handler[C^](handler: HttpHandlerOf[C]^{C}, minimum: Int = 1024): HttpHandlerOf[C]^{C} =
+    HttpHandler[C]: (request: Incoming^) =>
       val sent =
         request.header("Content-Encoding").map(_.trim).filter(c => c.nonEmpty && !c.equalsIgnoreCase("identity"))
       sent match
@@ -154,15 +162,16 @@ object ContentEncoding:
         case _ =>
           // What reads a compressed body is the request's: it is freed when the request has been answered, which is
           // after the response is written, as the body may be read until then.
-          val asked =
+          val asked: Incoming^{request} =
             if sent.isEmpty then request
             else
-              val scope = request.scope
+              val scope: Scope^{request} = request.scope
               Incoming(
                 request.head.copy(headers = request.headers.filterNot(_.name.equalsIgnoreCase("Content-Encoding"))),
                 Scope.bracket(using scope)(decode(request.body))(_.close())
               )(using scope)
-          val response = handler(asked)
+          val answer = handler(asked)
+          val response: HttpResponse[HttpBody] = answer.copy(body = trusted(answer.body))
           val status = response.status
           val coding = accepted(request.header("Accept-Encoding")).filter { _ =>
             request.method != "HEAD" && status >= 200 && status != 204 && status != 304 &&
