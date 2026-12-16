@@ -1,11 +1,14 @@
 package gears.async.http
 
 import gears.async.Async
+import gears.async.io.IpSocketAddress
+import gears.async.io.UnixAddress
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
+import gears.async.tls.SecureConnection
 
 import scala.util.Try
 
@@ -37,10 +40,68 @@ object HttpResponse:
   /** A response of `status` with no body. */
   def apply(status: Int): HttpResponse[HttpBody] = HttpResponse(status, Nil, HttpBody.Empty)
 
+/** A body as it is received: its bytes, and the headers that came after them, if any did (its "trailers"). */
+trait ReceivedBody extends ByteSource:
+
+  /** The headers that trailed the body, which a sender puts there for what it knows only once the body is sent: how it
+    * went, or a sum of it. They are known when the body has been read to its end: there are none before, and none where
+    * none came.
+    */
+  def trailers: Seq[Header]
+
+object ReceivedBody:
+
+  /** What trailed `source`, if it is a body that was received, or is one read some other way. */
+  def trailers(source: ByteSource^): Seq[Header] = source match
+    case received: ReceivedBody => received.trailers
+    case _                      => Nil
+
+  /** What is read from `source`, with what trailed `from`: for a body that is `from` read some other way. */
+  def apply(source: ByteSource^, from: ByteSource^): ReceivedBody^{source, from} = new ReceivedBody:
+    def readOrNull()(using Async^): Chunk[Byte] | Null = source.readOrNull()
+    def trailers: Seq[Header] = ReceivedBody.trailers(from)
+
 /** What a request has for a body where it is its head alone: no body is there to be read from it. */
 sealed trait NoBody
 
 case object NoBody extends NoBody
+
+/** What is known of the connection a request came over: where from, and how it is secured, if it is. It is plain data,
+  * and may be kept; what it has not been asked for while the connection was open it can no longer say, and the asking
+  * fails with an `IOException`.
+  */
+final class ConnectionInfo private[http] (connection: Connection):
+
+  /** The address the request came to. */
+  lazy val localAddress: IpSocketAddress | UnixAddress = connection.localAddress
+
+  /** The address the request came from: the client's, or of whatever stands between, as a proxy does. */
+  lazy val peerAddress: IpSocketAddress | UnixAddress = connection.peerAddress
+
+  /** How the connection is secured, if it is. */
+  lazy val tls: Option[TlsInfo] = connection match
+    case secured: SecureConnection =>
+      Some(new TlsInfo(secured.version, secured.cipher, secured.protocol, secured.peerCertificate))
+    case _ => None
+
+private[http] object ConnectionInfo:
+  /** Of `connection`. Trusted: it is asked only what it is, and not read or written. */
+  def of(connection: Connection^): ConnectionInfo = new ConnectionInfo(caps.unsafe.unsafeAssumePure(connection))
+
+/** How a connection is secured: the version of TLS and the cipher suite, as the library names them, and the application
+  * protocol agreed on (ALPN), if any was.
+  */
+final class TlsInfo private[http] (
+    val version: String,
+    val cipher: String,
+    val protocol: Option[String],
+    certificate: Option[Array[Byte]]
+):
+  /** The client's own certificate, as it is encoded (DER), if it gave one, which it does where the server asks
+    * (`TlsContext.requiringClientCertificate`). It was checked against what the server trusts as the connection was
+    * secured.
+    */
+  def clientCertificate: Option[Array[Byte]] = certificate.map(_.clone())
 
 /** A request as a server gives it to a handler: its head, and its body as it comes.
   *
@@ -48,12 +109,15 @@ case object NoBody extends NoBody
   * be made of, as one that sends back what it was sent is. Neither it nor anything made of it can be kept: nothing that
   * outlives the request can hold what is of it, and a body that is read after its request fails.
   *
-  * `scope` is the request's own: what is opened in it is closed once the request has been answered.
+  * `scope` is the request's own: what is opened in it is closed once the request has been answered. `connection` is
+  * what is known of the connection it came over.
   */
-final class Incoming(val head: HttpRequest[NoBody], source: ByteSource^)(using within: Scope^):
+final class Incoming(val head: HttpRequest[NoBody], source: ByteSource^, val connection: ConnectionInfo)(using
+    within: Scope^
+):
 
-  /** The body, to be read to its end or as much of it as is wanted. */
-  def body: ByteSource^{this} = source
+  /** The body, to be read to its end or as much of it as is wanted, and what trailed it, once it has been. */
+  def body: ReceivedBody^{this} = ReceivedBody(source, source)
 
   /** The scope the request is answered in, which ends when it has been. */
   def scope: Scope^{this} = within
@@ -71,10 +135,10 @@ final class Incoming(val head: HttpRequest[NoBody], source: ByteSource^)(using w
     * val request: HttpRequest[String] = incoming.read(body => String(Http1.all(body), "UTF-8"))
     * }}}
     */
-  def read[A](make: ByteSource^{this} => A): HttpRequest[A] = head.copy(body = make(body))
+  def read[A](make: ReceivedBody^{this} => A): HttpRequest[A] = head.copy(body = make(body))
 
   /** The request whole, its body still to be read. */
-  def request: HttpRequest[ByteSource^{this}] = read(body => body)
+  def request: HttpRequest[ReceivedBody^{this}] = read(body => body)
 
 /** What a server makes of a request. It runs as gears code does, and may suspend.
   * {{{
@@ -111,7 +175,7 @@ object HttpHandler:
     *   HttpResponse(200, Nil, HttpBody.text(request.body.reverse))
     * }}}
     */
-  def of[C^, A](make: (a: Async^) ?->{C} (body: ByteSource^) ->{a, C} A)(
+  def of[C^, A](make: (a: Async^) ?->{C} (body: ReceivedBody^) ->{a, C} A)(
       answer: (a: Async^) ?->{C} HttpRequest[A] ->{a, C} HttpResponse[HttpBody^{C}]
   ): HttpHandlerOf[C]^{C} = new HttpHandlerOf[C]:
     def apply(incoming: Incoming^)(using a: Async^): HttpResponse[HttpBody^{incoming, C}] =
@@ -120,12 +184,14 @@ object HttpHandler:
 /** The body of a request, as it is lent to a handler: read through to what it is of until the request has been
   * answered, and a failure to read after that.
   */
-private[http] final class Lent(body: ByteSource^) extends ByteSource:
+private[http] final class Lent(body: ByteSource^) extends ReceivedBody:
   @volatile private var over = false
 
   def readOrNull()(using Async^): Chunk[Byte] | Null =
     if over then throw new IllegalStateException("The body of a request that has been answered is not read")
     body.readOrNull()
+
+  def trailers: Seq[Header] = ReceivedBody.trailers(body)
 
   def end(): Unit = over = true
 
@@ -150,6 +216,12 @@ enum HttpBody:
   /** `body`, with `after` told how writing it went, once it is written or has failed. */
   case Listened(body: HttpBody^, after: Try[Unit] => Async^ ?=> Unit)
 
+  /** `body`, and after it the headers that `trailers` gives once `body` has been written: what is known only then, as
+    * how it went is, or a sum of it. They are sent where the message is one that can end with headers: over HTTP/2, and
+    * over HTTP/1.1 in chunks, which a body with trailers is always sent in. Elsewhere (HTTP/1.0) they are dropped.
+    */
+  case Trailed(body: HttpBody^, trailers: () => Seq[Header])
+
   /** No body, but the connection itself, for another protocol to be spoken over it: the body of a response that agrees
     * to a request to change protocol (101). Once the head of the response is written, `run` is given the connection,
     * with whatever the client had sent after its request, and the connection is ended when it returns. Only HTTP/1.1
@@ -164,6 +236,7 @@ enum HttpBody:
     case Source(_, size)   => size
     case Streamed(_, size) => size
     case Listened(body, _) => body.length
+    case Trailed(_, _)     => None // which is what has it sent in chunks
     case Upgrade(_)        => None
 
   /** Tells those that listen for it how the writing went. */
@@ -171,7 +244,8 @@ enum HttpBody:
     case Listened(body, after) =>
       body.written(result)
       after(result)
-    case _ => ()
+    case Trailed(body, _) => body.written(result)
+    case _                => ()
 
   /** Writes it to `sink`, and ends that. */
   private[http] def writeTo(sink: Http1.Framed^)(using Async^): Unit =
@@ -185,10 +259,16 @@ enum HttpBody:
           bytes = source.readOrNull()
       case Streamed(stream, _) => stream.evalSink(sink.write).foreachDrop
       case Listened(body, _)   => write(body)
+      case Trailed(body, _)    => write(body)
       case Upgrade(_)          => throw new IllegalStateException("A change of protocol is not a body to be written")
+    // What trails it, asked for once it has been written.
+    def trailing(body: HttpBody^): Seq[Header] = body match
+      case Trailed(body, trailers) => trailing(body) ++ trailers()
+      case Listened(body, _)       => trailing(body)
+      case _                       => Nil
     try
       write(this)
-      sink.end()
+      sink.end(trailing(this))
     catch
       case e: Throwable =>
         written(scala.util.Failure(e))

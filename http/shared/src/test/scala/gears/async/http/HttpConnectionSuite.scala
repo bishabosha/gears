@@ -1,0 +1,126 @@
+package gears.async.http
+
+import gears.async.Async
+import gears.async.Future
+import gears.async.io.Io
+import gears.async.io.IpAddress
+import gears.async.io.IpSocketAddress
+import gears.async.streams.ByteChunk
+import gears.async.streams.Chunk
+import gears.async.streams.Scope
+import gears.async.streams.Stream
+import gears.async.streams.net.tcp
+import gears.async.tls.Tls
+import gears.async.tls.TlsContext
+import gears.async.tls.TlsFixtures
+
+import java.io.IOException
+
+/** What a handler is told of the connection a request came over, and what becomes of a connection whose response fails
+  * when part of it has been sent: over TCP on the loopback.
+  */
+class HttpConnectionSuite extends IoSuite:
+
+  /** A body that is some bytes, and then fails. */
+  private def failing: HttpBody =
+    val some = ByteChunk.wrap(Array.fill[Byte](1000)('a'))
+    HttpBody.Streamed(Stream(some, some) ++ Stream.evalSink(throw new IllegalStateException("no more of it")))
+
+  private val handler: HttpHandler = HttpHandler: request =>
+    request.target match
+      case "/who" =>
+        val connection = request.connection
+        val peer = connection.peerAddress.asInstanceOf[IpSocketAddress]
+        val local = connection.localAddress.asInstanceOf[IpSocketAddress]
+        val tls = connection.tls.fold("plain") { tls =>
+          s"${tls.version.take(3)} ${tls.cipher.nonEmpty} ${tls.protocol.getOrElse("-")} " +
+            tls.clientCertificate.fold("none")(_.length.toString)
+        }
+        HttpResponse(
+          200,
+          Nil,
+          HttpBody.text(s"${peer.address == IpAddress.IPv4Loopback} ${peer.port} ${local.port} $tls")
+        )
+      case "/half" => HttpResponse(200, Nil, failing)
+      case _       => HttpResponse(200, Nil, HttpBody.text("ok"))
+
+  private def serving[T](context: TlsContext | Null = null)(
+      body: IpSocketAddress => (Scope, Async.Spawn) ?=> T
+  )(using Io[backend.Interface], Async.Spawn): T = Scope:
+    val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+    val tls = if context == null then null else Tls.server(context)
+    val serving = Future(HttpServer.serve(listener, handler, tls))
+    try body(listener.address.asInstanceOf[IpSocketAddress])
+    finally serving.cancel()
+
+  private def text(client: HttpClient, request: HttpRequest[HttpBody])(using Async): String = Scope:
+    new String(Http1.all(client.send(request).body), "UTF-8")
+
+  test("a handler is told where its request came from, and to, whichever version of HTTP it came by") {
+    Io.run(using backend):
+      serving() { address =>
+        for settings <- Seq(HttpClient.Settings(), HttpClient.Settings(priorKnowledge = true)) do
+          val client = HttpClient(settings = settings)
+          val told = text(client, HttpRequest("GET", "http", s"localhost:${address.port}", "/who", Nil, HttpBody.Empty))
+          val Array(loopback, from, to, tls) = told.split(" "): @unchecked
+          assertEquals(loopback, "true", told)
+          assert(from.toInt > 0 && from.toInt != address.port, told)
+          assertEquals(to.toInt, address.port, told)
+          assertEquals(tls, "plain", told)
+      }
+  }
+
+  test(
+    "a handler is told how its request's connection is secured, and has the client's certificate if one was asked for"
+  ) {
+    Io.run(using backend):
+      def told(server: TlsContext, client: TlsContext): String =
+        serving(server) { address =>
+          val http = HttpClient(client)
+          val all = text(http, HttpRequest("GET", "https", s"localhost:${address.port}", "/who", Nil, HttpBody.Empty))
+          all.split(" ").drop(3).mkString(" ")
+        }
+      // A server that names no protocols is spoken to in HTTP/1.1, and has agreed on none.
+      assertEquals(told(TlsFixtures.localhost, TlsFixtures.trusting), "TLS true - none")
+      assertEquals(told(TlsFixtures.localhost.protocols("h2", "http/1.1"), TlsFixtures.trusting), "TLS true h2 none")
+      val certified = told(
+        TlsFixtures.serverTrustingClients.protocols("h2", "http/1.1").requiringClientCertificate,
+        TlsFixtures.clientWithCertificate
+      )
+      val Array(version, cipher, protocol, certificate) = certified.split(" "): @unchecked
+      assertEquals((version, cipher, protocol), ("TLS", "true", "h2"), certified)
+      assert(certificate.toInt > 100, certified)
+  }
+
+  test("a response that fails when part of it is sent has its connection reset, and is not read as one that ended") {
+    Io.run(using backend):
+      serving() { address =>
+        // As HTTP/1.0 is spoken, where a body with no length ends with the connection: an end would be the body's.
+        def asked(target: String): String = Scope:
+          val connection = tcp.connect(address)
+          connection.write(ByteChunk.wrap(s"GET $target HTTP/1.0\r\n\r\n".getBytes("UTF-8")))
+          try
+            var chunk = connection.readOrNull()
+            while chunk != null do chunk = connection.readOrNull()
+            "end"
+          catch case _: IOException => "reset"
+        assertEquals(asked("/whole"), "end")
+        assertEquals(asked("/half"), "reset")
+      }
+  }
+
+  test("a response that fails when part of it is sent, over HTTP/2, fails its reader, and the connection goes on") {
+    Io.run(using backend):
+      serving() { address =>
+        val client = HttpClient(settings = HttpClient.Settings(priorKnowledge = true))
+        def get(target: String) = HttpRequest("GET", "http", s"localhost:${address.port}", target, Nil, HttpBody.Empty)
+        val half =
+          try
+            text(client, get("/half"))
+            "read whole"
+          catch case e: IOException => "failed"
+        assertEquals(half, "failed")
+        assertEquals(text(client, get("/whole")), "ok")
+        assertEquals(client.opened, 1)
+      }
+  }

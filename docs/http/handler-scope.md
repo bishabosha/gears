@@ -245,7 +245,7 @@ final class Incoming(val head: HttpRequest[Unit], source: ByteSource^):
   def request: HttpRequest[ByteSource^{this}] = read(body => body)
 
 object Handler:
-  def of[C^, A](make: (a: Async^) ?->{C} (body: ByteSource^) ->{a, C} A)(
+  def of[C^, A](make: (a: Async^) ?->{C} (body: ReceivedBody^) ->{a, C} A)(
       answer: (a: Async^) ?->{C} HttpRequest[A] ->{a, C} HttpResponse[HttpBody^{C}]
   ): Handler[C] = (incoming: Incoming^) => answer(incoming.read(body => make(body)))
 
@@ -304,11 +304,11 @@ request's scope, the handler a trait of the scope and a function of the head and
 sealed trait NoBody
 case object NoBody extends NoBody
 
-final class Incoming(val head: HttpRequest[NoBody], source: ByteSource^)(using within: Scope^):
-  def body: ByteSource^{this} = source
+final class Incoming(val head: HttpRequest[NoBody], source: ByteSource^, val connection: ConnectionInfo)(using within: Scope^):
+  def body: ReceivedBody^{this}   // a ByteSource, with the `trailers` that came after it
   def scope: Scope^{this} = within
-  def read[A](make: ByteSource^{this} => A): HttpRequest[A] = head.copy(body = make(body))
-  def request: HttpRequest[ByteSource^{this}] = read(body => body)
+  def read[A](make: ReceivedBody^{this} => A): HttpRequest[A] = head.copy(body = make(body))
+  def request: HttpRequest[ReceivedBody^{this}] = read(body => body)
   // and the head's: method, scheme, authority, target, headers, header(name)
 
 trait HttpHandlerOf[C^]:
@@ -320,7 +320,7 @@ object HttpHandler:
   def apply[C^](
       answer: (a: Async^) ?->{C} (incoming: Incoming^) ->{a, C} HttpResponse[HttpBody^{incoming, C}]
   ): HttpHandlerOf[C]^{C}
-  def of[C^, A](make: (a: Async^) ?->{C} (body: ByteSource^) ->{a, C} A)(
+  def of[C^, A](make: (a: Async^) ?->{C} (body: ReceivedBody^) ->{a, C} A)(
       answer: (a: Async^) ?->{C} HttpRequest[A] ->{a, C} HttpResponse[HttpBody^{C}]
   ): HttpHandlerOf[C]^{C}
 
@@ -343,6 +343,17 @@ It differs from the spike in three things.
 - **The request has its scope**, `incoming.scope`. A server answers each request in a scope of its own, and what a
   handler opens in it is closed when the request has been answered: `ContentEncoding.handler` frees what reads a
   compressed body so. What is of the scope is of the request, and cannot be kept either.
+
+Since then the request also says what it came over, and its body what came after it.
+
+- **`incoming.connection`** is the connection's addresses (`localAddress`, `peerAddress`) and, where it is secured,
+  `tls`: the version, the cipher, the protocol agreed on, and the client's certificate (DER) if one was asked for. It
+  is plain values, read when asked for, and not the connection: there is nothing of it to keep.
+- **`incoming.body` is a `ReceivedBody`**, a `ByteSource` with `trailers`: the headers that came after the body,
+  known once it has been read to its end. A response sends them with `HttpBody.Trailed(body, () => headers)`, the
+  function asked when the body has been written. A client's response body is a `ReceivedBody` too.
+- **A response that fails when part of it is sent** is not ended as if it were whole: over HTTP/1 the connection is
+  reset, and over HTTP/2 the stream is (`INTERNAL_ERROR`), the connection and its other requests as they were.
 
 The body a server gives is one that reads through to the connection's until the request's scope ends, and fails
 after (`IllegalStateException`): code that is not capture checked can still keep a body, and is told so when it reads

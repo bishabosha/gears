@@ -191,6 +191,7 @@ object HttpServer:
         session.leave = unsafeAssumePure((async: Async^) => http2.goAway()(using async))
       http2.serve(
         secure,
+        ConnectionInfo.of(connection),
         handler,
         settings.maxBody,
         busy =>
@@ -216,10 +217,11 @@ object HttpServer:
       session: (Session | Null)^,
       connection: Connection^
   )(using Async^): Unit =
+    val info = ConnectionInfo.of(connection)
     var more = true
     while more do
       more =
-        try exchange(http, secure, handler, settings, shutdown, session)
+        try exchange(http, secure, handler, settings, shutdown, session, connection, info)
         catch
           case refused: HttpException =>
             // What could not be read is answered, and nothing more is read after it.
@@ -238,7 +240,9 @@ object HttpServer:
       handler: HttpHandlerOf[C]^{C},
       settings: Settings,
       shutdown: Shutdown,
-      session: (Session | Null)^
+      session: (Session | Null)^,
+      connection: Connection^,
+      info: ConnectionInfo
   )(using Async^): Boolean =
     // Waiting for a request is where a server that is stopping leaves a connection: said first, and looked at after,
     // so that either this or the session's watch finds the other.
@@ -290,7 +294,8 @@ object HttpServer:
             head.headers.filterNot(header => Own.exists(header.name.equalsIgnoreCase)),
             NoBody
           ),
-          Lent(body)
+          Lent(body),
+          info
         )
         val response =
           try handler(incoming)
@@ -301,7 +306,13 @@ object HttpServer:
         // A body that was never asked for is not on its way: the connection is not read further.
         // And neither is one cut off for its length. A server that is stopping answers, and keeps nothing.
         val kept = !waiting && !exceeded && !shutdown.requested && Http1.keptAlive(head.version, head.headers)
-        write(http, response, head.method, head.version, kept)
+        try write(http, response, head.method, head.version, kept)
+        catch
+          case e: Throwable =>
+            // A response that was begun and not finished: the client is told by a reset that this is not all of it,
+            // where the connection's end could be read as the response's.
+            connection.reset()
+            throw e
 
   /** Writes `response`, to a request of `method` and `version`: whether the connection is kept after it. */
   private def write[C^](

@@ -84,7 +84,7 @@ final class HttpClient private (
     * Unless the client was made not to, or the request says itself what it accepts (`Accept-Encoding`), the response is
     * asked for compressed, and its body is given as it was before it was compressed.
     */
-  def send[C^](request: HttpRequest[HttpBody^{C}])(using s: Scope^, a: Async^): HttpResponse[ByteSource^{s, this}] =
+  def send[C^](request: HttpRequest[HttpBody^{C}])(using s: Scope^, a: Async^): HttpResponse[ReceivedBody^{s, this}] =
     val secure = HttpClient.secure(request)
     val (host, port) = HttpClient.hostAndPort(request.authority, if secure then 443 else 80)
     val key = (secure, host.toLowerCase, port)
@@ -106,10 +106,10 @@ final class HttpClient private (
   )(using
       s: Scope^,
       a: Async^
-  ): HttpResponse[ByteSource^{s, this}] =
+  ): HttpResponse[ReceivedBody^{s, this}] =
     // The head is the caller's to keep, and the body the scope's: they leave the attempt apart.
     var head: HttpResponse[Unit] | Null = null
-    val body: ByteSource^{s, this} =
+    val body: ReceivedBody^{s, this} =
       Scope.extend(attempted(key, request, fresh, again, replayable, answer => head = answer))
     head.nn.copy(body = body)
 
@@ -120,7 +120,7 @@ final class HttpClient private (
       again: Boolean,
       replayable: Boolean,
       told: HttpResponse[Unit] => Unit
-  )(using s: Scope^, a: Async^): ByteSource^{s, this} =
+  )(using s: Scope^, a: Async^): ReceivedBody^{s, this} =
     val lease = pool.lease(key, fresh)
     val asking =
       if !compressed || request.header("Accept-Encoding").nonEmpty then request
@@ -128,7 +128,7 @@ final class HttpClient private (
     val http2 = lease.value.http2
     var status = 0
     var headers = Seq.empty[Header]
-    val body: ByteSource^{s, this} =
+    val body: ReceivedBody^{s, this} =
       if http2 != null then
         // A connection that carries many requests at once: kept for as long as it will take another.
         Scope.bracket(lease)(lease => if lease.value.http2.nn.usable then lease.keep())
@@ -175,7 +175,7 @@ final class HttpClient private (
         body
       case Some(_) =>
         told(HttpResponse(status, headers.filterNot(_.name.equalsIgnoreCase("Content-Encoding")), ()))
-        Scope.bracket(ContentEncoding.decode(body))(_.close())
+        ReceivedBody(Scope.bracket(ContentEncoding.decode(body))(_.close()), body)
 
 object HttpClient:
 
@@ -276,7 +276,7 @@ object HttpClient:
     */
   private[http] def exchange[C^](http: Http1^, request: HttpRequest[HttpBody^{C}], keep: Boolean)(using
       Async^
-  ): (HttpResponse[ByteSource^{http}], Boolean) =
+  ): (HttpResponse[ReceivedBody^{http}], Boolean) =
     val length = request.body.length
     val bodiless = length.contains(0L)
     val framing =
