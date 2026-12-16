@@ -28,6 +28,7 @@ class Http1Suite extends munit.FunSuite:
     def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = gears.async.io.UnixAddress("")
     def peerAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = gears.async.io.UnixAddress("")
     def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = ()
+    def readUntil(nanoTime: Long): Unit = ()
     def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = ()
     def written: String = new String(out.toByteArray, ISO_8859_1)
 

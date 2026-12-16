@@ -324,6 +324,26 @@ class Http2Suite extends IoSuite:
       }
   }
 
+  test("a client that sends more resets, settings, priorities or empty data than it has any use for is ended as well") {
+    Io.run(using backend):
+      serving() { (authority, _) =>
+        val port = authority.substring(authority.indexOf(':') + 1).toInt
+        val kinds = Seq(
+          "resets" -> frame(3, 0, 1, Array[Byte](0, 0, 0, 8)),
+          "settings" -> frame(4, 0, 0, Array.emptyByteArray),
+          "priorities" -> frame(2, 0, 1, Array[Byte](0, 0, 0, 0, 16)),
+          "empty data" -> frame(0, 0, 1, Array.emptyByteArray)
+        )
+        for (name, one) <- kinds do
+          // Some, and then a ping to see that the server is still there: and far too many, after which it is not.
+          assertEquals(sent(port, Seq.fill(200)(one) :+ ping, 1), (1, None), name)
+          assertEquals(sent(port, Seq.fill(3 * Http2.Burst)(one) :+ ping, 1), (0, Some(11)), name)
+        // They are counted together: too many between them is too many.
+        val mixed = Seq.fill(Http2.Burst)(kinds.map(_(1))).flatten
+        assertEquals(sent(port, mixed :+ ping, 1), (0, Some(11)), "of each, in turn")
+      }
+  }
+
   test("a client that gives back room it was sent nothing to make has its connection ended") {
     Io.run(using backend):
       serving() { (authority, _) =>

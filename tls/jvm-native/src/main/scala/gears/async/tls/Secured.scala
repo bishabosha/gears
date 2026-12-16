@@ -142,6 +142,8 @@ private[tls] final class Secured(engine: Engine^, under: Connection^) extends Se
 
   def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = under.readWithin(limit)
 
+  def readUntil(nanoTime: Long): Unit = under.readUntil(nanoTime)
+
   def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = under.writeWithin(limit)
 
   def endOfOutput()(using Async^): Unit =

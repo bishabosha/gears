@@ -61,6 +61,13 @@ trait Connection extends ByteSource with ByteSink:
     */
   def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit
 
+  /** Gives the reads of the connection from here on until `nanoTime`, on `System.nanoTime`'s clock, between them: for
+    * an exchange of several reads that has a time for the whole of it, as a handshake has, which a peer that sends a
+    * little at a time would otherwise draw out. A read with nothing by then, or begun after, fails with a
+    * `TimeoutException`, the connection as it was. `readWithin` takes it back, with a limit or with `null`.
+    */
+  def readUntil(nanoTime: Long): Unit
+
   /** Gives the connection `limit` to take something of what is being written, each time it is offered some, or no
     * limit, with `null`, which is how a connection begins: for a peer that has stopped reading, which is otherwise
     * waited on for as long as it likes. It is not a time for the whole of a write, which may be as long as the peer
@@ -130,6 +137,7 @@ object Connection:
       def localAddress: IpSocketAddress | UnixAddress = io.ops.localAddress(sock)
       def peerAddress: IpSocketAddress | UnixAddress = io.ops.peerAddress(sock)
       def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = reader.within(limit)
+      def readUntil(nanoTime: Long): Unit = reader.until(nanoTime)
     }
 
   /** How long a graceful close waits for the peer's end, by default. */

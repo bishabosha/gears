@@ -139,6 +139,42 @@ class HttpConnectionSuite extends IoSuite:
         silent.cancel()
   }
 
+  test("a server that is secured a little at a time, for longer than a connection has, is given up on in time") {
+    Io.run(using backend):
+      serving(TlsFixtures.localhost) { address =>
+        // Between the client and the server: what the client sends is passed on as it comes, and what the server
+        // sends a byte at a time, each well within any time a single read would have.
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        val between = Future:
+          Scope:
+            val client = listener.accept()
+            val server = tcp.connect(address)
+            val up = Future:
+              var chunk = client.readOrNull()
+              while chunk != null do
+                server.write(chunk)
+                chunk = client.readOrNull()
+            try
+              var chunk = server.readOrNull()
+              while chunk != null do
+                for byte <- chunk.toArray do
+                  client.write(ByteChunk.wrap(Array(byte)))
+                  summon[gears.async.AsyncOperations].sleep(20)
+                chunk = server.readOrNull()
+            catch case _: IOException => ()
+            finally up.cancel()
+        val port = listener.address.asInstanceOf[IpSocketAddress].port
+        val client = HttpClient(TlsFixtures.trusting, settings = HttpClient.Settings(connectTimeout = 400.millis))
+        val began = System.nanoTime()
+        val asked =
+          scala.util.Try(text(client, HttpRequest("GET", "https", s"localhost:$port", "/whole", Nil, HttpBody.Empty)))
+        val took = (System.nanoTime() - began).nanos
+        assert(asked.failed.toOption.exists(_.isInstanceOf[TimeoutException]), s"of a slow server: $asked")
+        assert(took >= 350.millis && took < 3.seconds, s"given up after $took")
+        between.cancel()
+      }
+  }
+
   test("a response says when it was made, unless its handler does, whichever version of HTTP it goes by") {
     assertEquals(HttpServer.date(784111777000L), "Sun, 06 Nov 1994 08:49:37 GMT")
     assertEquals(HttpServer.date(0L), "Thu, 01 Jan 1970 00:00:00 GMT")
@@ -166,16 +202,21 @@ class HttpConnectionSuite extends IoSuite:
 
   private val piece = ByteChunk.wrap(Array.fill[Byte](64 * 1024)('a'))
 
-  /** What `connection` has to its end, counted, and whether that was an end or a failure. */
+  /** What `connection` has to its end, counted, and whether that was an end, a failure, or nothing more for long enough
+    * to say that nothing is coming.
+    */
   private def drained(connection: gears.async.streams.net.Connection)(using Async): (Long, String) =
     var read = 0L
+    connection.readWithin(2.seconds)
     try
       var chunk = connection.readOrNull()
       while chunk != null do
         read += chunk.size
         chunk = connection.readOrNull()
       (read, "end")
-    catch case _: IOException => (read, "reset")
+    catch
+      case _: IOException      => (read, "reset")
+      case _: TimeoutException => (read, "silent")
 
   test("a connection that takes nothing of a write in time fails the write, and is reset") {
     Io.run(using backend):
@@ -221,8 +262,17 @@ class HttpConnectionSuite extends IoSuite:
         val took = (System.nanoTime() - began).nanos
         assert(result.failed.toOption.exists(_.isInstanceOf[TimeoutException]), s"the response: $result")
         assert(took < 5.seconds, s"given up after $took")
+        // Read as it is being reset, where the test before waits until it has been. A reset is sent once, and one
+        // that its peer does not take is not sent again: under many at once, as when the suites run beside each
+        // other, macOS has been seen to leave the client's socket as it was, the server's gone (it limits how many it
+        // answers in a time). A client so left is told when it next sends, as one is of any peer that went.
         val (read, ending) = drained(client)
-        assertEquals(ending, "reset", s"after $read bytes")
+        assert(ending == "reset" || ending == "silent", s"$ending after $read bytes")
+        if ending == "silent" then
+          summon[gears.async.AsyncOperations].sleep(500)
+          try client.write(ByteChunk.wrap(Array[Byte]('x')))
+          catch case _: IOException => ()
+          assertEquals(drained(client)(1), "reset", "once it had sent something more")
         serving.cancel()
   }
 
