@@ -7,6 +7,7 @@ import gears.async.io.Io
 
 import java.io.IOException
 import java.nio.ByteBuffer
+import scala.concurrent.duration.FiniteDuration
 
 import language.experimental.captureChecking
 import caps.unsafe.unsafeAssumePure
@@ -69,6 +70,14 @@ trait ByteSink:
 
 object ByteSource:
 
+  /** A source whose reads can be given a time. */
+  private[streams] trait Timed extends ByteSource:
+
+    /** Gives each read from here on `limit` to have something in, or no limit, with `null`: one that has nothing by
+      * then fails with a `TimeoutException`, and has read nothing.
+      */
+    def within(limit: FiniteDuration | Null): Unit
+
   /** What is read from `handle` into `buf`, which is this source's for as long as it is used: one read op, performed by
     * one reader at a time. With `endsOnce` the end, once read, is the end from then on; without, each read asks again,
     * for what may have an end and then more, as a FIFO has between its writers.
@@ -79,18 +88,24 @@ object ByteSource:
       handle: io.ops.Readable^,
       buf: ByteBuffer^,
       endsOnce: Boolean
-  ): ByteSource^{handle, buf} =
+  ): Timed^{handle, buf} =
     val readOp = io.ops.read(handle, buf)
     val reading = Semaphore(1) // the op and its buffer are one reader's at a time
     var atEnd = false // under `reading`
-    new ByteSource:
+    @volatile var limit: FiniteDuration | Null = null
+    def readSome()(using Async^): Unit =
+      val within = limit
+      if within == null then io.perform(readOp) else io.perform(readOp, within)
+    new Timed:
+      def within(limit0: FiniteDuration | Null): Unit = limit = limit0
+
       def readOrNull()(using Async^): Chunk[Byte] | Null =
         val turn = reading.acquire()
         try
           if atEnd then null
           else
             buf.clear()
-            io.perform(readOp)
+            readSome()
             buf.flip()
             if buf.hasRemaining then ByteChunk.fromBuffer(buf) // copied: the buffer is for the next read
             else // a read that adds nothing is the end
@@ -104,7 +119,7 @@ object ByteSource:
           if atEnd then false
           else
             buf.clear()
-            io.perform(readOp)
+            readSome()
             buf.flip()
             if buf.hasRemaining then
               f(buf)
