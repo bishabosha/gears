@@ -183,6 +183,38 @@ outer `var` was rejected.
 - `Http1` and `Http2` giving bodies by scope, and what closing the request's scope does to a body that was not read
 - the tapir and sttp adapters
 
+## The request as the capability
+
+Tried after the handler was built, and not built into it. The request is a class that holds its body, and the body is
+of the request: nothing is split, no scope is in the handler's type, and the type is a function's
+(`handler-scope-spikes/request-capability`).
+
+```scala
+final class Req(val method: String, val path: String, source: ByteSource^):
+  def body: ByteSource^{this} = source
+
+type Handler[C^] = (a: Async^) ?->{C} (request: Req^) ->{a, C} Out[{request, C}]
+
+def echo[C^]: Handler[C] = request => Res(200, Some(request.body))
+```
+
+On 3.10.1, each in a file of its own, the server giving each request in a scope of its own with nothing cast:
+
+| Case | `(request: Req^) =>` | `request =>` |
+|---|---|---|
+| the echo | compiles | compiles |
+| a handler that reads; a wrapper that passes on a request made of the first one's body | compiles | |
+| the body kept in `var kept: Option[ByteSource^]` | rejected, at the assignment | rejected, at the handler |
+| the body kept in `var kept: Option[ByteSource^{C}]` | rejected, at the assignment | rejected, at the handler |
+| the request kept in `var kept: Option[Req^{C}]` | rejected, at the assignment | rejected, at the handler |
+| a closure over the body kept outside, reading or not | rejected, at the closure | rejected |
+| an answer of one request's body given for a later request | rejected, at the assignment | rejected, at the handler |
+| the server keeping an answer beyond the request's scope | rejected, at the assignment | |
+
+What it asks of the real types, none of it tried: `HttpRequest[+B]` is a case class with `body: B`, shared with the
+client, and a field of type `B` cannot be of `this`; so a server's request would be a class of its own. The real
+`HttpBody`, web sockets and the HTTP/2 server are not tried against it.
+
 ## As built
 
 On the branch `streams-scoped-http-scope`, in `Messages.scala`:
