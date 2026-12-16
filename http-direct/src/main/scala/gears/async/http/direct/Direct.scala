@@ -4,6 +4,8 @@ import gears.async.Async
 import gears.async.streams.Chunk
 import gears.async.streams.Stream
 
+import java.util.concurrent.CancellationException
+
 import sttp.capabilities.Streams
 import sttp.monad.MonadError
 
@@ -20,7 +22,11 @@ object DirectMonad extends MonadError[Direct]:
   def error[T](t: Throwable): Direct[T] = throw t
   protected def handleWrappedError[T](rt: Direct[T])(h: PartialFunction[Throwable, Direct[T]]): Direct[T] =
     try rt
-    catch case e: Throwable if h.isDefinedAt(e) => h(e)
+    catch
+      // Not what was cancelled: that is no failure of its own to be made something of, and is left to unwind.
+      case e: Throwable if !e.isInstanceOf[CancellationException] && h.isDefinedAt(e) => h(e)
+  // What blocks is run on a thread of its own where there are threads, and interrupted if it is no longer waited for.
+  override def blocking[T](t: => T): Direct[T] = Blocking(t)
   def ensure[T](f: Direct[T], e: => Direct[Unit]): Direct[T] =
     try f
     finally e

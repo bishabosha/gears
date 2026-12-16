@@ -142,9 +142,13 @@ def nodeWith(stacks: String): NodeJSEnv =
 // as it was first written it passed at 16 MB, and with a test more it does not at 16 MB and does at 4 MB and at 64 MB.
 // With a test more again it does not at 32 MB, 64 MB or 128 MB, and does at 4 MB and at 8 MB.
 // At 4 MB it then ended that way in two runs of ten with nothing of the suite changed; at 8 MB in none of ten.
+// With the server changed again (it stops listening when it stops, and more), 8 MB ended that way in six runs of ten
+// here and in two of ten for sttp's suite, which this server serves. Of ten runs each then, for this suite and for
+// sttp's: 0.5 MB, none and ten passed; 2 MB, six and eight; 6 MB, ten and twenty of twenty; 12 MB, none and none. So
+// it is 6 MB, and no size is known to be right for a reason.
 // `tlsJS` in turn does not pass at 16 MB, so the size is this project's only, and is one to change when the suite
 // starts to end that way again.
-lazy val jsFixedStacks = Seq(jsEnv := Def.uncached(nodeWith("--wasm-stack-switching-stack-size=8192")))
+lazy val jsFixedStacks = Seq(jsEnv := Def.uncached(nodeWith("--wasm-stack-switching-stack-size=6144")))
 
 // gears' I/O interface lives in the core project, in `gears.async.io` (shared, so every platform has it), with what a
 // backend shares in `gears.async.io.internal` and the runner, `Io.run`, per platform. Backends live in projects of
@@ -420,7 +424,10 @@ lazy val httpDirect =
     .settings(httpAdapter)
     .settings(name := "gears-http-direct", libraryDependencies += "com.softwaremill.sttp.shared" %% "core" % "1.6.0")
     .jsSettings(jsWasmSettings)
+    .jsSettings(adapterFiles("scala-js"))
     .jvmSettings(scalacOptions += "-release:21")
+    .jvmSettings(adapterFiles("scala-jvm-native"))
+    .nativeSettings(adapterFiles("scala-jvm-native"))
     .dependsOn(root)
 
 // What a file is to tapir and to sttp is not one thing: the system's on the JVM and Scala Native, JavaScript's on
