@@ -262,6 +262,36 @@ answered with, as is a closure over the body, and a `make` that puts the body in
 whose function puts the body in a `var`, and `read`'s result (the body, or a closure over it) kept, are rejected at
 the line, with the handler's parameter written, and at the handler with it bare.
 
+**A router over it.** A route is a handler that may not answer, and is a function too
+(`handler-scope-spikes/request-capability/router`):
+
+```scala
+type Route[C^] = (a: Async^) ?->{C} (incoming: Incoming^) ->{a, C} Option[HttpResponse[HttpBody^{incoming, C}]]
+
+object Route:
+  def get[C^](path: String)(answer: (a: Async^) ?->{C} HttpRequest[Unit] ->{a, C} HttpResponse[HttpBody^{C}]): Route[C]
+  def post[C^, A](path: String)(make: (a: Async^) ?->{C} (body: ByteSource^) ->{a, C} A)(
+      answer: (a: Async^) ?->{C} HttpRequest[A] ->{a, C} HttpResponse[HttpBody^{C}]
+  ): Route[C]
+  def streamed[C^](path: String)(handler: Handler[C]): Route[C]
+
+def routes[C^](all: Route[C]*): Handler[C]
+
+def app[C^]: Handler[C] = routes(
+  Route.get("/hello")(request => HttpResponse(200, Nil, HttpBody.text("hello " + request.target))),
+  Route.post("/users")(body => User(text(body))): request =>
+    HttpResponse(if request.body.name.isEmpty then 400 else 201, Nil, HttpBody.Empty),
+  Route.streamed("/echo")(incoming => HttpResponse(200, Nil, HttpBody.Source(incoming.body)))
+)
+```
+
+That compiles as written, with a route that reads its body by hand, routes made of a `Database^` of the
+application's, and the server. No capture parameter or parameter type is written in `app`. Rejected: a streamed route
+keeping its body, and giving an answer of one request's body for a later request (at the line with
+`(incoming: Incoming^) =>`, at the route with it bare); and `Route.post(...)(body => body)`, whether its function
+keeps the body or only answers with it. `routes` is written as a recursion over its routes: as a `while` over an
+iterator with the answer in a `var`, it is rejected ("capability `any` cannot flow into capture set").
+
 Not tried against it: web sockets and upgrades, `ContentEncoding.handler`, and the HTTP/1 and HTTP/2 servers.
 
 ## As built
