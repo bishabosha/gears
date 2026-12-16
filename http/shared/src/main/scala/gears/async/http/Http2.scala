@@ -212,6 +212,24 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
 
   private def error(message: String, code: Int): Nothing = throw new Http2Exception(message, code)
 
+  // How many more frames the peer may send of those that cost it nothing and this end something, each an answer or a
+  // stream undone: it is given them back as time goes by. Whoever reads the connection's.
+  private var spare = Http2.Burst
+  private var spared = System.nanoTime()
+
+  /** Counts a frame that asks something of this end and nothing of the peer: a ping, settings, a reset, a priority, or
+    * data with nothing in it. A peer has use for some, and for a great many at once none but to wear this end out,
+    * which is what a connection is ended for (`ENHANCE_YOUR_CALM`).
+    */
+  private def idle(what: String): Unit =
+    val now = System.nanoTime()
+    val back = (now - spared) / (1000000000L / Http2.Refill)
+    if back > 0 then
+      spare = math.min(Http2.Burst.toLong, spare + back).toInt
+      spared += back * (1000000000L / Http2.Refill)
+    spare -= 1
+    if spare < 0 then error(s"More $what than a peer has any use for", EnhanceYourCalm)
+
   /** Whether `count` bytes are held: with less, more is read until they are, or the connection ends. */
   private def need(count: Int)(using Async^): Boolean =
     while until - from < count do
@@ -291,6 +309,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     case Data =>
       if stream == 0 then error("Data that is of no stream", Protocol)
       val (at, size) = unpadded(flags, start, length)
+      if size == 0 && (flags & EndStream) == 0 then idle("data with nothing in it")
       val bytes = java.util.Arrays.copyOfRange(held, at, at + size)
       // The whole frame counts against what there was room for, its padding too.
       val unknown = synchronized {
@@ -358,9 +377,11 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       if refused then write(ResetStream, 0, stream, intBytes(RefusedStream))
     case PriorityFrame =>
       if length != 5 then error("A priority that is not one", FrameSize)
+      idle("priorities")
     case ResetStream =>
       if length != 4 then error("A reset that is not one", FrameSize)
       if stream == 0 then error("A reset of no stream", Protocol)
+      idle("resets")
       val code = int(start)
       synchronized {
         val flow = streams.get(stream)
@@ -374,6 +395,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       if (flags & Ack) != 0 then
         if length != 0 then error("An acknowledgement with something in it", FrameSize)
       else
+        idle("settings")
         if length % 6 != 0 then error("Settings that are not settings", FrameSize)
         synchronized {
           var at = start
@@ -398,7 +420,9 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     case Ping        =>
       if length != 8 then error("A ping that is not one", FrameSize)
       if stream != 0 then error("A ping that is of a stream", Protocol)
-      if (flags & Ack) == 0 then write(Ping, Ack, 0, java.util.Arrays.copyOfRange(held, start, start + 8))
+      if (flags & Ack) == 0 then
+        idle("pings")
+        write(Ping, Ack, 0, java.util.Arrays.copyOfRange(held, start, start + 8))
     case GoAway =>
       if length < 8 then error("A leave-taking that is not one", FrameSize)
       val last = int(start) & 0x7fffffff
@@ -808,7 +832,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
           val code = answer.status
           val length = answer.body.length
           val bodiless = request.method == "HEAD" || code < 200 || code == 204 || code == 304
-          val headers = Seq(Header(":status", code.toString)) ++ plain(answer.headers) ++
+          val headers = Seq(Header(":status", code.toString)) ++ plain(HttpServer.dated(code, answer.headers)) ++
             (if code < 200 || code == 204 then Nil else length.map(n => Header("content-length", n.toString)))
           if bodiless || length.contains(0L) then
             putHeaders(flow.id, headers, last = true)
@@ -849,6 +873,10 @@ private[http] object Http2:
   private inline val EndHeaders = 0x4
   private inline val Padded = 0x8
   private inline val Priority = 0x20
+
+  /** How many frames that ask for nothing a peer may send at once, and how many more each second after. */
+  private[http] inline val Burst = 1000
+  private[http] inline val Refill = 50
 
   inline val NoError = 0
   private inline val Protocol = 1

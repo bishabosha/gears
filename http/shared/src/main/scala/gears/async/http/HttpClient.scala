@@ -50,7 +50,8 @@ final class HttpClient private (
   private def connect(request: HttpRequest[?])(using s: Scope^, a: Async^): Connection^{s, this} =
     val secure = HttpClient.secure(request)
     val (host, port) = HttpClient.hostAndPort(request.authority, if secure then 443 else 80)
-    if secure then tls.connect(host, port, settings.socket) else tcp.connect(host, port, settings.socket)
+    if secure then tls.connect(host, port, settings.socket, settings.connectTimeout)
+    else tcp.connect(host, port, settings.socket, settings.connectTimeout)
 
   /** Sends `request`, which has no body and asks for the connection to be given over to `protocol`, and gives the head
     * of what the server answers, and the connection, which is the other protocol's if the answer is 101: with whatever
@@ -206,6 +207,11 @@ object HttpClient:
     *   whether it is there (a ping), and how long it then has to say anything: after which the connection is given up,
     *   and all that wait on it fail. With `null`, which is the default, it is not asked, and a server that went without
     *   a word is found out by the timeouts, or by the socket's keepalive
+    * @param connectTimeout
+    *   how long a connection has to be made in, to whichever of the server's addresses answers: and, where it is
+    *   secured, what is left of that for each wait on the server while it is. What is not made in time fails the
+    *   request, with an `IOException` where no address answered, and a `TimeoutException` where one did and then said
+    *   nothing
     */
   final case class Settings(
       responseTimeout: FiniteDuration | Null = 60.seconds,
@@ -215,7 +221,8 @@ object HttpClient:
       http2: Boolean = true,
       priorKnowledge: Boolean = false,
       socket: SocketOptions = SocketOptions.default,
-      keepAlive: FiniteDuration | Null = null
+      keepAlive: FiniteDuration | Null = null,
+      connectTimeout: FiniteDuration = 30.seconds
   )
 
   /** Where a connection is to: whether it is secured, the host, and the port. */
@@ -265,9 +272,10 @@ object HttpClient:
       // Trusted, of each: the connection is of a scope of the pool's own, which lasts as long as any lease of it does.
       val (kept: Connection, second) =
         if secure then
-          val secured = tls.connect(host, port, settings.socket)
+          val secured = tls.connect(host, port, settings.socket, settings.connectTimeout)
           (unsafeAssumePure(secured), secured.protocol.contains("h2"))
-        else (unsafeAssumePure(tcp.connect(host, port, settings.socket)), settings.priorKnowledge)
+        else
+          (unsafeAssumePure(tcp.connect(host, port, settings.socket, settings.connectTimeout)), settings.priorKnowledge)
       opened.incrementAndGet()
       if second then
         val http2 = new Http2(kept, client = true, Array.emptyByteArray, 64 * 1024)

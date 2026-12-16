@@ -244,6 +244,57 @@ class Http2Suite extends IoSuite:
         serving.cancel()
   }
 
+  test(
+    "a client that sends more pings than it has any use for has its connection ended, and one that sends some has not"
+  ) {
+    Io.run(using backend):
+      serving() { (authority, _) =>
+        val port = authority.substring(authority.indexOf(':') + 1).toInt
+        def frame(kind: Int, flags: Int, payload: Array[Byte]): Array[Byte] =
+          Array[Byte](0, (payload.length >>> 8).toByte, payload.length.toByte, kind.toByte, flags.toByte, 0, 0, 0, 0) ++
+            payload
+        // What the server answers `pings` pings with: how many it answered, and why it left, if it did.
+        def pinged(pings: Int): (Int, Option[Int]) = Scope:
+          val connection = tcp.connect(IpSocketAddress(IpAddress.IPv4Loopback, port))
+          val out = new java.io.ByteArrayOutputStream()
+          out.write(Http2.Preface)
+          out.write(frame(4, 0, Array.emptyByteArray))
+          for _ <- 1 to pings do out.write(frame(6, 0, new Array[Byte](8)))
+          connection.write(ByteChunk.wrap(out.toByteArray))
+          var held = Array.emptyByteArray
+          var answered = 0
+          var left = Option.empty[Int]
+          var more = true
+          while more do
+            var parsing = true
+            while parsing do
+              if held.length < 9 then parsing = false
+              else
+                val length = ((held(0) & 0xff) << 16) | ((held(1) & 0xff) << 8) | (held(2) & 0xff)
+                if held.length < 9 + length then parsing = false
+                else
+                  if held(3) == 6 && (held(4) & 1) != 0 then answered += 1
+                  if held(3) == 7 then
+                    left = Some(
+                      ((held(13) & 0xff) << 24) | ((held(14) & 0xff) << 16) | ((held(15) & 0xff) << 8) | (held(
+                        16
+                      ) & 0xff)
+                    )
+                  held = held.drop(9 + length)
+            if answered == pings || left.nonEmpty then more = false
+            else
+              val chunk =
+                try connection.readOrNull()
+                catch case _: java.io.IOException => null
+              if chunk == null then more = false else held = held ++ chunk.toArray
+          (answered, left)
+        assertEquals(pinged(200), (200, None))
+        val (answered, left) = pinged(3 * Http2.Burst)
+        assert(answered < Http2.Burst + 200, s"$answered pings were answered")
+        assertEquals(left, Some(11), "why the server left: ENHANCE_YOUR_CALM")
+      }
+  }
+
   test("a server that is asked to stop answers what it was asked, and takes no more") {
     Io.run(using backend):
       val shutdown = Shutdown()
