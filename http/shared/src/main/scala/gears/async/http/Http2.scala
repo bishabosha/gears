@@ -134,22 +134,56 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     headWithin = head
     bodyWithin = body
 
-  // How long the read that is about to be made may take: until the first of those who wait has waited enough.
+  // A client's: how long the server may say nothing, while something is waited for, before it is asked whether it is
+  // there, and how long it has to say so. Under the lock: when it was last heard from, and when it was asked.
+  @volatile private var pingEvery: FiniteDuration | Null = null
+  private var heard = System.nanoTime()
+  private var asked = 0L // or 0, where it has not been since it was heard from
+
+  /** Has a server that says nothing for `every`, while a response is waited for, asked whether it is there (a ping),
+    * and the connection given up, for all who wait on it, if nothing has come from it `every` after that: which is how
+    * a server that went without a word is found out, where nothing else limits the wait. With `null`, it is not asked.
+    */
+  def pinging(every: FiniteDuration | Null): Unit = pingEvery = every
+
+  // How long the read that is about to be made may take: until the first of those who wait has waited enough, or the
+  // server is to be asked whether it is there.
   private def bound(): Unit =
     val head = headWithin
     val body = bodyWithin
-    if head != null || body != null then
+    val ping = pingEvery
+    if head != null || body != null || ping != null then
       val shortest = math.min(
         if head == null then Long.MaxValue else head.toNanos,
         if body == null then Long.MaxValue else body.toNanos
       )
-      val due = synchronized {
+      val now = System.nanoTime()
+      val (due, next) = synchronized {
         var due = Long.MaxValue
         streams.values().forEach(flow => if flow.due < due then due = flow.due)
-        due
+        (due, if ping == null then Long.MaxValue else (if asked != 0L then asked else heard) + ping.toNanos - now)
       }
-      val remaining = if due == Long.MaxValue then Long.MaxValue else due - System.nanoTime()
-      connection.readWithin(math.max(math.min(remaining, shortest / 4), 1000000L).nanos)
+      val remaining = if due == Long.MaxValue then Long.MaxValue else due - now
+      val quarter = if shortest == Long.MaxValue then Long.MaxValue else shortest / 4
+      connection.readWithin(math.max(math.min(math.min(remaining, quarter), next), 1000000L).nanos)
+
+  // After a read that had nothing in time: the server is asked whether it is there, if it has been quiet long enough,
+  // and given up if it was asked that long ago.
+  private def quiet()(using Async^): Unit =
+    val ping = pingEvery
+    if ping != null then
+      val now = System.nanoTime()
+      val (ask, gone) = synchronized {
+        if asked != 0L then (false, now - asked >= ping.toNanos)
+        else if now - heard >= ping.toNanos then
+          asked = now
+          (true, false)
+        else (false, false)
+      }
+      if gone then fail(new IOException(s"The server said nothing for $ping, and nothing to a ping for as long"))
+      else if ask then
+        try write(Ping, 0, 0, new Array[Byte](8))
+        catch case e: IOException => fail(e)
 
   private def waitingUntil(flow: Flow, limit: FiniteDuration | Null): Unit =
     if limit != null then synchronized { flow.due = System.nanoTime() + limit.toNanos }
@@ -210,6 +244,11 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
         else
           val start = from + 9
           from += 9 + length
+          if pingEvery != null then
+            synchronized {
+              heard = System.nanoTime()
+              asked = 0L
+            }
           frame(kind, flags, stream, start, length)
     catch
       case e: CancellationException => throw e
@@ -228,6 +267,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
           val now = System.nanoTime()
           streams.values().forEach(flow => if flow.due <= now then flow.late = true)
         }
+        quiet()
 
   /** The payload of a frame that may be padded: where it begins and how long it is, the padding left out. */
   private def unpadded(flags: Int, start: Int, length: Int): (Int, Int) =

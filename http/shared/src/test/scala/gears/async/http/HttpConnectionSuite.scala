@@ -5,6 +5,8 @@ import gears.async.Future
 import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
+import gears.async.io.SocketOption
+import gears.async.io.SocketOptions
 import gears.async.streams.ByteChunk
 import gears.async.streams.Chunk
 import gears.async.streams.Scope
@@ -90,6 +92,29 @@ class HttpConnectionSuite extends IoSuite:
       val Array(version, cipher, protocol, certificate) = certified.split(" "): @unchecked
       assertEquals((version, cipher, protocol), ("TLS", "true", "h2"), certified)
       assert(certificate.toInt > 100, certified)
+  }
+
+  test("a client's connections, and a server's, open with the socket options they were given") {
+    Io.run(using backend):
+      Scope:
+        val io = summon[Io[backend.Interface]]
+        val probing = SocketOption.KeepAlive.On(idleSeconds = 30, intervalSeconds = 5, count = 3)
+        def options(kind: SocketOption.Kind): SocketOptions =
+          val quiet = SocketOptions.default.set(SocketOption.NoDelay, false)
+          if io.ops.supports(SocketOption.KeepAlive, kind) then quiet.set(SocketOption.KeepAlive, probing) else quiet
+        val listener =
+          tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), options = options(SocketOption.Kind.Listener))
+        val serving = Future(HttpServer.serve(listener, handler))
+        val port = listener.address.asInstanceOf[IpSocketAddress].port
+        def get(scheme: String) = HttpRequest("GET", scheme, s"localhost:$port", "/whole", Nil, HttpBody.Empty)
+        val client = HttpClient(settings = HttpClient.Settings(socket = options(SocketOption.Kind.Connection)))
+        assertEquals(text(client, get("http")), "ok")
+        // One that is not a connection's is not passed over: it fails whoever asks, secured or not.
+        val wrong = HttpClient.Settings(socket = SocketOptions.default.set(SocketOption.ReusePort, true))
+        for scheme <- Seq("http", "https") do
+          val failed = scala.util.Try(text(HttpClient(TlsFixtures.trusting, settings = wrong), get(scheme)))
+          assert(failed.failed.toOption.exists(_.isInstanceOf[IllegalArgumentException]), s"$scheme: $failed")
+        serving.cancel()
   }
 
   test("a response that fails when part of it is sent has its connection reset, and is not read as one that ended") {

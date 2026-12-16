@@ -4,6 +4,7 @@ import gears.async.Async
 import gears.async.io.Io
 import gears.async.io.IpStreams
 import gears.async.io.Resolving
+import gears.async.io.SocketOptions
 import gears.async.streams.ByteSource
 import gears.async.streams.Pool
 import gears.async.streams.Scope
@@ -49,7 +50,7 @@ final class HttpClient private (
   private def connect(request: HttpRequest[?])(using s: Scope^, a: Async^): Connection^{s, this} =
     val secure = HttpClient.secure(request)
     val (host, port) = HttpClient.hostAndPort(request.authority, if secure then 443 else 80)
-    if secure then tls.connect(host, port) else tcp.connect(host, port)
+    if secure then tls.connect(host, port, settings.socket) else tcp.connect(host, port, settings.socket)
 
   /** Sends `request`, which has no body and asks for the connection to be given over to `protocol`, and gives the head
     * of what the server answers, and the connection, which is the other protocol's if the answer is 101: with whatever
@@ -197,6 +198,14 @@ object HttpClient:
     * @param priorKnowledge
     *   whether HTTP/2 is spoken over connections that are not secured, which is for servers known to speak it: there is
     *   no asking
+    * @param socket
+    *   what each connection's socket opens with, as TCP's own keepalive (`SocketOption.KeepAlive`): one the backend has
+    *   not fails the request
+    * @param keepAlive
+    *   how long a server that speaks HTTP/2 may say nothing, while a response of its is waited for, before it is asked
+    *   whether it is there (a ping), and how long it then has to say anything: after which the connection is given up,
+    *   and all that wait on it fail. With `null`, which is the default, it is not asked, and a server that went without
+    *   a word is found out by the timeouts, or by the socket's keepalive
     */
   final case class Settings(
       responseTimeout: FiniteDuration | Null = 60.seconds,
@@ -204,7 +213,9 @@ object HttpClient:
       kept: Int = 8,
       idleTimeout: FiniteDuration = 30.seconds,
       http2: Boolean = true,
-      priorKnowledge: Boolean = false
+      priorKnowledge: Boolean = false,
+      socket: SocketOptions = SocketOptions.default,
+      keepAlive: FiniteDuration | Null = null
   )
 
   /** Where a connection is to: whether it is secured, the host, and the port. */
@@ -244,17 +255,24 @@ object HttpClient:
     val plain = Tls.client(if settings.http2 then context.protocols("http/1.1") else context)
     val tls = if settings.http2 then Tls.client(context.protocols("h2", "http/1.1")) else plain
     val opened = AtomicInteger(0)
-    val pool = Pool[Key, Kept](settings.idleTimeout, settings.kept, shared = _.http2 != null) { (secure, host, port) =>
+    // A connection that may come to speak HTTP/2 is waited for by those who ask for its like while it is opened.
+    val pool = Pool[Key, Kept](
+      settings.idleTimeout,
+      settings.kept,
+      shared = _.http2 != null,
+      awaited = key => if key(0) then settings.http2 else settings.priorKnowledge
+    ) { (secure, host, port) =>
       // Trusted, of each: the connection is of a scope of the pool's own, which lasts as long as any lease of it does.
       val (kept: Connection, second) =
         if secure then
-          val secured = tls.connect(host, port)
+          val secured = tls.connect(host, port, settings.socket)
           (unsafeAssumePure(secured), secured.protocol.contains("h2"))
-        else (unsafeAssumePure(tcp.connect(host, port)), settings.priorKnowledge)
+        else (unsafeAssumePure(tcp.connect(host, port, settings.socket)), settings.priorKnowledge)
       opened.incrementAndGet()
       if second then
         val http2 = new Http2(kept, client = true, Array.emptyByteArray, 64 * 1024)
         http2.within(settings.responseTimeout, settings.bodyTimeout)
+        http2.pinging(settings.keepAlive)
         new Kept(kept, null, http2)
       else new Kept(kept, new Http1(kept), null)
     }
