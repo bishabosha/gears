@@ -82,6 +82,45 @@ object HttpServer:
         try tell(async)
         catch case _: IOException => ()
 
+  private val Days = Array("Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed") // from the first day there was
+  private val Months = Array("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+  /** A time as a `Date` header has it: `Sun, 06 Nov 1994 08:49:37 GMT`. */
+  private[http] def date(millis: Long): String =
+    val seconds = Math.floorDiv(millis, 1000L)
+    val days = Math.floorDiv(seconds, 86400L)
+    val inDay = Math.floorMod(seconds, 86400L).toInt
+    // The day of the calendar, from how many days it is since the first of March of the year 0.
+    val z = days + 719468
+    val era = Math.floorDiv(z, 146097L)
+    val dayOfEra = (z - era * 146097).toInt
+    val yearOfEra = (dayOfEra - dayOfEra / 1460 + dayOfEra / 36524 - dayOfEra / 146096) / 365
+    val dayOfYear = dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100)
+    val shifted = (5 * dayOfYear + 2) / 153
+    val day = dayOfYear - (153 * shifted + 2) / 5 + 1
+    val month = if shifted < 10 then shifted + 3 else shifted - 9
+    val year = yearOfEra + era * 400 + (if month <= 2 then 1 else 0)
+    def two(n: Int): String = if n < 10 then s"0$n" else n.toString
+    val name = Days(Math.floorMod(days, 7L).toInt)
+    s"$name, ${two(day)} ${Months(month - 1)} $year ${two(inDay / 3600)}:${two(inDay / 60 % 60)}:${two(inDay % 60)} GMT"
+
+  // The last second a date was written of, with what was written: most responses are of the same second as another.
+  @volatile private var lastDate: (Long, String) = (Long.MinValue, "")
+
+  /** `headers`, with when the response was made (`Date`), unless they say so themselves, or it is not yet the response
+    * itself (1xx).
+    */
+  private[http] def dated(code: Int, headers: Seq[Header]): Seq[Header] =
+    if code < 200 || headers.exists(_.name.equalsIgnoreCase("Date")) then headers
+    else
+      val now = System.currentTimeMillis()
+      val second = Math.floorDiv(now, 1000L)
+      var last = lastDate
+      if last(0) != second then
+        last = (second, date(now))
+        lastDate = last
+      Header("Date", last(1)) +: headers
+
   private val Never = 365L * 24 * 3600 * 1_000_000_000L
 
   /** A connection that waited for a request when the server was asked to stop: its end, and nobody's failure. */
@@ -356,8 +395,8 @@ object HttpServer:
       if code < 200 || code == 204 then Nil
       else if chunked then Seq(Header("Transfer-Encoding", "chunked"))
       else length.map(length => Header("Content-Length", length.toString)).toSeq
-    val headers = response.headers.filterNot(header => Own.exists(header.name.equalsIgnoreCase)) ++ framing ++
-      (if keeping then Nil else Seq(Header("Connection", "close")))
+    val headers = dated(code, response.headers.filterNot(header => Own.exists(header.name.equalsIgnoreCase))) ++
+      framing ++ (if keeping then Nil else Seq(Header("Connection", "close")))
     http.writeResponseHead(ResponseHead(code, headers))
     if bodiless then response.body.written(Success(()))
     else response.body.writeTo(http.bodySink(length, framed = chunked))

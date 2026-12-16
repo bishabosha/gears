@@ -17,6 +17,8 @@ import gears.async.tls.TlsContext
 import gears.async.tls.TlsFixtures
 
 import java.io.IOException
+import java.util.concurrent.TimeoutException
+import scala.concurrent.duration.*
 
 /** What a handler is told of the connection a request came over, and what becomes of a connection whose response fails
   * when part of it has been sent: over TCP on the loopback.
@@ -45,6 +47,7 @@ class HttpConnectionSuite extends IoSuite:
         )
       case "/version" => HttpResponse(200, Nil, HttpBody.text(request.connection.version))
       case "/half"    => HttpResponse(200, Nil, failing)
+      case "/dated"   => HttpResponse(200, Seq(Header("Date", "then")), HttpBody.text("ok"))
       case _          => HttpResponse(200, Nil, HttpBody.text("ok"))
 
   private def serving[T](context: TlsContext | Null = null)(
@@ -120,6 +123,50 @@ class HttpConnectionSuite extends IoSuite:
           val failed = scala.util.Try(text(HttpClient(TlsFixtures.trusting, settings = wrong), get(scheme)))
           assert(failed.failed.toOption.exists(_.isInstanceOf[IllegalArgumentException]), s"$scheme: $failed")
         serving.cancel()
+  }
+
+  test("a server that takes a connection and says nothing as it is secured is given up on in time") {
+    Io.run(using backend):
+      Scope:
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        val silent = Future:
+          Scope:
+            val connection = listener.accept()
+            while connection.readOrNull() != null do ()
+        val port = listener.address.asInstanceOf[IpSocketAddress].port
+        val client = HttpClient(TlsFixtures.trusting, settings = HttpClient.Settings(connectTimeout = 200.millis))
+        val began = System.nanoTime()
+        val asked =
+          scala.util.Try(text(client, HttpRequest("GET", "https", s"localhost:$port", "/", Nil, HttpBody.Empty)))
+        val took = (System.nanoTime() - began).nanos
+        assert(asked.failed.toOption.exists(_.isInstanceOf[TimeoutException]), s"of a silent server: $asked")
+        assert(took >= 150.millis && took < 3.seconds, s"given up after $took")
+        silent.cancel()
+  }
+
+  test("a response says when it was made, unless its handler does, whichever version of HTTP it goes by") {
+    assertEquals(HttpServer.date(784111777000L), "Sun, 06 Nov 1994 08:49:37 GMT")
+    assertEquals(HttpServer.date(0L), "Thu, 01 Jan 1970 00:00:00 GMT")
+    assertEquals(HttpServer.date(1709208000999L), "Thu, 29 Feb 2024 12:00:00 GMT")
+    assertEquals(HttpServer.date(951782399000L), "Mon, 28 Feb 2000 23:59:59 GMT")
+    assertEquals(HttpServer.date(4102444800000L), "Fri, 01 Jan 2100 00:00:00 GMT")
+    Io.run(using backend):
+      serving() { address =>
+        for settings <- Seq(HttpClient.Settings(), HttpClient.Settings(priorKnowledge = true)) do
+          val client = HttpClient(settings = settings)
+          def dates(target: String): Seq[String] = Scope:
+            val request = HttpRequest("GET", "http", s"localhost:${address.port}", target, Nil, HttpBody.Empty)
+            val response = client.send(request)
+            Http1.all(response.body)
+            response.headers.filter(_.name.equalsIgnoreCase("Date")).map(_.value)
+          val before = System.currentTimeMillis() / 1000 * 1000
+          val made = dates("/whole")
+          val after = System.currentTimeMillis()
+          assertEquals(made.size, 1)
+          val possible = (before to after by 1000L).map(HttpServer.date)
+          assert(possible.contains(made.head), s"${made.head} is none of $possible")
+          assertEquals(dates("/dated"), Seq("then"))
+      }
   }
 
   test("a response that fails when part of it is sent has its connection reset, and is not read as one that ended") {
