@@ -157,6 +157,28 @@ class Http2Suite extends IoSuite:
       assertEquals(neither, 3, "connections where the server offers nothing")
   }
 
+  test("requests begun at once, to a server nothing is open to, share a connection if it turns out to speak HTTP/2") {
+    Io.run(using backend):
+      def atOnce(context: TlsContext | Null, settings: HttpClient.Settings): Int =
+        serving(context) { (authority, _) =>
+          val client = HttpClient(TlsFixtures.trusting, settings = settings)
+          val scheme = if context == null then "http" else "https"
+          val slow = (1 to 4).map(_ =>
+            Future(text(client, HttpRequest("GET", scheme, authority, "/slower", Nil, HttpBody.Empty)))
+          )
+          assertEquals(slow.map(_.await), Seq.fill(4)("at last"))
+          client.opened
+        }
+      assertEquals(atOnce(TlsFixtures.localhost.protocols("h2", "http/1.1"), HttpClient.Settings()), 1, "agreed on")
+      assertEquals(atOnce(null, direct), 1, "known beforehand")
+      // Where it does not, each has its own, and none waits for another's response.
+      val began = System.nanoTime()
+      assertEquals(atOnce(TlsFixtures.localhost, HttpClient.Settings()), 4, "secured, and HTTP/1.1")
+      assertEquals(atOnce(null, HttpClient.Settings()), 4, "not secured")
+      val took = (System.nanoTime() - began).nanos
+      assert(took < 1500.millis, s"two rounds of four requests of 250ms, each at once, took $took")
+  }
+
   test("a server that is asked to stop answers what it was asked, and takes no more") {
     Io.run(using backend):
       val shutdown = Shutdown()
