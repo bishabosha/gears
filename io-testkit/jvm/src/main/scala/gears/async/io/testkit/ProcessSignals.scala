@@ -19,6 +19,10 @@ object ProcessSignals:
 
   /** Those of `of` that arrive while the scope is open, which then do what they did before: the JVM is told of each by
     * a thread of its own, and what it was told waits here until it is taken.
+    *
+    * A signal that was ignored when the JVM started is never heard, here alone of the platforms: the JVM leaves such a
+    * signal as it found it. It is so of an interrupt for a program started in the background by a shell that has no job
+    * control, and of a hangup under `nohup`.
     */
   def listen(of: Seq[Signal])(using Scope, Async): Stream[Signal] =
     if !listening.compareAndSet(false, true) then
