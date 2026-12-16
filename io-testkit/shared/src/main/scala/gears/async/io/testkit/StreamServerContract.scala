@@ -727,10 +727,28 @@ trait StreamServerContract extends ContractSuite {
     running { io ?=>
       def cut(client: Connection): Stream[Nothing] = Stream.evalSink(client.reset())
       serving(io)(cut) { (address, _) =>
-        val client = connect(io, address)
-        // The client has sent nothing, and nothing of its own is unread: only the reset tells it.
-        assertEquals(next(io, client), "reset")
-        close(io, client)
+        // The server resets as soon as it accepts, which may be before the client knows it has connected: the reset
+        // is then the connecting's failure, and no less a reset.
+        val connecting =
+          try connect(io, address)
+          catch { case e: IOException => e }
+        connecting match {
+          case _: IOException => ()
+          case opened         =>
+            val client = opened.asInstanceOf[io.ops.Connection]
+            // The client has sent nothing, and nothing of its own is unread: only the reset tells it.
+            // A reset is sent once, and a system may not take it (macOS limits how many it answers in a time): a
+            // client that hears nothing is told when it next sends, as one is of any peer that went.
+            val seen = next(io, client) match {
+              case "open" =>
+                io.perform(io.ops.timer(500.millis))
+                attempt(io, io.ops.write(client, bytes("x")))
+                next(io, client)
+              case seen => seen
+            }
+            assertEquals(seen, "reset")
+            close(io, client)
+        }
       }
     }
   }
