@@ -111,6 +111,8 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     var window = Window // how much more the peer may send
     var consumed = 0 // what was taken and not yet said to be
     var released = false
+    var within: FiniteDuration | Null = null // a protocol's stream: how long each read of it may wait
+    var until = Long.MaxValue // and when they are all to have something by
     var dropped = false // let go of from this end, which the peer is to be told whatever it has sent
     var due = Long.MaxValue // a client's: when whoever waits on the stream has waited long enough
     var late = false // it has
@@ -136,7 +138,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       else if reading.compareAndSet(false, true) then
         try
           if !synchronized(ready) then
-            if client || pingEvery != null || stallWithin != null then bound()
+            if client || pingEvery != null || stallWithin != null || limited then bound()
             step()
         finally
           reading.set(false)
@@ -185,6 +187,9 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     stallWithin = limit
     connection.writeWithin(limit)
 
+  // Whether a stream that is another protocol's has ever had its reads given a limit.
+  @volatile private var limited = false
+
   // How long the read that is about to be made may take: until the first of those who wait has waited enough, or the
   // server is to be asked whether it is there.
   private def bound(): Unit =
@@ -192,7 +197,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     val body = bodyWithin
     val ping = pingEvery
     val stall = stallWithin
-    if head != null || body != null || ping != null || stall != null then
+    if head != null || body != null || ping != null || stall != null || limited then
       val shortest = math.min(
         math.min(
           if head == null then Long.MaxValue else head.toNanos,
@@ -266,6 +271,14 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
   private var limits = Http2Limits()
   private var spare = limits.idleFrames
   private var spared = System.nanoTime()
+
+  // A server's: whether a stream may be asked for as another protocol's.
+  private var tunnelling = true
+
+  /** A server's: whether its clients may ask for a stream as another protocol's (RFC 8441), which they may unless told.
+    * Said before anything is read.
+    */
+  def tunnelling(allowed: Boolean): Unit = tunnelling = allowed
 
   /** Has the peer held to `limits`, from here on: said before anything is read. */
   def limiting(limits: Http2Limits): Unit =
@@ -657,17 +670,24 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       put(out.toByteArray)
 
   /** What the peer sends of a stream, as it comes. */
-  private final class Body(flow: Flow) extends ReceivedBody:
+  private final class Body(flow: Flow, tunnel: Boolean = false) extends ReceivedBody:
     def trailers: Seq[Header] =
       Http2.this.synchronized(if flow.inbound.isEmpty && flow.ended then flow.trailers else Nil)
 
     def readOrNull()(using Async^): Chunk[Byte] | Null =
-      waitingUntil(flow, bodyWithin)
+      // A body has the time its client gives bodies, and a protocol's stream what it was given itself, if any.
+      if !tunnel then waitingUntil(flow, bodyWithin)
+      else
+        synchronized {
+          val limit = flow.within
+          flow.due = math.min(if limit == null then Long.MaxValue else System.nanoTime() + limit.toNanos, flow.until)
+        }
       await(!flow.inbound.isEmpty || flow.ended || flow.reset != null || dead || flow.late)
       val bytes = synchronized {
         val late = overdue(flow)
         if !flow.inbound.isEmpty then flow.inbound.pollFirst()
         else if flow.ended then null
+        else if late && tunnel then throw new TimeoutException("Nothing of the stream in the time it was given")
         else if late then throw new TimeoutException(s"Nothing of the body within $bodyWithin")
         else if flow.reset != null then throw flow.reset.nn
         else throw failure.nn
@@ -688,10 +708,12 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
 
   /** A stream as a connection, for the protocol it was asked for as: what is read is what the peer sends of it, and
     * what is written is sent as the peer has room. Its ends are the stream's, and the connection's own are not touched:
-    * to give it up is to have the peer told so when the stream is let go of. A read is not given a limit of its own.
+    * to give it up is to have the peer told so when the stream is let go of. A read waits as long as it takes unless
+    * told (`readWithin`, `readUntil`), and one that had nothing in time leaves the stream as it was. What is written
+    * has the time the connection's writes have, and none of its own.
     */
   private final class Tunnel(flow: Flow) extends Connection:
-    private val source = new Body(flow)
+    private val source = new Body(flow, tunnel = true)
     def readOrNull()(using Async^): Chunk[Byte] | Null = source.readOrNull()
     def write(bytes: Chunk[Byte])(using Async^): Unit =
       if synchronized(flow.sent) then throw new IOException("Nothing more is written of a stream that was ended")
@@ -702,8 +724,12 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     def reset(): Unit = synchronized { flow.dropped = true }
     def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = connection.localAddress
     def peerAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = connection.peerAddress
-    def readWithin(limit: FiniteDuration | Null): Unit = ()
-    def readUntil(nanoTime: Long): Unit = ()
+    def readWithin(limit: FiniteDuration | Null): Unit =
+      limited = true
+      Http2.this.synchronized { flow.within = limit }
+    def readUntil(nanoTime: Long): Unit =
+      limited = true
+      Http2.this.synchronized { flow.until = nanoTime }
     def writeWithin(limit: FiniteDuration | Null): Unit = ()
 
   private def body(flow: Flow): ReceivedBody^{this} = new Body(flow)
@@ -740,7 +766,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     if client then setting(2, 0) // nothing is to be pushed
     else
       setting(3, Streams)
-      setting(8, 1) // a stream may be asked for as another protocol's
+      if tunnelling then setting(8, 1) // a stream may be asked for as another protocol's
     setting(4, Window)
     setting(6, maxHead)
     val payload = settings.toByteArray
@@ -951,7 +977,8 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     val protocol = pseudo(":protocol")
     val request =
       for
-        method <- pseudo(":method") if protocol.isEmpty || method == "CONNECT"
+        // Where it may not be, a request that asks is not one, as it is to a server that never heard of asking.
+        method <- pseudo(":method") if protocol.isEmpty || (method == "CONNECT" && tunnelling)
         path <- pseudo(":path") if path.nonEmpty
         scheme <- pseudo(":scheme")
       yield

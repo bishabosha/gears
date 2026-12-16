@@ -11,6 +11,9 @@ import gears.async.streams.net.tcp
 import gears.async.tls.Tls
 import gears.async.tls.TlsFixtures
 
+import java.util.concurrent.TimeoutException
+import scala.concurrent.duration.*
+
 import WebSocketMessage.Binary
 import WebSocketMessage.Text
 
@@ -252,5 +255,106 @@ class WebSocketSuite extends IoSuite:
           socket.receive()
         assertEquals(socket, Text("speaking nothing in particular"))
         assertEquals(second.opened, 1)
+        serving.cancel()
+  }
+
+  test("a server that lets no stream be asked for as a web socket's is asked over a connection of the socket's own") {
+    Io.run(using backend):
+      Scope:
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        val serving =
+          Future(HttpServer.serve(listener, handler, settings = HttpServer.Settings(http2Protocols = false)))
+        val authority = s"localhost:${listener.address.asInstanceOf[IpSocketAddress].port}"
+        val client = HttpClient(settings = HttpClient.Settings(priorKnowledge = true))
+        val greeting = Scope:
+          val socket = WebSocket.connect(client, s"ws://$authority/echo")
+          val greeting = socket.receive()
+          // The requests beside it go over the connection that speaks HTTP/2, as they did.
+          val response = client.send(HttpRequest("GET", "http", authority, "/hello", Nil, HttpBody.Empty))
+          assertEquals(new String(Http1.all(response.body), "UTF-8"), "not a socket")
+          greeting
+        assertEquals(greeting, Text("speaking nothing in particular"))
+        assertEquals(client.opened, 2)
+        serving.cancel()
+  }
+
+  test("a stream that is a web socket's waits for what is read of it as long as it is told, and is then as it was") {
+    Io.run(using backend):
+      Scope:
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        val serving = Future(HttpServer.serve(listener, handler))
+        val authority = s"localhost:${listener.address.asInstanceOf[IpSocketAddress].port}"
+        val client = HttpClient(settings = HttpClient.Settings(priorKnowledge = true))
+        Scope:
+          val headers = Seq(Header("Sec-WebSocket-Version", "13"))
+          val asked =
+            client.upgrade(HttpRequest("GET", "http", authority, "/echo", headers, HttpBody.Empty), "websocket")
+          assertEquals(asked.head.status, 101)
+          assert(asked.stream, "a stream of the connection")
+          val stream = asked.connection
+          // The server's greeting, and then nothing, which is waited for no longer than was said.
+          stream.readWithin(150.millis)
+          val greeting = stream.readOrNull()
+          assert(greeting != null && greeting.size > 0)
+          val began = System.nanoTime()
+          val late =
+            try
+              stream.readOrNull()
+              false
+            catch case _: TimeoutException => true
+          val waited = (System.nanoTime() - began) / 1000000
+          assert(late, "a read with nothing to read came back")
+          assert(waited >= 100 && waited < 5000, s"waited $waited ms")
+          // And until when was said, where it is a time and not a length of it.
+          stream.readWithin(null)
+          stream.readUntil(System.nanoTime() + 150.millis.toNanos)
+          val later =
+            try
+              stream.readOrNull()
+              false
+            catch case _: TimeoutException => true
+          assert(later, "a read with nothing to read came back, before the time it had until")
+          // The stream is as it was, and so is the connection.
+          stream.readUntil(Long.MaxValue)
+          val socket = new WebSocket(stream, client = true, None, 1 << 20)
+          socket.sendText("still here")
+          val echoed = socket.receive()
+          assertEquals(echoed, Text("still here"))
+          val response = client.send(HttpRequest("GET", "http", authority, "/hello", Nil, HttpBody.Empty))
+          assertEquals(new String(Http1.all(response.body), "UTF-8"), "not a socket")
+        assertEquals(client.opened, 1)
+        serving.cancel()
+  }
+
+  test("a connection opened to find that a server speaks HTTP/1.1 is the web socket's, and one that was kept is not") {
+    Io.run(using backend):
+      Scope:
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        val serving = Future(HttpServer.serve(listener, handler, Tls.server(TlsFixtures.localhost)))
+        val authority = s"localhost:${listener.address.asInstanceOf[IpSocketAddress].port}"
+        // It offers HTTP/2 as its connections are secured, to a server that takes none of what is offered.
+        val client = HttpClient(TlsFixtures.trusting)
+        Scope:
+          val socket = WebSocket.connect(client, s"wss://$authority/echo")
+          val greeting = socket.receive()
+          assertEquals(greeting, Text("speaking nothing in particular"))
+          assertEquals(client.opened, 1)
+          // A request beside it has a connection of its own, which is kept when it is done.
+          val hello = Scope:
+            val response = client.send(HttpRequest("GET", "https", authority, "/hello", Nil, HttpBody.Empty))
+            new String(Http1.all(response.body), "UTF-8")
+          assertEquals(hello, "not a socket")
+          assertEquals(client.opened, 2)
+        // The one that was kept is left for requests: the server may have closed it since, which a socket cannot tell.
+        Scope:
+          val socket = WebSocket.connect(client, s"wss://$authority/echo")
+          val greeting = socket.receive()
+          assertEquals(greeting, Text("speaking nothing in particular"))
+        assertEquals(client.opened, 3)
+        val after = Scope:
+          val response = client.send(HttpRequest("GET", "https", authority, "/hello", Nil, HttpBody.Empty))
+          new String(Http1.all(response.body), "UTF-8")
+        assertEquals(after, "not a socket")
+        assertEquals(client.opened, 3)
         serving.cancel()
   }

@@ -54,6 +54,10 @@ object HttpServer:
     *   on
     * @param http2Limits
     *   how much a client that speaks HTTP/2 may send of what asks for nothing, before its connection is ended
+    * @param http2Protocols
+    *   whether a client that speaks HTTP/2 is told that it may ask for a stream of its connection as another
+    *   protocol's, as a web socket's (RFC 8441). Without it a web socket is asked for over HTTP/1.1, over a connection
+    *   of its own
     */
   final case class Settings(
       requestTimeout: FiniteDuration = 30.seconds,
@@ -63,7 +67,8 @@ object HttpServer:
       grace: FiniteDuration = 30.seconds,
       keepAlive: FiniteDuration | Null = null,
       writeTimeout: FiniteDuration | Null = 60.seconds,
-      http2Limits: Http2Limits = Http2Limits()
+      http2Limits: Http2Limits = Http2Limits(),
+      http2Protocols: Boolean = true
   )
 
   /** A connection as the server keeps track of it: the one timer of its waits, and whether it waits for a request. */
@@ -244,6 +249,7 @@ object HttpServer:
       http2.pinging(settings.keepAlive)
       http2.sendingWithin(settings.writeTimeout)
       http2.limiting(settings.http2Limits)
+      http2.tunnelling(settings.http2Protocols)
       if session != null then
         session.idle = true
         // Trusted: the session is this connection's, and is done with when it is.

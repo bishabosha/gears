@@ -43,13 +43,16 @@ final class HttpClient private (
     support: StreamApp.IoSupport
 ):
 
-  /** How many connections it has opened for its requests, so far. */
+  /** How many connections it has opened, so far: for its requests, and for what asked for one of its own, as a web
+    * socket does where it is not a stream of a connection.
+    */
   def opened: Int = connections.get()
 
   /** A connection to where `request` is to be sent, secured if its scheme is `https`. */
   private def connect(request: HttpRequest[?])(using s: Scope^, a: Async^): Connection^{s, this} =
     val secure = HttpClient.secure(request)
     val (host, port) = HttpClient.hostAndPort(request.authority, if secure then 443 else 80)
+    connections.incrementAndGet()
     if secure then tls.connect(host, port, settings.socket, settings.connectTimeout)
     else tcp.connect(host, port, settings.socket, settings.connectTimeout)
 
@@ -59,7 +62,8 @@ final class HttpClient private (
     * To a server that speaks HTTP/2 and lets a stream be asked for as another protocol's (RFC 8441), over a connection
     * that this client's requests go over, it is a stream of that connection, which goes on carrying requests: the
     * stream is let go of when the scope ends. Otherwise it is a connection of its own, over HTTP/1.1, with `keyed` sent
-    * too, and whatever the server sent after its head: closed when the scope ends.
+    * too, and whatever the server sent after its head: closed when the scope ends. Where a connection was opened to
+    * find out which the server speaks, and it speaks HTTP/1.1, that connection is the one.
     */
   private[http] def upgrade(request: HttpRequest[?], protocol: String, keyed: Seq[Header] = Nil)(using
       s: Scope^,
@@ -74,10 +78,15 @@ final class HttpClient private (
         Scope.extend:
           val lease = pool.lease((secure, host.toLowerCase, port))
           val http2 = lease.value.http2
-          if http2 == null then
-            // One that speaks HTTP/1.1, which is left to the requests it was opened for.
+          if http2 == null && lease.reused then
+            // One that speaks HTTP/1.1 and was kept, which the server may have closed since: left to the requests it
+            // was kept for.
             Scope.bracket(lease)(_.keep())
             null
+          else if http2 == null then
+            // One that speaks HTTP/1.1, just opened: it is the other protocol's, and is not given back to be kept.
+            Scope.bracket(lease)(_ => ())
+            upgradeOver(lease.value.http.nn, request, protocol, keyed)
           else
             Scope.bracket(lease)(lease => if lease.value.http2.nn.usable then lease.keep())
             if !http2.tunnels() then null
@@ -93,17 +102,20 @@ final class HttpClient private (
       s: Scope^,
       a: Async^
   ): HttpClient.Upgraded^{s, this} =
-    Scope.extend:
-      val http = new Http1(connect(request))
-      val headers = Seq(Header("Host", request.authority)) ++
-        request.headers.filterNot(header => HttpServer.Own.exists(header.name.equalsIgnoreCase)) ++ keyed ++
-        Seq(Header("Connection", "Upgrade"), Header("Upgrade", protocol))
-      http.writeRequestHead(
-        RequestHead(request.method, if request.target.isEmpty then "/" else request.target, headers)
-      )
-      var head = http.readResponseHead()
-      while head.status == 100 do head = http.readResponseHead()
-      new HttpClient.Upgraded(head, http.upgraded())
+    Scope.extend(upgradeOver(new Http1(connect(request)), request, protocol, keyed))
+
+  private def upgradeOver(http: Http1^, request: HttpRequest[?], protocol: String, keyed: Seq[Header])(using
+      Async^
+  ): HttpClient.Upgraded^{http} =
+    val headers = Seq(Header("Host", request.authority)) ++
+      request.headers.filterNot(header => HttpServer.Own.exists(header.name.equalsIgnoreCase)) ++ keyed ++
+      Seq(Header("Connection", "Upgrade"), Header("Upgrade", protocol))
+    http.writeRequestHead(
+      RequestHead(request.method, if request.target.isEmpty then "/" else request.target, headers)
+    )
+    var head = http.readResponseHead()
+    while head.status == 100 do head = http.readResponseHead()
+    new HttpClient.Upgraded(head, http.upgraded())
 
   /** Sends `request` to its authority, over a connection that is secured if its scheme is `https`, and gives its
     * response, whose body is read within the scope. When the scope ends, the connection is kept for another request if
