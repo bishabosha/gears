@@ -42,10 +42,21 @@ object StandardInput:
   /** The one input there is, whoever reads it. */
   private lazy val in = new java.io.FileInputStream(java.io.FileDescriptor.in).getChannel
 
-  /** What the input is text in: what the JVM found the locale to say (`stdin.encoding`), or its own default. */
+  /** What the input is text in: what the JVM found the locale to say of it (`stdin.encoding`, which a JVM has from 25),
+    * or of the system (`native.encoding`), or its own default. The default is the last asked, as it is UTF-8 from 18
+    * whatever the locale, and input that is piped is in the locale's, as it is typed.
+    */
   def charset: Charset =
-    val named = System.getProperty("stdin.encoding")
-    if named != null && Charset.isSupported(named) then Charset.forName(named) else Charset.defaultCharset()
+    def named(property: String): Charset | Null =
+      val name = System.getProperty(property)
+      // A name that could be no charset's is refused by throwing, and is as good as one there is none for.
+      try if name != null && Charset.isSupported(name) then Charset.forName(name) else null
+      catch case _: IllegalArgumentException => null
+    val stdin = named("stdin.encoding")
+    if stdin != null then stdin
+    else
+      val native = named("native.encoding")
+      if native != null then native else Charset.defaultCharset()
 
 /** The program's standard output, for `StreamApp.IoSupport`'s console, as this platform has it. */
 object StandardOutput:
