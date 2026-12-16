@@ -2,6 +2,8 @@ package gears.async.io
 package node
 
 import gears.async.Async
+import gears.async.CompletionGroup
+import gears.async.Future
 import gears.async.js.UnsafeJsAsyncFromSync
 
 import scala.scalajs.js
@@ -21,13 +23,25 @@ object NodeBackend extends Backend {
 
   def pool(bufferSize: Int, buffers: Int): BufferPool = new NodePool(bufferSize, buffers)
 
-  /** Runs `program` on Node's event loop, suspending the caller until it returns (requires a `js.async` context). */
+  /** Runs `program` on Node's event loop, suspending the caller until it returns (requires a `js.async` context). A
+    * process that is told to end cancels the program, and ends when it has unwound: this does not return then.
+    */
   private[io] def run[T](program: Io[Interface] ?=> Async.Spawn ?=> T): T = {
     val run = new NodeRun
     // By the time this returns the program's futures have been cancelled and have ended, so nothing of its own is
     // under way on what it left open.
-    try Async.fromSync(using UnsafeJsAsyncFromSync)(program(using run))
-    finally run.end()
+    // The program is a future of a group of its own, which is cancelled if the process is told to end while it runs
+    // (`Termination`): it then unwinds as it does when it fails.
+    val group = CompletionGroup()
+    val running = Termination.begun(() => group.cancel())
+    try
+      Async.fromSync(using UnsafeJsAsyncFromSync) {
+        Async.withNewCompletionGroup(group)(Future(program(using run)).awaitResult).get
+      }
+    finally {
+      run.end()
+      Termination.ended(running) // which does not return where the process is ending
+    }
   }
 
   /** Launches `program` inside `js.async` from a non-suspending context and returns a `js.Promise` resolving with its
