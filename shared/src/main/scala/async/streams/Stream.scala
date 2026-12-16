@@ -11,6 +11,8 @@ import gears.async.GearsCancellationException
 import gears.async.ReadableChannel
 import gears.async.Semaphore
 import gears.async.SyncChannel
+import gears.async.io.Interface
+import gears.async.io.Io
 
 import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
@@ -373,6 +375,61 @@ sealed trait Stream[+A]:
     concurrently(
       Stream.sleep(limit) ++ Stream.evalSink(throw new TimeoutException(s"The stream took more than $limit"))
     )
+
+  /** This stream, until `shutdown` is asked for: it is stopped there, wherever it is, what was acquired for it is
+    * released, and the stream ends as one that had no more. A stream that is run after `shutdown` was asked for is
+    * empty. Downstream's taking of an element is stopped with it.
+    */
+  def until(shutdown: Shutdown): Stream[A]^{this} = new Stream[A] {
+    protected def run(downstream: Sink[A]^)(using Async^): Unit =
+      shutdown.interrupts(Stream.this.run(downstream)): Unit
+  }
+
+  /** This stream, given `grace` to end in once `shutdown` is asked for: for a stream that ends of itself when it is, as
+    * a server does that then accepts no more and serves those it has to their end. If it has not ended by then it is
+    * stopped, as `until(shutdown)` stops it at once.
+    */
+  def until(shutdown: Shutdown, grace: FiniteDuration)(using ops: AsyncOperations): Stream[A]^{this} = new Stream[A] {
+    protected def run(downstream: Sink[A]^)(using Async^): Unit = Async.group { spawn ?=>
+      // Completed only when the time is out, so that the stream's own end is the other way this ends.
+      val expired = Future.Promise[Unit]()
+      Future {
+        shutdown.join()
+        ops.sleep(math.max(1L, grace.toMillis))
+        expired.complete(Success(()))
+      }
+      val running = Future(Stream.this.run(downstream))
+      // Either ends the group, which stops the other.
+      Async.race(running, expired.asFuture).awaitResult match
+        case Failure(e) => throw e
+        case Success(_) => ()
+    }
+  }
+
+  /** This stream, given `limit` for each element to come in: from when it is run to the first, and from when downstream
+    * has taken one to the next. If one has not come by then, the stream is stopped, what was acquired for it is
+    * released, and the stream fails with a `TimeoutException`. The time downstream takes over an element is not
+    * counted, and neither is how long the stream runs in all (`timeout`).
+    *
+    * One timer of the backend's is waited on for as long as the stream runs, moved as each element comes.
+    */
+  def idleTimeout(limit: FiniteDuration)(using io: Io[Interface]): Stream[A]^{this} =
+    val never = 365L * 24 * 3600 * 1_000_000_000L
+    val alarm = Alarm(System.nanoTime() + never)
+    val watched = new Stream[A] {
+      protected def run(downstream: Sink[A]^)(using Async^): Unit =
+        alarm.moveTo(System.nanoTime() + limit.toNanos)
+        Stream.this.run(Sink.emitter { x =>
+          alarm.moveTo(System.nanoTime() + never)
+          downstream(x)
+          alarm.moveTo(System.nanoTime() + limit.toNanos)
+        })
+    }
+    watched.concurrently(alarm.expiries.evalSink { _ =>
+      // An expiry on its way as the deadline was moved is not one: the time says.
+      if System.nanoTime() - alarm.deadline >= 0 then
+        throw new TimeoutException(s"The stream had nothing for more than $limit")
+    })
 
   /** This stream, and if it fails, the stream `handler` makes of the failure after it. Only this stream's own failures
     * are handled: one thrown by downstream as it takes an element is downstream's, and neither a cancellation nor a
