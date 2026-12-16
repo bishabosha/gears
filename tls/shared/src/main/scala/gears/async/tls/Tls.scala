@@ -79,12 +79,27 @@ trait TlsClient:
   )(using s: Scope^, a: Async^): SecureConnection^{s, this} =
     Scope.extend(secure(tcp.connect(host, port), host))
 
-  /** A connection as `connect(host, port)` makes it, whose socket opens with `options`. */
-  final def connect(host: String, port: Int, options: gears.async.io.SocketOptions)(using
+  /** A connection as `connect(host, port)` makes it, whose socket opens with `options`, and which has `timeout` to
+    * connect in, and then what is left of it for each wait on the server as it is secured: a server that takes the
+    * connection and says nothing fails it then, with a `TimeoutException`, and it is closed.
+    */
+  final def connect(
+      host: String,
+      port: Int,
+      options: gears.async.io.SocketOptions,
+      timeout: scala.concurrent.duration.FiniteDuration = gears.async.streams.net.StreamClient.ConnectTimeout
+  )(using
       io: Io[IpStreams & Resolving],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): SecureConnection^{s, this} =
-    Scope.extend(secure(tcp.connect(host, port, options), host))
+    Scope.extend:
+      val began = System.nanoTime()
+      val plain = tcp.connect(host, port, options, timeout)
+      val left = math.max(timeout.toNanos - (System.nanoTime() - began), 1000000L)
+      plain.readWithin(scala.concurrent.duration.FiniteDuration(left, java.util.concurrent.TimeUnit.NANOSECONDS))
+      val secured = secure(plain, host)
+      plain.readWithin(null)
+      secured
 
 /** What an application secures the connections it accepts with. */
 trait TlsServer:
