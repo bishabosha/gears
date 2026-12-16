@@ -51,18 +51,50 @@ final class HttpClient private (
     val (host, port) = HttpClient.hostAndPort(request.authority, if secure then 443 else 80)
     if secure then tls.connect(host, port) else tcp.connect(host, port)
 
-  /** Sends `request`, which has no body and asks for the connection to be given over to `protocol`, and gives the head
-    * of what the server answers, and the connection, which is the other protocol's if the answer is 101: with whatever
-    * the server sent after its head. The connection is closed when the scope ends.
+  /** Sends `request`, which has no body and asks for `protocol` to be spoken instead, and gives the head of what the
+    * server answers, and a connection, which is the other protocol's if the answer is 101.
+    *
+    * To a server that speaks HTTP/2 and lets a stream be asked for as another protocol's (RFC 8441), over a connection
+    * that this client's requests go over, it is a stream of that connection, which goes on carrying requests: the
+    * stream is let go of when the scope ends. Otherwise it is a connection of its own, over HTTP/1.1, with `keyed` sent
+    * too, and whatever the server sent after its head: closed when the scope ends.
     */
-  private[http] def upgrade(request: HttpRequest[?], protocol: String)(using
+  private[http] def upgrade(request: HttpRequest[?], protocol: String, keyed: Seq[Header] = Nil)(using
+      s: Scope^,
+      a: Async^
+  ): HttpClient.Upgraded^{s, this} =
+    val secure = HttpClient.secure(request)
+    val (host, port) = HttpClient.hostAndPort(request.authority, if secure then 443 else 80)
+    // Only where a connection may speak HTTP/2 is one of the pool's looked at.
+    val tunnelled: HttpClient.Upgraded^{s, this} | Null =
+      if !(if secure then settings.http2 else settings.priorKnowledge) then null
+      else
+        Scope.extend:
+          val lease = pool.lease((secure, host.toLowerCase, port))
+          val http2 = lease.value.http2
+          if http2 == null then
+            // One that speaks HTTP/1.1, which is left to the requests it was opened for.
+            Scope.bracket(lease)(_.keep())
+            null
+          else
+            Scope.bracket(lease)(lease => if lease.value.http2.nn.usable then lease.keep())
+            if !http2.tunnels() then null
+            else
+              val answer = Scope.bracket(http2.tunnel(request, protocol))(answer => http2.done(answer))
+              // What agrees is told as HTTP/1.1 tells it, whichever way it was asked.
+              val status = if answer.status / 100 == 2 then 101 else answer.status
+              new HttpClient.Upgraded(ResponseHead(status, answer.headers), answer.connection, stream = true)
+    if tunnelled != null then tunnelled
+    else upgradeConnection(request, protocol, keyed)
+
+  private def upgradeConnection(request: HttpRequest[?], protocol: String, keyed: Seq[Header])(using
       s: Scope^,
       a: Async^
   ): HttpClient.Upgraded^{s, this} =
     Scope.extend:
       val http = new Http1(connect(request))
       val headers = Seq(Header("Host", request.authority)) ++
-        request.headers.filterNot(header => HttpServer.Own.exists(header.name.equalsIgnoreCase)) ++
+        request.headers.filterNot(header => HttpServer.Own.exists(header.name.equalsIgnoreCase)) ++ keyed ++
         Seq(Header("Connection", "Upgrade"), Header("Upgrade", protocol))
       http.writeRequestHead(
         RequestHead(request.method, if request.target.isEmpty then "/" else request.target, headers)
@@ -211,7 +243,7 @@ object HttpClient:
   private[http] type Key = (Boolean, String, Int)
 
   /** What a server answered a request to change protocol with, and the connection. */
-  private[http] final class Upgraded(val head: ResponseHead, val connection: Connection^)
+  private[http] final class Upgraded(val head: ResponseHead, val connection: Connection^, val stream: Boolean = false)
 
   /** A connection as it is kept: with what was read from it and not yet taken. Whoever has the lease of it has it. */
   private[http] final class Kept(val connection: Connection, val http: Http1 | Null, val http2: Http2 | Null)

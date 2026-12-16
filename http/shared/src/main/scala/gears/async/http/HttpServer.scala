@@ -315,6 +315,10 @@ object HttpServer:
   ): Boolean =
     val code = response.status
     response.body match
+      case HttpBody.Upgrade(_) if method == "CONNECT" =>
+        // A protocol is asked for with CONNECT over HTTP/2, where a stream becomes it; here it is asked for with GET.
+        val refusal = HttpResponse(400, Nil, HttpBody.text("A change of protocol is not asked for with CONNECT here"))
+        return write(http, refusal, method, version, kept)
       case HttpBody.Upgrade(run) if code == 101 =>
         // The connection is the other protocol's from here: its head says so, and nothing of HTTP follows it.
         val headers = response.headers.filterNot(header => Own.exists(header.name.equalsIgnoreCase)) :+

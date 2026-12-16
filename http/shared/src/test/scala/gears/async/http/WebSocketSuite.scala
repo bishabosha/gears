@@ -120,13 +120,16 @@ class WebSocketSuite extends IoSuite:
       case "/hello" => HttpResponse(200, Nil, HttpBody.text("not a socket"))
       case _        => HttpResponse(404)
 
-  private def exchanges(secure: Boolean)(using Io[backend.Interface], Async.Spawn): Unit =
+  /** With `second`, over HTTP/2: agreed on as the connection is secured, or known beforehand where it is not. */
+  private def exchanges(secure: Boolean, second: Boolean = false)(using Io[backend.Interface], Async.Spawn): Unit =
     Scope {
       val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
-      val tls = Tls.server(TlsFixtures.localhost)
+      val tls =
+        Tls.server(if second then TlsFixtures.localhost.protocols("h2", "http/1.1") else TlsFixtures.localhost)
       val serving = Future(HttpServer.serve(listener, handler, if secure then tls else null))
       val at = s"${if secure then "wss" else "ws"}://localhost:${listener.address.asInstanceOf[IpSocketAddress].port}"
-      val client = HttpClient(TlsFixtures.trusting)
+      val client =
+        HttpClient(TlsFixtures.trusting, settings = HttpClient.Settings(priorKnowledge = second && !secure))
       Scope {
         val socket = WebSocket.connect(client, s"$at/echo", protocols = Seq("v1.echo", "v3.echo"))
         assertEquals(socket.protocol, Some("v1.echo"))
@@ -152,6 +155,21 @@ class WebSocketSuite extends IoSuite:
         socket.sendText("after the ping")
         val after = socket.receive()
         assertEquals(after, Text("after the ping"))
+        if second then
+          // The socket is a stream of the connection, which goes on carrying requests, and other sockets, meanwhile.
+          val scheme = if secure then "https" else "http"
+          val authority = at.drop(at.indexOf("://") + 3)
+          val hello = Scope:
+            val response = client.send(HttpRequest("GET", scheme, authority, "/hello", Nil, HttpBody.Empty))
+            new String(Http1.all(response.body), "UTF-8")
+          assertEquals(hello, "not a socket")
+          val other = Scope:
+            val another = WebSocket.connect(client, s"$at/echo")
+            another.receive()
+          assertEquals(other, Text("speaking nothing in particular"))
+          socket.sendText("after the others")
+          val still = socket.receive()
+          assertEquals(still, Text("after the others"))
         // The server closes, with its own code, when it is told to.
         socket.sendText("bye")
         val end = socket.receive()
@@ -169,8 +187,10 @@ class WebSocketSuite extends IoSuite:
           try
             WebSocket.connect(client, s"$at$target")
             0
-          catch case e: HttpException => e.status
-        assertEquals(refused, status, target)
+          catch
+            case e: HttpException => e.status
+        // Over HTTP/2 an answer that all is well would be that the stream is the socket's: it is not sent as one.
+        assertEquals(refused, if second && status == 200 then 501 else status, target)
       // And the server goes on answering what is not for a socket, and refuses what is not one properly asked for.
       val scheme = if secure then "https" else "http"
       val authority = at.drop(at.indexOf("://") + 3)
@@ -187,7 +207,10 @@ class WebSocketSuite extends IoSuite:
         Header("Sec-WebSocket-Key", "x"),
         Header("Sec-WebSocket-Version", "8")
       )
-      assertEquals(old._1, 426)
+      // Over HTTP/2 a request has no such header to ask with: it is not one for a socket at all.
+      assertEquals(old._1, if second then 400 else 426)
+      // And all of it went over one connection, where a connection carries many things at once.
+      if second then assertEquals(client.opened, 1)
       serving.cancel()
     }
 
@@ -197,4 +220,37 @@ class WebSocketSuite extends IoSuite:
 
   test("a client and a server speak over a web socket, over a connection that is secured") {
     Io.run(using backend)(exchanges(secure = true))
+  }
+
+  test("a web socket is a stream of a connection that speaks HTTP/2, where the server was known to speak it") {
+    Io.run(using backend)(exchanges(secure = false, second = true))
+  }
+
+  test("a web socket is a stream of a connection that speaks HTTP/2, agreed on as it was secured") {
+    Io.run(using backend)(exchanges(secure = true, second = true))
+  }
+
+  test("a stream is asked for as a web socket's with CONNECT, and a connection is not") {
+    Io.run(using backend):
+      Scope:
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        val serving = Future(HttpServer.serve(listener, handler))
+        val authority = s"localhost:${listener.address.asInstanceOf[IpSocketAddress].port}"
+        // Over HTTP/1.1, CONNECT with the header that asks for a socket is not a way to ask for one.
+        val first = HttpClient(settings = HttpClient.Settings(http2 = false))
+        val asked = Scope:
+          val headers = Seq(Header("Upgrade", "websocket"), Header("Sec-WebSocket-Version", "13"))
+          first.upgrade(HttpRequest("CONNECT", "http", authority, "/echo", headers, HttpBody.Empty), "websocket").head
+        assertEquals(asked.status, 400)
+        // Over HTTP/2, a protocol the handler does not speak is refused by what it answers, the connection as it was.
+        val second = HttpClient(settings = HttpClient.Settings(priorKnowledge = true))
+        val other = Scope:
+          second.upgrade(HttpRequest("GET", "http", authority, "/echo", Nil, HttpBody.Empty), "other").head
+        assertEquals(other.status, 400)
+        val socket = Scope:
+          val socket = WebSocket.connect(second, s"ws://$authority/echo")
+          socket.receive()
+        assertEquals(socket, Text("speaking nothing in particular"))
+        assertEquals(second.opened, 1)
+        serving.cancel()
   }

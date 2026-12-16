@@ -284,15 +284,18 @@ object WebSocket:
   private[http] def acceptKey(key: String): String =
     java.util.Base64.getEncoder.encodeToString(sha1((key + Guid).getBytes("ISO-8859-1")))
 
-  /** Whether `request` asks for a web socket. */
+  /** Whether `request` asks for a web socket: with `GET` over HTTP/1.1, where the connection becomes it, and with
+    * `CONNECT` over HTTP/2, where a stream does (RFC 8441), the protocol asked for being told by `Upgrade` either way.
+    */
   def asked(request: HttpRequest[?]): Boolean =
-    request.method == "GET" && request
+    (request.method == "GET" || request.method == "CONNECT") && request
       .header("Upgrade")
       .exists(_.split(',').exists(_.trim.equalsIgnoreCase("websocket")))
 
   /** A server's answer to a request for a web socket: it agrees, and `serve` is given the socket once the client has
-    * been told, the connection being the socket's from then on. When `serve` returns the socket is closed, if it was
-    * not, and the connection ended.
+    * been told, the connection being the socket's from then on, or over HTTP/2 the request's stream, the connection
+    * going on with its other requests. When `serve` returns the socket is closed, if it was not, and the connection
+    * ended, or the stream.
     *
     * `protocols` are those the server speaks over a web socket, in the order it likes them: the first that the client
     * names too is the socket's, and none where it names none of them. A request that is not for a web socket, or for a
@@ -303,8 +306,11 @@ object WebSocket:
       protocols: Seq[String] = Nil,
       maxMessage: Int = MaxMessage
   )(serve: (a: Async^) ?->{C} WebSocket^ ->{a, C} Unit): HttpResponse[HttpBody^{C}] =
+    // The key is HTTP/1.1's way of showing that the request was read as a web socket's: HTTP/2 has no need of it.
+    val keyed = request.method == "GET"
     val key = request.header("Sec-WebSocket-Key").map(_.trim).filter(_.nonEmpty)
-    if !asked(request) || key.isEmpty then HttpResponse(400, Nil, HttpBody.text("Not a request for a web socket"))
+    if !asked(request) || (keyed && key.isEmpty) then
+      HttpResponse(400, Nil, HttpBody.text("Not a request for a web socket"))
     else if !request.header("Sec-WebSocket-Version").exists(_.trim == "13") then
       HttpResponse(426, Seq(Header("Sec-WebSocket-Version", "13")), HttpBody.text("Web sockets are of version 13 here"))
     else
@@ -312,7 +318,8 @@ object WebSocket:
         .filter(_.name.equalsIgnoreCase("Sec-WebSocket-Protocol"))
         .flatMap(_.value.split(',').map(_.trim))
       val protocol = protocols.find(named.contains)
-      val headers = Seq(Header("Upgrade", "websocket"), Header("Sec-WebSocket-Accept", acceptKey(key.get))) ++
+      val headers = Seq(Header("Upgrade", "websocket")) ++
+        (if keyed then Seq(Header("Sec-WebSocket-Accept", acceptKey(key.get))) else Nil) ++
         protocol.map(Header("Sec-WebSocket-Protocol", _))
       HttpResponse(
         101,
@@ -353,14 +360,19 @@ object WebSocket:
     val nonce = new Array[Byte](16)
     new java.util.Random().nextBytes(nonce)
     val key = java.util.Base64.getEncoder.encodeToString(nonce)
-    val asking = headers ++ Seq(Header("Sec-WebSocket-Key", key), Header("Sec-WebSocket-Version", "13")) ++
+    val asking = headers ++ Seq(Header("Sec-WebSocket-Version", "13")) ++
       (if protocols.isEmpty then Nil else Seq(Header("Sec-WebSocket-Protocol", protocols.mkString(", "))))
-    val upgraded = client.upgrade(HttpRequest("GET", scheme, authority, target, asking, HttpBody.Empty), "websocket")
+    // The key is sent where the connection itself is to be the socket's, and nowhere else.
+    val upgraded = client.upgrade(
+      HttpRequest("GET", scheme, authority, target, asking, HttpBody.Empty),
+      "websocket",
+      Seq(Header("Sec-WebSocket-Key", key))
+    )
     val head = upgraded.head
     val connection = upgraded.connection
     if head.status != 101 then
       throw new HttpException(s"A web socket was asked for, and the answer was ${head.status}", head.status)
-    if !head.header("Sec-WebSocket-Accept").exists(_.trim == acceptKey(key)) then
+    if !upgraded.stream && !head.header("Sec-WebSocket-Accept").exists(_.trim == acceptKey(key)) then
       throw new HttpException("A web socket was asked for, and the answer is not to what was asked", 502)
     val protocol = head.header("Sec-WebSocket-Protocol").map(_.trim).filter(_.nonEmpty)
     if protocol.exists(p => !protocols.contains(p)) then
