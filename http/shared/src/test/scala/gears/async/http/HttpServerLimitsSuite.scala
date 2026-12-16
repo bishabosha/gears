@@ -21,13 +21,20 @@ import scala.util.Success
   */
 class HttpServerLimitsSuite extends IoSuite:
 
-  /** How a connection that is read ends, and after how long: "end", or "reset" for one that was dropped. */
+  /** How a connection that is read ends, and after how long: "closed", by an end or by a reset, for one that was
+    * dropped, "data" where more came, and "open" where nothing did for longer than any of these tests waits: a server
+    * that did not close, or a reset that was not taken, which is sent once. It is a failure of the test, and not a wait
+    * without end.
+    */
   private def ending(connection: Connection)(using Async): (String, FiniteDuration) =
     val began = System.nanoTime()
+    connection.readWithin(10.seconds)
     val seen =
       try if connection.readOrNull() == null then "end" else "data"
-      catch case _: IOException => "reset"
-    (if seen == "data" then seen else "closed", (System.nanoTime() - began).nanos)
+      catch
+        case _: IOException                           => "reset"
+        case _: java.util.concurrent.TimeoutException => "open"
+    (if seen == "data" || seen == "open" then seen else "closed", (System.nanoTime() - began).nanos)
 
   private def get(http: Http1, target: String)(using Async): (ResponseHead, String) =
     http.writeRequestHead(RequestHead("GET", target, Seq(Header("Host", "localhost"))))
