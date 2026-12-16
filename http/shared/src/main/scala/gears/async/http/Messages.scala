@@ -3,6 +3,7 @@ package gears.async.http
 import gears.async.Async
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
+import gears.async.streams.Scope
 import gears.async.streams.Stream
 
 import scala.util.Try
@@ -33,8 +34,93 @@ object HttpResponse:
   /** A response of `status` with no body. */
   def apply(status: Int): HttpResponse[HttpBody] = HttpResponse(status, Nil, HttpBody.Empty)
 
-/** What a server makes of a request. It runs as gears code does, and may suspend. */
-type HttpHandler = HttpRequest[ByteSource] => Async ?=> HttpResponse[HttpBody]
+/** What a request has for a body where it is its head alone: no body is there to be read from it. */
+sealed trait NoBody
+
+case object NoBody extends NoBody
+
+/** A request as a server gives it to a handler: its head, and its body as it comes.
+  *
+  * It is what the body is of. The body can be read for as long as the request is being answered, and is the answer's to
+  * be made of, as one that sends back what it was sent is. Neither it nor anything made of it is to be kept: a body
+  * that is read after its request fails. Nothing holds a handler to that before it runs, which capture checking would.
+  *
+  * `scope` is the request's own: what is opened in it is closed once the request has been answered.
+  */
+final class Incoming(val head: HttpRequest[NoBody], source: ByteSource)(using within: Scope):
+
+  /** The body, to be read to its end or as much of it as is wanted. */
+  def body: ByteSource = source
+
+  /** The scope the request is answered in, which ends when it has been. */
+  def scope: Scope = within
+
+  def method: String = head.method
+  def scheme: String = head.scheme
+  def authority: String = head.authority
+  def target: String = head.target
+  def headers: Seq[Header] = head.headers
+  def header(name: String): Option[String] = head.header(name)
+
+  /** The request with what `make` makes of its body: `make` is given the body itself, and may read it.
+    * {{{
+    * val request: HttpRequest[String] = incoming.read(body => String(Http1.all(body), "UTF-8"))
+    * }}}
+    */
+  def read[A](make: ByteSource => A): HttpRequest[A] = head.copy(body = make(body))
+
+  /** The request whole, its body still to be read. */
+  def request: HttpRequest[ByteSource] = read(body => body)
+
+/** What a server makes of a request. It runs as gears code does, and may suspend.
+  * {{{
+  * val handler = HttpHandler: incoming =>
+  *   incoming.target match
+  *     case "/echo" => HttpResponse(200, Nil, HttpBody.Source(incoming.body))
+  *     case _       => HttpResponse(404)
+  * }}}
+  * Its answer may be made of the request, and is written before the request is over.
+  *
+  * It is a trait, and not the function it is made from, so that it is asked with the `Async` of whoever asks it: a
+  * function that takes its `Async` from where it is, kept as a value where there is one already, would be given that
+  * one there and then, and run with it ever after.
+  */
+trait HttpHandler:
+  def apply(incoming: Incoming)(using a: Async): HttpResponse[HttpBody]
+
+object HttpHandler:
+
+  /** A handler from a function of the request. */
+  def apply(answer: Async ?=> Incoming => HttpResponse[HttpBody]): HttpHandler = new HttpHandler:
+    def apply(incoming: Incoming)(using a: Async): HttpResponse[HttpBody] = answer(incoming)
+
+  /** A handler of requests whose bodies are made into an `A` before it is asked: a function of plain data.
+    * {{{
+    * HttpHandler.of(body => String(Http1.all(body), "UTF-8")): request =>
+    *   HttpResponse(200, Nil, HttpBody.text(request.body.reverse))
+    * }}}
+    */
+  def of[A](make: Async ?=> ByteSource => A)(answer: Async ?=> HttpRequest[A] => HttpResponse[HttpBody]): HttpHandler =
+    new HttpHandler:
+      def apply(incoming: Incoming)(using a: Async): HttpResponse[HttpBody] =
+        answer(incoming.read(body => make(body)))
+
+/** The body of a request, as it is lent to a handler: read through to what it is of until the request has been
+  * answered, and a failure to read after that.
+  */
+private[http] final class Lent(body: ByteSource) extends ByteSource:
+  @volatile private var over = false
+
+  def readOrNull()(using Async): Chunk[Byte] | Null =
+    if over then throw new IllegalStateException("The body of a request that has been answered is not read")
+    body.readOrNull()
+
+  def end(): Unit = over = true
+
+private[http] object Lent:
+  /** `body`, for as long as the scope: the scope of the one request. */
+  def apply(body: ByteSource)(using s: Scope, a: Async): ByteSource =
+    Scope.bracket(new Lent(body))(_.end())
 
 /** The body of a message that is to be written. */
 enum HttpBody:

@@ -3,6 +3,7 @@ package gears.async.http
 import gears.async.Async
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
+import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
 import gears.async.streams.net.StreamServer
@@ -29,7 +30,7 @@ object HttpServer:
         Stream
           .scoped {
             val connection = if tls == null then accepted else tls.secure(accepted)
-            Stream.evalSink(serve(connection, secure = tls != null, handler))
+            Stream.evalSink(serveConnection(connection, secure = tls != null, handler))
           }
           // What goes wrong with one connection is that connection's: its session's, so that a listener that fails
           // to accept is still the server's failure.
@@ -45,7 +46,7 @@ object HttpServer:
     * connection or one of them says it is the last, and then ends its output. `secure` says whether the connection is a
     * secured one, which a request's scheme is by.
     */
-  def serve(connection: Connection, secure: Boolean, handler: HttpHandler)(using Async): Unit =
+  def serveConnection(connection: Connection, secure: Boolean, handler: HttpHandler)(using Async): Unit =
     val http = new Http1(connection)
     var more = true
     while more do
@@ -77,23 +78,28 @@ object HttpServer:
                 waiting = false
                 http.writeResponseHead(ResponseHead(100, Nil))
               framed.readOrNull()
-      val request = HttpRequest(
-        head.method,
-        if secure then "https" else "http",
-        head.header("Host").getOrElse(""),
-        head.target,
-        head.headers.filterNot(header => Own.exists(header.name.equalsIgnoreCase)),
-        body
-      )
-      val response =
-        try handler(request)
-        catch
-          case e: CancellationException => throw e
-          case e: HttpException         => HttpResponse(e.status, Nil, HttpBody.text(e.getMessage))
-          case NonFatal(e)              => HttpResponse(500)
-      // A body that was never asked for is not on its way: the connection is not read further.
-      val kept = !waiting && Http1.keptAlive(head.version, head.headers)
-      write(http, response, head.method, head.version, kept)
+      // The request's own scope: its body is of it, and so may its answer be, which is written before it ends.
+      Scope:
+        val incoming = Incoming(
+          HttpRequest(
+            head.method,
+            if secure then "https" else "http",
+            head.header("Host").getOrElse(""),
+            head.target,
+            head.headers.filterNot(header => Own.exists(header.name.equalsIgnoreCase)),
+            NoBody
+          ),
+          Lent(body)
+        )
+        val response =
+          try handler(incoming)
+          catch
+            case e: CancellationException => throw e
+            case e: HttpException         => HttpResponse(e.status, Nil, HttpBody.text(e.getMessage))
+            case NonFatal(e)              => HttpResponse(500)
+        // A body that was never asked for is not on its way: the connection is not read further.
+        val kept = !waiting && Http1.keptAlive(head.version, head.headers)
+        write(http, response, head.method, head.version, kept)
 
   /** Writes `response`, to a request of `method` and `version`: whether the connection is kept after it. */
   private def write(http: Http1, response: HttpResponse[HttpBody], method: String, version: String, kept: Boolean)(using

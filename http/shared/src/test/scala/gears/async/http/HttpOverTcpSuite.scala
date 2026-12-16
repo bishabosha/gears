@@ -20,7 +20,7 @@ class HttpOverTcpSuite extends IoSuite:
   private def utf8(source: ByteSource)(using Async): String = new String(Http1.all(source), "UTF-8")
 
   /** Answers with what it was asked, and echoes a body: in one piece, or as a stream of no known length. */
-  private val handler: HttpHandler = request =>
+  private val handler: HttpHandler = HttpHandler: request =>
     request.target match
       case "/hello" =>
         val text = s"${request.method} ${request.scheme}://${request.authority.takeWhile(_ != ':')}${request.target}"
