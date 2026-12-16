@@ -38,6 +38,7 @@ import gears.async.tls.TlsFixtures
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.*
+import scala.util.Try
 
 import sttp.model.StatusCode
 import sttp.tapir.CodecFormat
@@ -571,6 +572,42 @@ class TapirServerSuite extends IoSuite:
             assert(java.util.Arrays.equals(data.body, content), s"the file of a form: ${data.body.length} bytes")
             assertEquals(Scope(text(get(client, "http", port, "/hello?name=after").body)), "hello, after")
         }
+  }
+
+  test("a server is said a thing at a time, started, and stopped") {
+    Io.run(using backend):
+      val described = TapirServer().port(0).addEndpoint(hello).addEndpoints(List(version))
+      assertEquals((TapirServer().port, TapirServer().host), (8080, IpAddress.IPv4Loopback))
+      // For as long as a scope, on a port of the system's, and over HTTP/2 where it is secured and its context says.
+      val (plain, secured) = Scope:
+        val plain = described.start()
+        val secured = described.secured(TlsFixtures.localhost.protocols("h2", "http/1.1")).start()
+        assert(plain.port != 0 && secured.port != 0 && plain.port != secured.port)
+        val client = HttpClient(TlsFixtures.trusting)
+        assertEquals(Scope(text(get(client, "http", plain.port, "/hello?name=one").body)), "hello, one")
+        assertEquals(Scope(text(get(client, "https", secured.port, "/version").body)), "HTTP/2")
+        // Stopped, it has stopped when that returns, and is not there to ask.
+        plain.stop()
+        val asked = Try(Scope(get(HttpClient(), "http", plain.port, "/hello?name=two").status))
+        assert(asked.isFailure, asked)
+        assertEquals(Scope(text(get(client, "https", secured.port, "/hello?name=three").body)), "hello, three")
+        (plain, secured)
+      // And the other with its scope.
+      secured.join()
+      // Served until what called it is cancelled, where there are no signals: and told where it listens.
+      val told = gears.async.Future.Promise[Int]()
+      val serving = Future(described.startAndWait(binding => told.complete(scala.util.Success(binding.port))))
+      val port = told.asFuture.awaitResult.get
+      assertEquals(Scope(text(get(HttpClient(), "http", port, "/hello?name=four").body)), "hello, four")
+      serving.cancel()
+      serving.awaitResult
+      val after = Try(Scope(get(HttpClient(), "http", port, "/hello?name=five").status))
+      assert(after.isFailure, after)
+      // A port that is taken fails where it is started.
+      Scope:
+        val first = described.start()
+        val taken = Try(Scope(described.port(first.port).start().port))
+        assert(taken.isFailure, taken)
   }
 
   test("an endpoint is told of the connection its request came over, and how it is secured") {

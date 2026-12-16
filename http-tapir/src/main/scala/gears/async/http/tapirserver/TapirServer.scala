@@ -10,6 +10,7 @@ import gears.async.http.HttpException
 import gears.async.http.HttpHandler
 import gears.async.http.HttpRequest
 import gears.async.http.HttpResponse
+import gears.async.http.HttpServer
 import gears.async.http.Multipart
 import gears.async.http.MultipartPart
 import gears.async.http.ReceivedBody
@@ -19,19 +20,30 @@ import gears.async.http.direct.Direct
 import gears.async.http.direct.DirectMonad
 import gears.async.http.direct.GearsStreams
 import gears.async.io.Io
+import gears.async.io.IpAddress
+import gears.async.io.IpSocketAddress
+import gears.async.io.IpStreams
 import gears.async.io.RegularFiles
+import gears.async.io.Resolving
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
 import gears.async.streams.Scope
+import gears.async.streams.Shutdown
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
+import gears.async.streams.StreamApp.Signal
 import gears.async.streams.net.Connection
+import gears.async.streams.net.tcp
+import gears.async.tls.Tls
+import gears.async.tls.TlsContext
 
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets.ISO_8859_1
+import java.util.concurrent.CancellationException
+import scala.util.Failure
 import scala.util.Try
 
 import sttp.capabilities.Streams
@@ -65,6 +77,98 @@ import sttp.tapir.server.interpreter.ServerInterpreter
 import sttp.tapir.server.interpreter.ToResponseBody
 import sttp.ws.WebSocketFrame
 
+/** A server of tapir's endpoints, said a thing at a time and then started: where it listens, what it serves, and how.
+  * {{{
+  * val hello = endpoint.get.in("hello").out(stringBody).serverLogicSuccess[Direct](_ => "hello")
+  * TapirServer().port(8080).addEndpoint(hello).startAndWait()
+  * }}}
+  * It listens on this machine's own address (127.0.0.1) and on port 8080, unless told. Each of these gives a server
+  * that is as this one but for what was said, and none of them starts anything.
+  */
+final case class TapirServer private (
+    host: IpAddress,
+    port: Int,
+    endpoints: Vector[ServerEndpoint[GearsStreams & WebSockets, Direct]],
+    interceptors: List[Interceptor[Direct]],
+    tls: TlsContext | Null,
+    settings: HttpServer.Settings
+):
+
+  /** The address it listens on: `IpAddress.IPv4Any` for every address the machine has. */
+  def host(address: IpAddress): TapirServer = copy(host = address)
+
+  /** The port it listens on: 0 for one that the system picks, which the server says once started (`Binding.port`). */
+  def port(port: Int): TapirServer = copy(port = port)
+
+  def addEndpoint(endpoint: ServerEndpoint[GearsStreams & WebSockets, Direct]): TapirServer =
+    copy(endpoints = endpoints :+ endpoint)
+
+  def addEndpoints(more: Iterable[ServerEndpoint[GearsStreams & WebSockets, Direct]]): TapirServer =
+    copy(endpoints = endpoints ++ more)
+
+  /** What every request and response goes through, in place of tapir's own (`TapirServer.interceptors`). */
+  def interceptors(interceptors: List[Interceptor[Direct]]): TapirServer = copy(interceptors = interceptors)
+
+  /** Its connections are secured, as `context` says, which is who the server is. It serves HTTP/2 to the clients that
+    * ask for it where the context names it, as a browser needs it to: `context.protocols("h2", "http/1.1")`.
+    */
+  def secured(context: TlsContext): TapirServer = copy(tls = context)
+
+  /** How long it waits on a client, and how much it takes from one (`HttpServer.Settings`). */
+  def settings(settings: HttpServer.Settings): TapirServer = copy(settings = settings)
+
+  /** Starts it: it listens, and serves for as long as the scope, or until it is stopped (`Binding.stop`), and then
+    * listens no more. What it could not listen on fails here.
+    */
+  def start()(using
+      io: Io[IpStreams & Resolving & RegularFiles],
+      support: StreamApp.IoSupport
+  )(using Scope, Async.Spawn): TapirServer.Binding =
+    val shutdown = Shutdown()
+    val handler = TapirServer.handler(endpoints.toList, interceptors)
+    // What it listens with is its own, and is closed when it stops serving, however it does: so it is made where it
+    // serves, which says here where it listens, or that it could not.
+    val bound = Future.Promise[IpSocketAddress]()
+    val serving = Scope.bracket {
+      Future {
+        Scope {
+          val opened = Try {
+            val listener = tcp.bind(IpSocketAddress(host, port))
+            val secure = tls match
+              case null                => null
+              case context: TlsContext => Tls.server(context)
+            (listener, secure)
+          }
+          bound.complete(opened.map(_(0).address.asInstanceOf[IpSocketAddress]))
+          for (listener, secure) <- opened do HttpServer.serve(listener, handler, secure, settings, shutdown)
+        }
+      }
+    } { serving =>
+      // With its scope it is stopped at once, and has stopped when the scope has ended.
+      serving.cancel()
+      serving.awaitResult: Unit
+    }
+    new TapirServer.Binding(bound.asFuture.awaitResult.get, shutdown, serving)
+
+  /** Starts it, and serves until the program is told to end (`Interrupt`, which Ctrl-C sends, or `Terminate`), when it
+    * stops in good order (`Binding.stop`) and returns. Where the program's support has no signals, it serves until what
+    * called it is cancelled. `started` is told where it listens, once it does.
+    */
+  def startAndWait(started: TapirServer.Binding => Unit = _ => ())(using
+      io: Io[IpStreams & Resolving & RegularFiles],
+      support: StreamApp.IoSupport
+  )(using Async.Spawn): Unit = Scope:
+    val binding = start()
+    started(binding)
+    val signals =
+      try Some(support.signals(Signal.Interrupt, Signal.Terminate))
+      catch case _: UnsupportedOperationException => None
+    signals match
+      case Some(signals) =>
+        signals.take(1).runToList: Unit
+        binding.stop()
+      case None => binding.join()
+
 /** Tapir's endpoints as what an `HttpServer` serves: their logic is of the effect `Direct`, and a body that is streamed
   * is one of gears' streams (`GearsStreams`).
   * {{{
@@ -92,6 +196,31 @@ import sttp.ws.WebSocketFrame
   * addresses being of a type that not every platform has.
   */
 object TapirServer:
+
+  /** A server of no endpoints yet, on this machine's own address and port 8080, with tapir's own interceptors. */
+  def apply(): TapirServer =
+    new TapirServer(IpAddress.IPv4Loopback, 8080, Vector.empty, interceptors, null, HttpServer.Settings())
+
+  /** A server that has started: where it listens, and the stopping of it. */
+  final class Binding private[tapirserver] (
+      val address: IpSocketAddress,
+      shutdown: Shutdown,
+      serving: Future[Unit]
+  ):
+    /** The port it listens on, which is the system's pick where none was said. */
+    def port: Int = address.port
+
+    /** Stops it in good order: no more connections are taken, requests being answered are answered, within the time its
+      * settings give them (`grace`), and this returns when it has stopped.
+      */
+    def stop()(using Async): Unit =
+      shutdown.request()
+      join()
+
+    /** Returns when it has stopped serving, however it was stopped, and fails as it did if it failed. */
+    def join()(using Async): Unit = serving.awaitResult match
+      case Failure(_: CancellationException) => () // stopped with its scope
+      case ended                             => ended.get
 
   /** The headers that trailed a request's body: asked once the body has been read, and none before that. */
   final class RequestTrailers private[tapirserver] (body: ReceivedBody):
