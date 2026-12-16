@@ -39,7 +39,7 @@ class HttpServerLimitsSuite extends IoSuite:
       Scope {
         val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
         val settings = HttpServer.Settings(requestTimeout = 300.millis, idleTimeout = 600.millis)
-        val handler: HttpHandler = request => HttpResponse(200, Nil, HttpBody.text("ok"))
+        val handler: HttpHandler = HttpHandler((request, body) => HttpResponse(200, Nil, HttpBody.text("ok")))
         val serving = Future(HttpServer.serve(listener, handler, settings = settings))
         val address = listener.address.asInstanceOf[IpSocketAddress]
         // Nothing asked at all, and a head begun and never finished: each is given the time for a request.
@@ -64,12 +64,41 @@ class HttpServerLimitsSuite extends IoSuite:
       }
   }
 
+  test("a request's body that is kept is not read once its request has been answered") {
+    Io.run(using backend):
+      Scope {
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        // Kept from one request to the next, as code that is not capture checked may: the next finds it over.
+        var kept: Option[gears.async.streams.ByteSource] = None
+        val handler: HttpHandler = HttpHandler: (request, body) =>
+          val earlier = kept.map(before => scala.util.Try(before.readOrNull()))
+          kept = Some(body)
+          val said = earlier match
+            case None                            => "the first"
+            case Some(scala.util.Failure(e))     => e.getClass.getSimpleName
+            case Some(scala.util.Success(chunk)) => s"read ${if chunk == null then "its end" else "more"}"
+          HttpResponse(200, Nil, HttpBody.text(said))
+        val serving = Future(HttpServer.serve(listener, handler))
+        val authority = s"localhost:${listener.address.asInstanceOf[IpSocketAddress].port}"
+        val client = HttpClient(gears.async.tls.TlsFixtures.trusting)
+        def post(): String = Scope:
+          val response = client.send(HttpRequest("POST", "http", authority, "/", Nil, HttpBody.text("a body")))
+          new String(Http1.all(response.body), "UTF-8")
+        val first = post()
+        assertEquals(first, "the first")
+        val second = post()
+        assertEquals(second, "IllegalStateException")
+        assertEquals(client.opened, 1)
+        serving.cancel()
+      }
+  }
+
   test("a body longer than the server takes is refused, whether it says its length or not") {
     Io.run(using backend):
       Scope {
         val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
         val handler: HttpHandler =
-          request => HttpResponse(200, Nil, HttpBody.text(s"${Http1.all(request.body).length} bytes"))
+          HttpHandler((request, body) => HttpResponse(200, Nil, HttpBody.text(s"${Http1.all(body).length} bytes")))
         val serving = Future(HttpServer.serve(listener, handler, settings = HttpServer.Settings(maxBody = 1000)))
         val authority = s"localhost:${listener.address.asInstanceOf[IpSocketAddress].port}"
         val client = HttpClient(gears.async.tls.TlsFixtures.trusting)
@@ -96,7 +125,7 @@ class HttpServerLimitsSuite extends IoSuite:
         val shutdown = Shutdown()
         val asked = Future.Promise[Unit]()
         val answer = Future.Promise[Unit]()
-        val handler: HttpHandler = request =>
+        val handler: HttpHandler = HttpHandler: (request, body) =>
           if request.target == "/slow" then
             asked.complete(Success(()))
             answer.asFuture.await
@@ -135,7 +164,7 @@ class HttpServerLimitsSuite extends IoSuite:
         val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
         val shutdown = Shutdown()
         val asked = Future.Promise[Unit]()
-        val handler: HttpHandler = request =>
+        val handler: HttpHandler = HttpHandler: (request, body) =>
           asked.complete(Success(()))
           Future.Promise[Unit]().asFuture.await
           HttpResponse(200)

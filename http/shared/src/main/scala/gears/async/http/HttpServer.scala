@@ -98,7 +98,7 @@ object HttpServer:
     */
   def serve[C^](
       listener: StreamServer^,
-      handler: HttpHandlerOf[C],
+      handler: HttpHandlerOf[C]^{C},
       tls: (TlsServer | Null)^ = null,
       settings: Settings = Settings(),
       shutdown: Shutdown = Shutdown()
@@ -158,13 +158,13 @@ object HttpServer:
     * connection or one of them says it is the last, and then ends its output. `secure` says whether the connection is a
     * secured one, which a request's scheme is by.
     */
-  def serve[C^](connection: Connection^, secure: Boolean, handler: HttpHandlerOf[C])(using Async^): Unit =
+  def serve[C^](connection: Connection^, secure: Boolean, handler: HttpHandlerOf[C]^{C})(using Async^): Unit =
     serve(connection, secure, handler, Settings(), Shutdown(), null)
 
   private def serve[C^](
       connection: Connection^,
       secure: Boolean,
-      handler: HttpHandlerOf[C],
+      handler: HttpHandlerOf[C]^{C},
       settings: Settings,
       shutdown: Shutdown,
       session: (Session | Null)^
@@ -210,7 +210,7 @@ object HttpServer:
   private def serve1[C^](
       http: Http1^,
       secure: Boolean,
-      handler: HttpHandlerOf[C],
+      handler: HttpHandlerOf[C]^{C},
       settings: Settings,
       shutdown: Shutdown,
       session: (Session | Null)^,
@@ -235,7 +235,7 @@ object HttpServer:
   private def exchange[C^](
       http: Http1^,
       secure: Boolean,
-      handler: HttpHandlerOf[C],
+      handler: HttpHandlerOf[C]^{C},
       settings: Settings,
       shutdown: Shutdown,
       session: (Session | Null)^
@@ -279,25 +279,26 @@ object HttpServer:
                 waiting = false
                 http.writeResponseHead(ResponseHead(100, Nil))
               framed.readOrNull()
-      val request = HttpRequest(
-        head.method,
-        if secure then "https" else "http",
-        head.header("Host").getOrElse(""),
-        head.target,
-        head.headers.filterNot(header => Own.exists(header.name.equalsIgnoreCase)),
-        // Trusted: lent to the handler, for as long as its response is being written.
-        unsafeAssumePure(body)
-      )
-      val response =
-        try handler(request)
-        catch
-          case e: CancellationException => throw e
-          case e: HttpException         => HttpResponse(e.status, Nil, HttpBody.text(e.getMessage))
-          case NonFatal(e)              => HttpResponse(500)
-      // A body that was never asked for is not on its way: the connection is not read further.
-      // And neither is one cut off for its length. A server that is stopping answers, and keeps nothing.
-      val kept = !waiting && !exceeded && !shutdown.requested && Http1.keptAlive(head.version, head.headers)
-      write(http, response, head.method, head.version, kept)
+      // The request's own scope: its body is of it, and so may its answer be, which is written before it ends.
+      Scope:
+        val request = HttpRequest(
+          head.method,
+          if secure then "https" else "http",
+          head.header("Host").getOrElse(""),
+          head.target,
+          head.headers.filterNot(header => Own.exists(header.name.equalsIgnoreCase)),
+          Lent(body)
+        )
+        val response =
+          try handler(request)
+          catch
+            case e: CancellationException => throw e
+            case e: HttpException         => HttpResponse(e.status, Nil, HttpBody.text(e.getMessage))
+            case NonFatal(e)              => HttpResponse(500)
+        // A body that was never asked for is not on its way: the connection is not read further.
+        // And neither is one cut off for its length. A server that is stopping answers, and keeps nothing.
+        val kept = !waiting && !exceeded && !shutdown.requested && Http1.keptAlive(head.version, head.headers)
+        write(http, response, head.method, head.version, kept)
 
   /** Writes `response`, to a request of `method` and `version`: whether the connection is kept after it. */
   private def write[C^](

@@ -1,5 +1,5 @@
 //> using scala 3.10.1
-// A handler keeps the body of its request beyond the request: lent on trust, as the type of a handler cannot say it.
+// A handler answers a request with the body of an earlier one.
 import language.experimental.captureChecking
 
 import gears.async.*
@@ -9,7 +9,8 @@ import gears.async.streams.net.{Connection, StreamServer}
 import gears.async.http.*
 
 def handler: HttpHandler =
-  var kept: Option[ByteSource] = None
-  request =>
-    kept = Some(request.body)
-    HttpResponse(200)
+  var last: Option[HttpBody^] = None
+  HttpHandler: (request: HttpRequest[Unit], body: ByteSource^) =>
+    val before = last
+    last = Some(HttpBody.Source(body))
+    HttpResponse(200, Nil, before.getOrElse(HttpBody.Empty))

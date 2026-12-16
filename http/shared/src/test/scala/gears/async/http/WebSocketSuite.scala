@@ -107,7 +107,7 @@ class WebSocketSuite extends IoSuite:
       assertEquals(ended._1, 1006, "a connection that ended, the socket not closed")
   }
 
-  private val handler: HttpHandler = request =>
+  private val handler: HttpHandler = HttpHandler: (request, body) =>
     request.target match
       case "/echo" =>
         WebSocket.accept(request, protocols = Seq("v2.echo", "v1.echo")) { socket =>

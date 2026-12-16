@@ -112,14 +112,14 @@ class ContentEncodingSuite extends IoSuite:
     assertEquals(accepted("X-GZIP"), Some("gzip"))
   }
 
-  private def handler(using AsyncOperations): HttpHandler = ContentEncoding.handler { request =>
+  private def handler(using AsyncOperations): HttpHandler = ContentEncoding.handler(HttpHandler { (request, body) =>
     request.target match
       case "/text"  => HttpResponse(200, Seq(Header("Content-Type", "text/plain")), HttpBody.Bytes(text))
       case "/small" => HttpResponse(200, Nil, HttpBody.text("too small to be worth it"))
       case "/image" => HttpResponse(200, Seq(Header("Content-Type", "image/png")), HttpBody.Bytes(text))
-      case "/echo"  => HttpResponse(200, Seq(Header("Vary", "Origin")), HttpBody.Streamed(request.body.reads))
+      case "/echo"  => HttpResponse(200, Seq(Header("Vary", "Origin")), HttpBody.Streamed(body.reads))
       case "/sent"  =>
-        val length = Http1.all(request.body).length
+        val length = Http1.all(body).length
         HttpResponse(200, Nil, HttpBody.text(s"$length ${request.header("Content-Encoding")}"))
       case "/events" =>
         var sent = 0
@@ -128,7 +128,7 @@ class ContentEncodingSuite extends IoSuite:
           ServerSentEvent(s"tick $sent")
         })
       case _ => HttpResponse(404)
-  }
+  })
 
   test("a server compresses what it answers where it is asked to, and a client reads it as it was") {
     Io.run(using backend):

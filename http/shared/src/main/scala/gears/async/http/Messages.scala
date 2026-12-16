@@ -3,6 +3,7 @@ package gears.async.http
 import gears.async.Async
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
+import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
 
@@ -38,17 +39,60 @@ object HttpResponse:
 
 /** What a server makes of a request. It runs as gears code does, and may suspend.
   *
-  * To code that is capture checked this is a handler made of nothing that is tracked, as are its responses: one that
-  * uses what the application has, or answers with it, as a body that is a stream of the application's, is an
-  * `HttpHandlerOf` what it uses. The request's body is lent on trust: it is the server's for as long as the response is
-  * being written, and nothing holds a handler to that, which the type of a function has no way to say here.
+  * Each request is served in a scope of its own (`s`), which its body is of: the body can be read for as long as the
+  * request is being answered, and is the answer's to be made of, as one that sends back what it was sent is. It cannot
+  * be kept: nothing that outlives the request can hold what is of the request's scope, and a body that is read after
+  * its request fails.
+  *
+  * A handler is made of `C`, as are its responses where they are not of the request: one that uses nothing that is
+  * tracked is an `HttpHandler`. It is written out as this trait where it wants the request whole, and as a function of
+  * the request's head and its body, with `HttpHandler(...)`, otherwise.
   */
+trait HttpHandlerOf[C^]:
+  def apply(using s: Scope^, a: Async^)(request: HttpRequest[ByteSource^{s}]): HttpResponse[HttpBody^{s, C}]
+
+/** A handler made of nothing that is tracked. */
 type HttpHandler = HttpHandlerOf[{}]
 
-/** A handler that is made of `C`, as are the bodies of its responses: what a server's handler is to code that is
-  * capture checked.
+object HttpHandler:
+
+  /** A handler from a function of a request's head and its body. The body is the call's own: it may be read, and
+    * answered with, and not kept.
+    *
+    * {{{
+    * HttpHandler: (request, body) =>
+    *   request.target match
+    *     case "/echo" => HttpResponse(200, Nil, HttpBody.Source(body))
+    *     case _       => HttpResponse(404)
+    * }}}
+    *
+    * In code that is capture checked the body's type is written, `(request: HttpRequest[Unit], body: ByteSource^)`,
+    * where the answer is made of it.
+    */
+  def apply[C^](
+      answer: (a: Async^) ?->{C} (request: HttpRequest[Unit], body: ByteSource^) ->{a, C} HttpResponse[
+        HttpBody^{body, C}
+      ]
+  ): HttpHandlerOf[C]^{C} = new HttpHandlerOf[C]:
+    def apply(using s: Scope^, a: Async^)(request: HttpRequest[ByteSource^{s}]): HttpResponse[HttpBody^{s, C}] =
+      answer(request.copy(body = ()), request.body)
+
+/** The body of a request, as it is lent to a handler: read through to what it is of until the request has been
+  * answered, and a failure to read after that.
   */
-type HttpHandlerOf[C^] = HttpRequest[ByteSource] ->{C} Async^ ?->{C} HttpResponse[HttpBody^{C}]
+private[http] final class Lent(body: ByteSource^) extends ByteSource:
+  @volatile private var over = false
+
+  def readOrNull()(using Async^): Chunk[Byte] | Null =
+    if over then throw new IllegalStateException("The body of a request that has been answered is not read")
+    body.readOrNull()
+
+  def end(): Unit = over = true
+
+private[http] object Lent:
+  /** `body`, for as long as the scope: the scope of the one request. */
+  def apply(body: ByteSource^)(using s: Scope^, a: Async^): ByteSource^{s} =
+    Scope.bracket(new Lent(body))(_.end())
 
 /** The body of a message that is to be written. */
 enum HttpBody:

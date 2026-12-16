@@ -4,6 +4,7 @@ import gears.async.Async
 import gears.async.streams.ByteChunk
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
+import gears.async.streams.Scope
 import gears.async.streams.Stream
 
 import java.io.ByteArrayOutputStream
@@ -151,39 +152,36 @@ object ContentEncoding:
     * already, by its `Content-Encoding` or by its kind, an answer with no body, or a request that accepts none of the
     * ways here.
     */
-  def handler[C^](handler: HttpHandlerOf[C], minimum: Int = 1024): HttpHandlerOf[C] = request =>
-    val sent = request.header("Content-Encoding").map(_.trim).filter(c => c.nonEmpty && !c.equalsIgnoreCase("identity"))
-    sent match
-      case Some(coding) if !known(coding) =>
-        HttpResponse(415, Nil, HttpBody.text(s"A body compressed as `$coding` is not read here"))
-      case _ =>
-        val decoded = sent.map(_ => decode(request.body))
-        val asked: HttpRequest[ByteSource] = decoded.fold(request) { body =>
-          request.copy(headers = request.headers.filterNot(_.name.equalsIgnoreCase("Content-Encoding")), body = body)
-        }
-        val response: HttpResponse[HttpBody] =
-          try
-            val answer = handler(asked)
-            answer.copy(body = trusted(answer.body))
-          catch
-            case e: Throwable =>
-              decoded.foreach(_.close())
-              throw e
-        val status = response.status
-        val coding = accepted(request.header("Accept-Encoding")).filter { _ =>
-          request.method != "HEAD" && status >= 200 && status != 204 && status != 304 &&
-          response.body.length.forall(_ >= minimum) && response.header("Content-Encoding").isEmpty &&
-          !response.header("Content-Type").exists(compressed)
-        }
-        val answered = coding.fold(response) { coding =>
-          val vary = response.header("Vary").fold("Accept-Encoding")(_ + ", Accept-Encoding")
-          response.copy(
-            headers = response.headers.filterNot(_.name.equalsIgnoreCase("Vary")) ++
-              Seq(Header("Content-Encoding", coding), Header("Vary", vary)),
-            body = encoded(coding, response.body)
-          )
-        }
-        // A request's body may be read as the response is written: what read it is freed once that is done.
-        decoded.fold(answered) { body =>
-          answered.copy(body = unsafeAssumePure(HttpBody.Listened(answered.body, _ => body.close())))
-        }
+  def handler[C^](handler: HttpHandlerOf[C]^{C}, minimum: Int = 1024): HttpHandlerOf[C]^{C} = new HttpHandlerOf[C]:
+    def apply(using s: Scope^, a: Async^)(request: HttpRequest[ByteSource^{s}]): HttpResponse[HttpBody^{s, C}] =
+      val sent =
+        request.header("Content-Encoding").map(_.trim).filter(c => c.nonEmpty && !c.equalsIgnoreCase("identity"))
+      sent match
+        case Some(coding) if !known(coding) =>
+          HttpResponse(415, Nil, HttpBody.text(s"A body compressed as `$coding` is not read here"))
+        case _ =>
+          // What reads a compressed body is the request's: it is freed when the request has been answered, which is
+          // after the response is written, as the body may be read until then.
+          val asked: HttpRequest[ByteSource^{s}] =
+            if sent.isEmpty then request
+            else
+              request.copy(
+                headers = request.headers.filterNot(_.name.equalsIgnoreCase("Content-Encoding")),
+                body = Scope.bracket(decode(request.body))(_.close())
+              )
+          val answer = handler(asked)
+          val response: HttpResponse[HttpBody] = answer.copy(body = trusted(answer.body))
+          val status = response.status
+          val coding = accepted(request.header("Accept-Encoding")).filter { _ =>
+            request.method != "HEAD" && status >= 200 && status != 204 && status != 304 &&
+            response.body.length.forall(_ >= minimum) && response.header("Content-Encoding").isEmpty &&
+            !response.header("Content-Type").exists(compressed)
+          }
+          coding.fold(response) { coding =>
+            val vary = response.header("Vary").fold("Accept-Encoding")(_ + ", Accept-Encoding")
+            response.copy(
+              headers = response.headers.filterNot(_.name.equalsIgnoreCase("Vary")) ++
+                Seq(Header("Content-Encoding", coding), Header("Vary", vary)),
+              body = encoded(coding, response.body)
+            )
+          }

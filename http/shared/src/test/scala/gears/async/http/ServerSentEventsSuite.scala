@@ -62,7 +62,7 @@ class ServerSentEventsSuite extends IoSuite:
       assertEquals(byByte, expected)
   }
 
-  private def handler(using AsyncOperations): HttpHandler = request =>
+  private def handler(using AsyncOperations): HttpHandler = HttpHandler: (request, body) =>
     request.target match
       case "/events" =>
         // Counted here, and not by the clock, whose ticks may skip a count.

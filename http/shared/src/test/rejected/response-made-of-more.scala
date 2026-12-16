@@ -8,5 +8,5 @@ import gears.async.streams.{ByteSource, Chunk, Pool, Scope, Shutdown, Stream, St
 import gears.async.streams.net.{Connection, StreamServer}
 import gears.async.http.*
 
-def handler(ticks: Stream[Chunk[Byte]]^): HttpHandler = request =>
-  HttpResponse(200, Nil, HttpBody.Streamed(ticks))
+def handler(ticks: Stream[Chunk[Byte]]^): HttpHandler =
+  HttpHandler((request, body) => HttpResponse(200, Nil, HttpBody.Streamed(ticks)))

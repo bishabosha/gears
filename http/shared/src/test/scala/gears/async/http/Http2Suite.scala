@@ -22,12 +22,12 @@ import scala.concurrent.duration.*
   */
 class Http2Suite extends IoSuite:
 
-  private def handler(using AsyncOperations): HttpHandler = request =>
+  private def handler(using AsyncOperations): HttpHandler = HttpHandler: (request, body) =>
     request.target match
       case "/hello"  => HttpResponse(200, Seq(Header("X-Scheme", request.scheme)), HttpBody.text("hello"))
-      case "/echo"   => HttpResponse(200, Nil, HttpBody.Bytes(Http1.all(request.body)))
-      case "/stream" => HttpResponse(200, Nil, HttpBody.Streamed(request.body.reads))
-      case "/length" => HttpResponse(200, Nil, HttpBody.text(Http1.all(request.body).length.toString))
+      case "/echo"   => HttpResponse(200, Nil, HttpBody.Bytes(Http1.all(body)))
+      case "/stream" => HttpResponse(200, Nil, HttpBody.Streamed(body.reads))
+      case "/length" => HttpResponse(200, Nil, HttpBody.text(Http1.all(body).length.toString))
       case "/ticks"  =>
         val line = ByteChunk.wrap("tick\n".getBytes("UTF-8"))
         HttpResponse(200, Nil, HttpBody.Streamed(Stream.ticks(5.millis).map(_ => line)))

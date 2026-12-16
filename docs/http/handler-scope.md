@@ -1,6 +1,6 @@
 # A request's body is of its request's scope
 
-A design sketch, not yet built. It closes the one misuse of the HTTP interface that capture checking does not catch
+A design sketch, and, at its end, how it was built ("As built"). It closes the one misuse of the HTTP interface that capture checking does not catch
 today: a handler that keeps its request's body beyond the request (`http/shared/src/test/rejected/uncaught-request-body-kept.scala`).
 
 Everything below was compiled with Scala 3.10.1 against a cut-down request type (`Req`, `Res`), each case in a file of
@@ -178,3 +178,42 @@ outer `var` was rejected.
 - `WebSocket.accept`, and upgrades
 - `Http1` and `Http2` giving bodies by scope, and what closing the request's scope does to a body that was not read
 - the tapir and sttp adapters
+
+## As built
+
+On the branch `streams-scoped-http-scope`, in `Messages.scala`:
+
+```scala
+trait HttpHandlerOf[C^]:
+  def apply(using s: Scope^, a: Async^)(request: HttpRequest[ByteSource^{s}]): HttpResponse[HttpBody^{s, C}]
+
+type HttpHandler = HttpHandlerOf[{}]
+
+object HttpHandler:
+  def apply[C^](
+      answer: (a: Async^) ?->{C} (request: HttpRequest[Unit], body: ByteSource^) ->{a, C} HttpResponse[HttpBody^{body, C}]
+  ): HttpHandlerOf[C]^{C}
+```
+
+It differs from the sketch in one thing. A connection that a server accepts is of a scope already
+(`accept()(using s: Scope^): Connection^{s}`), one that the server opens for it and that no handler can name, so the
+body is not of "what lasts and the request's scope" but of the request's scope alone: `ByteSource^{s}`. The server
+opens a scope for each request, and lends the body into it with `Scope.bracket`, which is how anything becomes a
+scope's own here. `C` is left to mean what the handler and its answers are made of, as it did before.
+
+What is lent is a body that reads through to the connection's until its scope ends, and fails after
+(`IllegalStateException`): code that is not capture checked can still keep a body, and is told so when it reads it.
+
+- `HttpServer` and `Http2` serve each request in a scope of its own; the cast that lent the body is gone.
+- `ContentEncoding.handler` is the trait written out. What reads a compressed request is the request's scope's, and
+  is freed with it: the listener it was freed by before is gone. Taking a body apart to compress it is trusted, as it
+  was.
+- A handler is `HttpHandler: (request, body) => ...`. In code that is capture checked the parameters' types are
+  written where the answer is made of the body.
+- The tapir adapter puts the head and the body together again, and is not capture checked.
+
+The misuse cases (`http/shared/src/test/rejected`): `accepted-http` has a handler that answers with the body it was
+sent, with a stream of the application's, and with a web socket, and one written out with the request whole.
+`request-body-kept`, `request-body-kept-whole` and `request-body-in-later-answer` are rejected, each at the line that
+leaks. `uncaught-request-body-kept` is gone: nothing of HTTP's is left that leaks and compiles.
+

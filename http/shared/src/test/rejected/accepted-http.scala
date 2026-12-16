@@ -24,12 +24,20 @@ def ask(using Io[IpStreams & Resolving], StreamApp.IoSupport, Async^): Int =
     length + events.size
 
 // A handler whose responses are made of what the application has: a stream of its own.
-def handler(ticks: Stream[Chunk[Byte]]^): HttpHandlerOf[{ticks}] = request =>
-  request.target match
-    case "/ticks" => HttpResponse(200, Nil, HttpBody.Streamed(ticks))
-    case "/echo"  => HttpResponse(200, Nil, HttpBody.Streamed(request.body.reads))
-    case "/ws"    => WebSocket.accept(request)(socket => socket.messages.evalSink(socket.send).foreachDrop)
-    case _        => HttpResponse(404)
+// It answers with the body it was sent, too: the body is of the request, and so may the answer be.
+def handler(ticks: Stream[Chunk[Byte]]^): HttpHandlerOf[{ticks}]^{ticks} =
+  HttpHandler[{ticks}]: (request: HttpRequest[Unit], body: ByteSource^) =>
+    request.target match
+      case "/ticks" => HttpResponse(200, Nil, HttpBody.Streamed(ticks))
+      case "/echo"  => HttpResponse(200, Nil, HttpBody.Streamed(body.reads))
+      case "/all"   => HttpResponse(200, Nil, HttpBody.Bytes(Http1.all(body)))
+      case "/ws"    => WebSocket.accept(request)(socket => socket.messages.evalSink(socket.send).foreachDrop)
+      case _        => HttpResponse(404)
+
+// A handler written out, with the request whole.
+def whole: HttpHandler = new HttpHandlerOf[{}]:
+  def apply(using s: Scope^, a: Async^)(request: HttpRequest[ByteSource^{s}]): HttpResponse[HttpBody^{s}] =
+    HttpResponse(200, request.headers, HttpBody.Source(request.body))
 
 def serve(listener: StreamServer^, ticks: Stream[Chunk[Byte]]^, shutdown: Shutdown)(using Io[Interface], Async^): Unit =
   HttpServer.serve(listener, ContentEncoding.handler(handler(ticks)), shutdown = shutdown)

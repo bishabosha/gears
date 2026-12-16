@@ -34,7 +34,7 @@ object Server:
     val port = args.headOption.fold(8080)(_.toInt)
     val grace = args.lift(1).fold(10)(_.toInt).seconds
     val shutdown = Shutdown()
-    val handler: HttpHandler = request =>
+    val handler: HttpHandler = HttpHandler: (request, body) =>
       request.target match
         case "/hello" => HttpResponse(200, Nil, HttpBody.text("hello\n"))
         case "/slow"  =>

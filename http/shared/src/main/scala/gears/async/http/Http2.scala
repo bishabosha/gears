@@ -6,6 +6,7 @@ import gears.async.Semaphore
 import gears.async.streams.ByteChunk
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
+import gears.async.streams.Scope
 import gears.async.streams.net.Connection
 
 import java.io.ByteArrayOutputStream
@@ -633,7 +634,9 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     * connection, or leaves it with nothing under way after this end has said it is leaving (`goAway`). `busy` is told
     * whether anything is under way, as that changes.
     */
-  def serve[C^](secure: Boolean, handler: HttpHandlerOf[C], maxBody: Long, busy: Boolean => Unit)(using Async^): Unit =
+  def serve[C^](secure: Boolean, handler: HttpHandlerOf[C]^{C}, maxBody: Long, busy: Boolean => Unit)(using
+      Async^
+  ): Unit =
     if !need(Preface.length) then throw new IOException("The connection ended before it began")
     if !prefaced(held, from, Preface.length) then
       throw new Http2Exception("A connection that does not begin as HTTP/2 does", Protocol)
@@ -663,7 +666,9 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     val ended = synchronized(failure)
     if ended != null && !synchronized(finished) then throw ended
 
-  private def respond[C^](flow: Flow, secure: Boolean, handler: HttpHandlerOf[C], maxBody: Long)(using Async^): Unit =
+  private def respond[C^](flow: Flow, secure: Boolean, handler: HttpHandlerOf[C]^{C}, maxBody: Long)(using
+      Async^
+  ): Unit =
     val head = flow.head.nn
     def pseudo(name: String): Option[String] = head.find(_.name == name).map(_.value)
     val request =
@@ -701,30 +706,33 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
         // Not a request: the stream is given up, and the connection is not.
         write(ResetStream, 0, flow.id, intBytes(Protocol))
       case Some(request) =>
-        val declared = Http1.header(head, "content-length").flatMap(_.trim.toLongOption)
-        val response =
-          if declared.exists(_ > maxBody) then
-            HttpResponse(413, Nil, HttpBody.text(s"A body of more than $maxBody bytes"))
+        // The request's own scope: its body is of it, and so may its answer be, which is written before it ends.
+        Scope:
+          val lent = request.copy(body = Lent(request.body))
+          val declared = Http1.header(head, "content-length").flatMap(_.trim.toLongOption)
+          val response =
+            if declared.exists(_ > maxBody) then
+              HttpResponse(413, Nil, HttpBody.text(s"A body of more than $maxBody bytes"))
+            else
+              try handler(lent)
+              catch
+                case e: CancellationException => throw e
+                case e: HttpException         => HttpResponse(e.status, Nil, HttpBody.text(e.getMessage))
+                case NonFatal(e)              => HttpResponse(500)
+          val answer = response.body match
+            case HttpBody.Upgrade(_) => HttpResponse(501, Nil, HttpBody.text("No change of protocol over HTTP/2"))
+            case _                   => response
+          val code = answer.status
+          val length = answer.body.length
+          val bodiless = request.method == "HEAD" || code < 200 || code == 204 || code == 304
+          val headers = Seq(Header(":status", code.toString)) ++ plain(answer.headers) ++
+            (if code < 200 || code == 204 then Nil else length.map(n => Header("content-length", n.toString)))
+          if bodiless || length.contains(0L) then
+            putHeaders(flow.id, headers, last = true)
+            answer.body.written(Success(()))
           else
-            try handler(request)
-            catch
-              case e: CancellationException => throw e
-              case e: HttpException         => HttpResponse(e.status, Nil, HttpBody.text(e.getMessage))
-              case NonFatal(e)              => HttpResponse(500)
-        val answer = response.body match
-          case HttpBody.Upgrade(_) => HttpResponse(501, Nil, HttpBody.text("No change of protocol over HTTP/2"))
-          case _                   => response
-        val code = answer.status
-        val length = answer.body.length
-        val bodiless = request.method == "HEAD" || code < 200 || code == 204 || code == 304
-        val headers = Seq(Header(":status", code.toString)) ++ plain(answer.headers) ++
-          (if code < 200 || code == 204 then Nil else length.map(n => Header("content-length", n.toString)))
-        if bodiless || length.contains(0L) then
-          putHeaders(flow.id, headers, last = true)
-          answer.body.written(Success(()))
-        else
-          putHeaders(flow.id, headers, last = false)
-          answer.body.writeTo(new Sink(flow))
+            putHeaders(flow.id, headers, last = false)
+            answer.body.writeTo(new Sink(flow))
 
 private[http] object Http2:
 
