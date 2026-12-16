@@ -207,10 +207,16 @@ private[node] final class NodeStream(socket: js.Dynamic, readable: Boolean, writ
     first = null
     behind.clear()
     if !closed then
-      if unsent > 0 && error == null then socket.destroySoon(): Unit
+      if resetting then socket.resetAndDestroy(): Unit
+      else if unsent > 0 && error == null then socket.destroySoon(): Unit
       else socket.destroy(): Unit
     true
   }
+
+  private var resetting = false
+
+  /** Has `close` reset the connection, which is a TCP one, and drop what Node still holds of the bytes written. */
+  def resetOnClose(): Unit = resetting = true
 }
 
 private[node] object NodeStream {

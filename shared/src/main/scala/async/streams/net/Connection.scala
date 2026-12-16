@@ -3,7 +3,9 @@ package gears.async.streams.net
 import gears.async.Async
 import gears.async.Semaphore
 import gears.async.io.Io
+import gears.async.io.IpSocketAddress
 import gears.async.io.StreamSockets
+import gears.async.io.UnixAddress
 import gears.async.streams.Buffers
 import gears.async.streams.ByteChunk
 import gears.async.streams.ByteSink
@@ -36,6 +38,22 @@ trait Connection extends ByteSource with ByteSink:
     */
   def abandon(): Unit
 
+  /** Gives the connection up as `abandon` does, and has the peer told that it was cut: when its scope ends it is closed
+    * with a reset, and the peer's reads and writes fail from then on, where an end would say that what the peer was
+    * sent is all there is. For a connection on which something was begun and cannot be finished: half of a response,
+    * whose other half is not coming. What was written and has not reached the peer is dropped. A Unix connection has no
+    * reset to send, and is closed at once, as one that is abandoned is.
+    */
+  def reset(): Unit
+
+  /** The address this end of the connection is bound to. Fails with an `IOException` once the connection is closed. */
+  def localAddress: IpSocketAddress | UnixAddress
+
+  /** The address of the peer: the one connected to, or of a connection accepted, the client's. Fails with an
+    * `IOException` once the connection is closed.
+    */
+  def peerAddress: IpSocketAddress | UnixAddress
+
   /** Gives each read of the connection from here on `limit` to have something in, or no limit, with `null`, which is
     * how a connection begins: a read that has nothing by then fails with a `TimeoutException`, having read nothing, and
     * the connection is as it was. For a peer that is waited on only so long: a server for its answer, by a client. It
@@ -53,16 +71,23 @@ object Connection:
   )(buffers: Buffers^)(open: => io.ops.Connection)(using s: Scope^, a: Async^): Connection^{s} =
     Scope.extend:
       // The socket first, so that it is closed whatever becomes of the rest, and after the buffers are given back.
-      val abandoned = java.util.concurrent.atomic.AtomicBoolean(false)
+      // How it is to be closed: 0 as one whose peer is told its end and heard to its own, 1 at once, 2 with a reset.
+      val leaving = java.util.concurrent.atomic.AtomicInteger(0)
       val sock = Scope.bracket(open) { sock =>
-        if abandoned.get() then io.perform(io.ops.close(sock)) else closeGracefully(sock)
+        leaving.get() match
+          case 0 => closeGracefully(sock)
+          case 1 => io.perform(io.ops.close(sock))
+          case _ =>
+            try io.ops.resetOnClose(sock)
+            catch case _: IOException => () // gone already: closed all the same
+            io.perform(io.ops.close(sock))
       }
-      over(buffers, sock, () => abandoned.set(true))
+      over(buffers, sock, how => leaving.accumulateAndGet(how, math.max(_, _)): Unit)
 
   /** A connection over `sock`, which is the caller's to close, after this scope's buffers are given back. */
   private def over(using
       io: Io[StreamSockets]
-  )(buffers: Buffers^, sock: io.ops.Connection^, abandoning: () -> Unit)(using
+  )(buffers: Buffers^, sock: io.ops.Connection^, leaving: Int -> Unit)(using
       o: Scope^,
       a: Async^
   ): Connection^{o, sock} =
@@ -78,7 +103,10 @@ object Connection:
       override private[async] def readBuffer(f: ByteBuffer^ => Unit)(using Async^): Boolean = reader.readBuffer(f)
       override private[async] def writeBuffer(src: ByteBuffer^)(using Async^): Unit = writer.writeBuffer(src)
       def endOfOutput()(using Async^): Unit = writer.once(io.perform(io.ops.shutdownOutput(sock)))
-      def abandon(): Unit = abandoning()
+      def abandon(): Unit = leaving(1)
+      def reset(): Unit = leaving(2)
+      def localAddress: IpSocketAddress | UnixAddress = io.ops.localAddress(sock)
+      def peerAddress: IpSocketAddress | UnixAddress = io.ops.peerAddress(sock)
       def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = reader.within(limit)
     }
 

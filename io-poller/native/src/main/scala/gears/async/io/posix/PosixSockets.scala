@@ -148,6 +148,16 @@ object PosixSockets {
       throw new IOException(s"Failed to set $what: ${cError()}")
   }
 
+  /** Has `close` reset the connection: `SO_LINGER`, on, with no time to linger in. */
+  def resetOnClose(fd: Int): Unit = {
+    val linger = stackalloc[CInt](2)
+    linger(0) = 1
+    linger(1) = 0
+    val size = (sizeOf[CInt].toInt * 2).toUInt
+    if socket.setsockopt(fd, socket.SOL_SOCKET, socket.SO_LINGER, linger.asInstanceOf[Ptr[Byte]], size) < 0 then
+      throw new IOException(s"Failed to set SO_LINGER: ${cError()}")
+  }
+
   /** Reads an `int` socket option, failing with an `IOException` that names it as `what`. */
   def intOption(fd: Int, level: Int, name: Int, what: String): Int = {
     val v = stackalloc[CInt]()

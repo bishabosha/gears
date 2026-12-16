@@ -139,6 +139,8 @@ sealed trait EventPollingStreamSockets extends StreamSockets {
 
   override def peerAddress(handle: EventPollingConnection): IpSocketAddress | UnixAddress =
     EventPollingSockets.addressOf(handle, peer = true)
+
+  override def resetOnClose(handle: EventPollingConnection): Unit = EventPollingSockets.resetOnClose(handle)
 }
 
 sealed trait EventPollingIpStreams extends IpStreams {
