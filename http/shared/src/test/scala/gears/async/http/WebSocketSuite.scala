@@ -63,13 +63,45 @@ class WebSocketSuite extends IoSuite:
       socket.sendBinary(new Array[Byte](70_000))
       val head = written().take(20)
       assertEquals(head, "827f0000000000011170")
-      // The close, with a code and a reason, is answered with the code, and is the end.
+      // The close, with a code and a reason, is answered with both, and is the end.
       arrives("88 87 00000000 03e9 676f696e67") // 1001, "going"
       val end = socket.receive()
       assertEquals(end, null)
       assertEquals(socket.closedWith, Some((1001, "going")))
       val closing = written()
-      assertEquals(closing, "880203e9")
+      assertEquals(closing, "880703e9676f696e67")
+  }
+
+  test("pings and pongs are given to whoever asks to see them, between messages and within one, answered or not") {
+    Io.run(using backend):
+      val (ours, theirs) = pair()
+      val socket = new WebSocket(ours, client = false, None, 1 << 20)
+      def arrives(frames: String): Unit = theirs.write(ByteChunk.wrap(hex(frames)))
+      def written(): String = shown(theirs.readOrNull().nn.toArray)
+      def payload(control: WebSocketMessage | WebSocketControl | Null): String = control match
+        case WebSocketControl.Ping(bytes) => s"ping ${new String(bytes)}"
+        case WebSocketControl.Pong(bytes) => s"pong ${new String(bytes)}"
+        case other                        => String.valueOf(other)
+      // A ping within a message that comes in two pieces: given, and answered; then the message, whole.
+      arrives("01 83 00000000 48656c")
+      arrives("89 85 37fa213d 7f9f4d5158")
+      arrives("80 82 00000000 6c6f")
+      val ping = payload(socket.receiveAny())
+      assertEquals(ping, "ping Hello")
+      val answered = written()
+      assertEquals(answered, "8a0548656c6c6f")
+      val pieced = socket.receiveAny()
+      assertEquals(pieced, Text("Hello"))
+      // A pong, which `receive` passes over; and a ping that is not answered here, but by whoever was given it.
+      arrives("8a 82 00000000 6869")
+      val pong = payload(socket.receiveAny())
+      assertEquals(pong, "pong hi")
+      arrives("89 82 00000000 6869")
+      val unanswered = payload(socket.receiveAny(answerPings = false))
+      assertEquals(unanswered, "ping hi")
+      socket.pong("hi".getBytes)
+      val ours2 = written()
+      assertEquals(ours2, "8a026869")
   }
 
   test("what is not the protocol ends the socket, with the code that says why") {

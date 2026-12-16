@@ -519,11 +519,11 @@ class Http2Suite extends IoSuite:
         served.await
         val took = (System.nanoTime() - began).nanos
         assert(took < 2.seconds, s"the server took $took to stop")
-        // The connection was said to be one to leave: the next request is over another, which nobody answers, the
-        // listener being the test's to close.
+        // The connection was said to be one to leave: the next request is over another, which is refused, the server
+        // listening no more.
         val after = scala.util.Try(text(client, get("/hello")))
         assert(after.isFailure, s"a request after the stop: $after")
-        assertEquals(client.opened, 2)
+        assertEquals(client.opened, 1)
       }
   }
 

@@ -112,9 +112,15 @@ final class TlsInfo private[http] (
   * outlives the request can hold what is of it, and a body that is read after its request fails.
   *
   * `scope` is the request's own: what is opened in it is closed once the request has been answered. `connection` is
-  * what is known of the connection it came over.
+  * what is known of the connection it came over. `length` is how long the request said its body is, where it said: what
+  * it sent may be told from what it was to send by it, and a body refused for its length before any of it is read.
   */
-final class Incoming(val head: HttpRequest[NoBody], source: ByteSource^, val connection: ConnectionInfo)(using
+final class Incoming(
+    val head: HttpRequest[NoBody],
+    source: ByteSource^,
+    val connection: ConnectionInfo,
+    val length: Option[Long] = None
+)(using
     within: Scope^
 ):
 

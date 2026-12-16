@@ -15,6 +15,7 @@ import gears.async.streams.net.tcp
 import java.io.IOException
 import scala.concurrent.duration.*
 import scala.util.Success
+import scala.util.Try
 
 /** What a server asks of its clients, and how it stops: over TCP on the loopback, the clients speaking HTTP/1.1 over
   * connections of their own, so that what becomes of a connection is seen.
@@ -153,6 +154,10 @@ class HttpServerLimitsSuite extends IoSuite:
           val closed = ending(waiting)
           assert(closed._1 == "closed" && closed._2 < 1.second, s"the connection that waited: $closed")
           assert(serving.poll().isEmpty, "the server returned with a request unanswered")
+          // It listens no more: a client that comes now is refused, and does not wait for what will not take it.
+          val late = Try(Scope { tcp.connect(address); () })
+          assert(late.isFailure, "a client connected to a server that is stopping")
+          assertEquals(listener.address, address)
           answer.complete(Success(()))
           val head = busy.readResponseHead()
           val text = new String(Http1.all(busy.responseBody("GET", head)), "UTF-8")
@@ -162,6 +167,51 @@ class HttpServerLimitsSuite extends IoSuite:
           assert(ended.isSuccess, s"the server ended with $ended")
           assert((System.nanoTime() - began).nanos < 10.seconds, "the server waited its time out")
         }
+      }
+  }
+
+  test("a handler is told the length a body said, and what its answer says for it is what can be said") {
+    Io.run(using backend):
+      Scope {
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        val handler: HttpHandler = HttpHandler: request =>
+          request.target match
+            case "/length" =>
+              Http1.all(request.body): Unit
+              HttpResponse(200, Nil, HttpBody.text(request.length.toString))
+            case "/head"  => HttpResponse(200, Seq(Header("Content-Length", "42")), HttpBody.Empty)
+            case "/split" => HttpResponse(200, Seq(Header("X-Said", "one\r\nX-Other: two")), HttpBody.text("x"))
+            case _        => HttpResponse(200, Nil, HttpBody.Source(request.body))
+        val serving = Future(HttpServer.serve(listener, handler))
+        val connection = tcp.connect(listener.address.asInstanceOf[IpSocketAddress])
+        val http = new Http1(connection)
+        def send(text: String): Unit = connection.write(ByteChunk.wrap(text.getBytes("UTF-8")))
+        def answer(method: String): (ResponseHead, String) =
+          val head = http.readResponseHead()
+          (head, new String(Http1.all(http.responseBody(method, head)), "UTF-8"))
+        // The length a request said, which is not among its headers, and none where it said none.
+        send("POST /length HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello")
+        val said = answer("POST")._2
+        assertEquals(said, "Some(5)")
+        send("GET /length HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        val unsaid = answer("GET")._2
+        assertEquals(unsaid, "None")
+        // To HEAD there is no body to have a length: the handler says what it would have been.
+        send("HEAD /head HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        val headed = answer("HEAD")
+        assertEquals((headed._1.header("Content-Length"), headed._2), (Some("42"), ""))
+        // A header that would begin another is the handler's failure, and is answered as one.
+        send("GET /split HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        val split = answer("GET")._1
+        assertEquals((split.status, split.header("X-Other")), (500, None))
+        // A client that waits to be told before it sends its body, answered with the body itself: told first.
+        send("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n")
+        val told = http.readResponseHead().status
+        assertEquals(told, 100)
+        send("hello")
+        val echoed = answer("POST")
+        assertEquals((echoed._1.status, echoed._2), (200, "hello"))
+        serving.cancel()
       }
   }
 

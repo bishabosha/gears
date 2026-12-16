@@ -1016,9 +1016,9 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       case Some((request, body)) =>
         // The request's own scope: its body is of it, and so may its answer be, which is written before it ends.
         Scope:
-          val incoming = Incoming(request, Lent(body), info)
           val declared =
             if protocol.nonEmpty then None else Http1.header(head, "content-length").flatMap(_.trim.toLongOption)
+          val incoming = Incoming(request, Lent(body), info, declared)
           val response =
             if declared.exists(_ > maxBody) then
               HttpResponse(413, Nil, HttpBody.text(s"A body of more than $maxBody bytes"))
@@ -1051,7 +1051,8 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
             val length = answer.body.length
             val bodiless = request.method == "HEAD" || code < 200 || code == 204 || code == 304
             val headers = Seq(Header(":status", code.toString)) ++ plain(HttpServer.dated(code, answer.headers)) ++
-              (if code < 200 || code == 204 then Nil else length.map(n => Header("content-length", n.toString)))
+              (if code < 200 || code == 204 then Nil
+               else HttpServer.lengthOf(request.method, answer).map(n => Header("content-length", n.toString)))
             if bodiless || length.contains(0L) then
               putHeaders(flow.id, headers, last = true)
               answer.body.written(Success(()))

@@ -25,6 +25,11 @@ enum WebSocketMessage:
 /** What went wrong with a web socket, with the code that says so to the other end (1002 for what is not the protocol,
   * 1007 for text that is not text, 1009 for a message too long, 1006 for a connection that just ended).
   */
+/** A ping or a pong, as a socket received it: what whoever asks to see them is given (`WebSocket.receiveAny`). */
+enum WebSocketControl:
+  case Ping(payload: Array[Byte])
+  case Pong(payload: Array[Byte])
+
 final class WebSocketException(message: String, val code: Int) extends IOException(message)
 
 /** A web socket (RFC 6455): messages each way over one connection, for as long as both ends want.
@@ -187,12 +192,23 @@ final class WebSocket private[http] (
 
   /** The next message, whole, or `null` once the other end has closed the socket, which is then closed from this end
     * too. A connection that ends without the socket having been closed, and what is not the protocol, fail it with a
-    * `WebSocketException`.
+    * `WebSocketException`. Pings are answered and pongs passed over as it reads.
     */
   def receive()(using Async^): WebSocketMessage | Null =
-    var message: WebSocketMessage | Null = null
-    var pieces: java.io.ByteArrayOutputStream | Null = null
-    var kind = 0 // of the message whose pieces are being put together
+    var next = receiveAny()
+    while next.isInstanceOf[WebSocketControl] do next = receiveAny()
+    next.asInstanceOf[WebSocketMessage | Null]
+
+  // The pieces of the message being put together, and its kind: the reader's.
+  private var pieces: java.io.ByteArrayOutputStream | Null = null
+  private var kind = 0
+
+  /** As `receive`, but for the pings and pongs, which are given as they come, between messages or within one: for
+    * whoever is to see them. A ping is answered here first, unless `answerPings` is false, where it is the caller's to
+    * answer (`pong`).
+    */
+  def receiveAny(answerPings: Boolean = true)(using Async^): WebSocketMessage | WebSocketControl | Null =
+    var message: WebSocketMessage | WebSocketControl | Null = null
     while message == null && peerClose.isEmpty do
       val next = frame()
       if next == null then throw new WebSocketException("The connection ended, and the socket was not closed", 1006)
@@ -212,15 +228,17 @@ final class WebSocket private[http] (
             if last then
               pieces = null
               message = whole(kind, so.toByteArray)
-        case Ping  => write(Pong, payload)
-        case Pong  => ()
+        case Ping =>
+          if answerPings then write(Pong, payload)
+          message = WebSocketControl.Ping(payload)
+        case Pong  => message = WebSocketControl.Pong(payload)
         case Close =>
           if payload.length == 1 then refuse(1002, "A close with half a code")
           val code = if payload.isEmpty then 1005 else ((payload(0) & 0xff) << 8) | (payload(1) & 0xff)
           val reason = if payload.length > 2 then text(payload.drop(2)) else ""
           peerClose = Some((code, reason))
-          // Answered in kind, unless this end closed first and this is the answer.
-          try close(if payload.isEmpty then 1000 else code)
+          // Answered in kind, with its code and its reason, unless this end closed first and this is the answer.
+          try close(if payload.isEmpty then 1000 else code, reason)
           catch case _: IOException => ()
         case other => refuse(1002, s"A frame of a kind that is not known: $other")
     message
@@ -248,6 +266,11 @@ final class WebSocket private[http] (
   def ping(payload: Array[Byte] = Array.emptyByteArray)(using Async^): Unit =
     require(payload.length <= 125, "A ping carries 125 bytes at most")
     if !closeSent then write(Ping, payload)
+
+  /** Answers a ping with what it carried: for whoever receives without having pings answered (`receiveAny`). */
+  def pong(payload: Array[Byte] = Array.emptyByteArray)(using Async^): Unit =
+    require(payload.length <= 125, "A pong carries 125 bytes at most")
+    if !closeSent then write(Pong, payload)
 
   /** Closes the socket from this end, with `code` and a `reason` of up to 123 bytes: once, however often it is asked.
     * The other end answers with its own close, which `receive` reads; nothing more is sent after this.

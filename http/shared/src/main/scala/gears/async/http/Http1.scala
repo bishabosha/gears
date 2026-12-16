@@ -359,10 +359,17 @@ object Http1:
     /** Ends the body, with `trailers` after it where they can be sent. */
     def end(trailers: Seq[Header] = Nil)(using Async^): Unit
 
+  /** Whether `headers` can be written: a line's end within a name or a value would begin another header, or another
+    * message.
+    */
+  private[http] def writable(headers: Seq[Header]): Boolean = headers.forall(writable)
+
+  private def writable(header: Header): Boolean =
+    token(header.name, 0, header.name.length) && !header.value.exists(c => c == '\r' || c == '\n' || c == 0)
+
   private def put(text: StringBuilder, headers: Seq[Header]): Unit =
     for header <- headers do
-      // A line's end within a name or a value would begin another header, or another message.
-      if !token(header.name, 0, header.name.length) || header.value.exists(c => c == '\r' || c == '\n' || c == 0) then
+      if !writable(header) then
         throw new IllegalArgumentException(s"Not a header that can be written: `${shown(header.name)}`")
       text.append(header.name).append(": ").append(header.value).append("\r\n")
     text.append("\r\n")

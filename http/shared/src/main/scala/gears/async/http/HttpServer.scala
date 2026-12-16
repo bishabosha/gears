@@ -20,6 +20,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.duration.*
+import scala.util.Failure
 import scala.util.Success
 import scala.util.control.NonFatal
 
@@ -209,6 +210,8 @@ object HttpServer:
       // Asked to stop, each session is woken to look at whether it has anything to finish.
       .concurrently(Stream.evalSink {
         shutdown.join()
+        // A client that connects from here is refused, and does not wait for a server that will not take it.
+        listener.unlisten()
         sessions.keySet().forEach(session => session.alarm.moveTo(System.nanoTime()))
       })
       .until(shutdown, settings.grace)
@@ -322,6 +325,9 @@ object HttpServer:
           case Http1.Framing.Length(length) => length > settings.maxBody
           case _                            => false
       then throw new HttpException(s"A body of more than ${settings.maxBody} bytes", 413)
+      val declared = Http1.framed(head.headers) match
+        case Http1.Framing.Length(length) => Some(length)
+        case _                            => None
       var exceeded = false
       val framed =
         val whole = http.requestBody(head)
@@ -360,7 +366,8 @@ object HttpServer:
             NoBody
           ),
           Lent(body),
-          info
+          info,
+          declared
         )
         val response =
           try handler(incoming)
@@ -368,6 +375,12 @@ object HttpServer:
             case e: CancellationException => throw e
             case e: HttpException         => HttpResponse(e.status, Nil, HttpBody.text(e.getMessage))
             case NonFatal(e)              => HttpResponse(500)
+        // A client that waits to be told, answered that all is well with a body that is made as it is written: the
+        // body may be made of the request's, as one that is sent back is, and it is too late to tell the client once
+        // the answer's head is written. So it is told now.
+        if waiting && response.status / 100 == 2 && made(response.body) then
+          waiting = false
+          http.writeResponseHead(ResponseHead(100, Nil))
         // A body that was never asked for is not on its way: the connection is not read further.
         // And neither is one cut off for its length. A server that is stopping answers, and keeps nothing.
         val kept = !waiting && !exceeded && !shutdown.requested && Http1.keptAlive(head.version, head.headers)
@@ -405,8 +418,12 @@ object HttpServer:
       case HttpBody.Upgrade(_) =>
         throw new IllegalStateException(s"A change of protocol is agreed to with 101, and not $code")
       case _ => ()
+    if !Http1.writable(response.headers) then
+      // What cannot be written as a head, as a header with a line's end in it: the handler's failure, and so answered.
+      response.body.written(Failure(new IllegalArgumentException("A header that cannot be written")))
+      return write(http, HttpResponse(500), method, version, kept)
     val bodiless = method == "HEAD" || code < 200 || code == 204 || code == 304
-    val length = response.body.length
+    val length = lengthOf(method, response)
     // Without a length a body is in chunks, which HTTP/1.0 does not have: there it ends with the connection.
     val chunked = !bodiless && length.isEmpty && version == "HTTP/1.1"
     val keeping = kept && (bodiless || length.nonEmpty || chunked)
@@ -420,6 +437,22 @@ object HttpServer:
     if bodiless then response.body.written(Success(()))
     else response.body.writeTo(http.bodySink(length, framed = chunked))
     keeping
+
+  /** Whether `body` is made as it is written, and so may yet read the request it answers. */
+  private def made(body: HttpBody^): Boolean = body match
+    case HttpBody.Source(_, _) | HttpBody.Streamed(_, _) => true
+    case HttpBody.Listened(inner, _)                     => made(inner)
+    case HttpBody.Trailed(inner, _)                      => made(inner)
+    case _                                               => false
+
+  /** The length the head of `response` says its body has. A request of HEAD is answered with no body, and with the
+    * length the body would have had: which is the handler's to say (`Content-Length`), there being no body to say it.
+    */
+  private[http] def lengthOf[C^](method: String, response: HttpResponse[HttpBody^{C}]): Option[Long] =
+    val said =
+      if method != "HEAD" then None
+      else response.headers.find(_.name.equalsIgnoreCase("Content-Length")).flatMap(_.value.trim.toLongOption)
+    said.filter(_ >= 0).orElse(response.body.length)
 
   /** The headers that are for whoever speaks HTTP/1.1 to read and write, and not a handler: how a body is framed, what
     * becomes of the connection, and the host, which a request names as its authority.
