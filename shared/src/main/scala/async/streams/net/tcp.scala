@@ -8,6 +8,7 @@ import gears.async.io.IpStreams
 import gears.async.io.Protocol
 import gears.async.io.Resolving
 import gears.async.io.Slot
+import gears.async.io.SocketOptions
 import gears.async.streams.Scope
 import gears.async.streams.StreamApp
 
@@ -18,32 +19,39 @@ object tcp:
 
   /** A server listening on `address`, with buffers of its own for its connections, made as the platform makes them
     * (`support.buffers`): `connections` of them open at once, each reading and writing up to `bufferSize` bytes at a
-    * time.
+    * time. The listener opens with `options`, and gives each connection it accepts those that are a connection's
+    * (`NoDelay`, `KeepAlive`): one the backend has not, or that is not a listener's, fails here.
     */
-  def bind(address: IpSocketAddress, connections: Int = 32, bufferSize: Int = 8192)(using
+  def bind(
+      address: IpSocketAddress,
+      connections: Int = 32,
+      bufferSize: Int = 8192,
+      options: SocketOptions = SocketOptions.default
+  )(using
       io: Io[IpStreams],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): StreamServer^{s} =
-    StreamServer.listening(connections, bufferSize)(io.ops.listen(address, _))
+    StreamServer.listening(connections, bufferSize)(io.ops.listen(address, options, _))
 
   /** A client: what an application makes its connections with, however many, which read into and write from buffers
     * that are the client's, made as the platform makes them (`support.buffers`) and freed when the scope ends.
-    * `connections` of them can be open at once, each reading and writing up to `bufferSize` bytes at a time.
+    * `connections` of them can be open at once, each reading and writing up to `bufferSize` bytes at a time. Each opens
+    * with `options`: one the backend has not, or that is not a connection's, fails the connecting.
     */
-  def client(connections: Int = 32, bufferSize: Int = 8192)(using
+  def client(connections: Int = 32, bufferSize: Int = 8192, options: SocketOptions = SocketOptions.default)(using
       io: Io[IpStreams],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): StreamClient[IpSocketAddress]^{s} =
-    StreamClient.open(connections, bufferSize)(io.ops.connect(_, _))
+    StreamClient.open(connections, bufferSize)(io.ops.connect(_, options, _))
 
   /** One connection to `address`, of a client of its own: for an application that makes just the one. One that makes
     * several makes a `client`, whose connections share its buffers.
     */
-  def connect(address: IpSocketAddress, bufferSize: Int = 8192)(using
+  def connect(address: IpSocketAddress, bufferSize: Int = 8192, options: SocketOptions = SocketOptions.default)(using
       io: Io[IpStreams],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): Connection^{s} = Scope.extend:
-    client(connections = 1, bufferSize).connect(address)
+    client(connections = 1, bufferSize, options).connect(address)
 
   /** One connection to `port` at `host`, a name or an address, of a client of its own: at whichever of the host's
     * addresses answers first (`StreamClient.connectFirst`). One that makes several, or sets the attempts' delay, makes
@@ -54,6 +62,13 @@ object tcp:
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): Connection^{s} = Scope.extend:
     client(connections = 1).connect(host, port)
+
+  /** One connection to `port` at `host`, as `connect(host, port)` makes it, that opens with `options`. */
+  def connect(host: String, port: Int, options: SocketOptions)(using
+      io: Io[IpStreams & Resolving],
+      support: StreamApp.IoSupport
+  )(using s: Scope^, a: Async^): Connection^{s} = Scope.extend:
+    client(connections = 1, options = options).connect(host, port)
 
   /** The addresses of `host`, a name or an address, at `port`, in the order they are to be tried (`candidates`). Fails
     * with an `IOException` if the name cannot be resolved.
