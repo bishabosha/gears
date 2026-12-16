@@ -1,0 +1,825 @@
+package gears.async.http
+
+import gears.async.Async
+import gears.async.Future
+import gears.async.Semaphore
+import gears.async.streams.ByteChunk
+import gears.async.streams.ByteSource
+import gears.async.streams.Chunk
+import gears.async.streams.Scope
+import gears.async.streams.net.Connection
+
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.nio.charset.StandardCharsets.ISO_8859_1
+import java.util.ArrayDeque
+import java.util.HashMap
+import java.util.concurrent.CancellationException
+import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
+import scala.concurrent.duration.*
+import scala.util.Success
+import scala.util.control.NonFatal
+
+import language.experimental.captureChecking
+import caps.unsafe.unsafeAssumePure
+
+/** A connection that did not speak HTTP/2 as it is spoken, or was told by its peer that it had not: with the code of
+  * the error, as HTTP/2 numbers them. It is the end of the connection.
+  */
+final class Http2Exception(message: String, val code: Int) extends IOException(message)
+
+/** A request that the peer did not take, on a connection that speaks HTTP/2: nothing was made of it, and it may be sent
+  * again, over another connection.
+  */
+final class Http2Refused(message: String) extends IOException(message)
+
+/** One connection speaking HTTP/2 (RFC 9113), as a client or as a server: many requests at once, each a stream of its
+  * own, whose frames are told apart by its number, and each held to how much its reader has room for.
+  *
+  * Nothing reads the connection but whoever waits for something of it. Whoever does reads frames, one at a time, and
+  * each is acted on as it is read, whichever stream it is of, until what was waited for is there; anyone who waits
+  * meanwhile is told after each frame. So a server's connection is read by the future that serves it, and a client's by
+  * whichever of its requests is waiting, and no future has to be kept running for a connection that nobody uses.
+  *
+  * A frame that has something to answer, as a ping has, is answered by whoever read it, before it reads on. A peer that
+  * will not read while it writes can so hold a connection up: nothing here reads and writes at once for one waiter.
+  */
+private[http] final class Http2(lent: Connection^, client: Boolean, already: Array[Byte], maxHead: Int):
+  import Http2.*
+
+  // Trusted: this is the connection's (`Http2^{lent}`), as are the bodies it reads, and uses it as its own within.
+  private val connection: Connection = unsafeAssumePure(lent)
+
+  // What was read from the connection and not yet taken: between `from` and `until`.
+  private var held = java.util.Arrays.copyOf(already, math.max(already.length, 32 * 1024))
+  private var from = 0
+  private var until = already.length
+
+  // Under this object's lock, all that follows.
+  private val streams = HashMap[Int, Flow]()
+  private val accepted = ArrayDeque[Flow]() // a server's: the streams begun and not yet served
+  private var sendWindow = DefaultWindow.toLong // how much the peer has room for, of all streams together
+  private var peerWindow = DefaultWindow // how much it has room for of each stream, to begin with
+  private var peerFrame = DefaultFrame // the largest frame it takes
+  private var peerStreams = Int.MaxValue // how many streams it takes at once
+  private var consumed = 0 // what was taken of all streams together and not yet said to be
+  private var nextStream = if client then 1 else 2
+  private var lastPeerStream = 0
+  private var refusing = false // a server's: no more streams are taken
+  private var peerLeft = Int.MaxValue // the last stream the peer will go on with, once it has said it is leaving
+  private var failure: IOException | Null = null // what ended the connection
+  private var finished = false // read to its end
+
+  private val decoder = new Hpack.Decoder(HeaderTable, maxHead)
+  private val encoder = new Hpack.Encoder
+  private val writing = Semaphore(1) // one frame at a time, whoever writes it
+  private val opening = Semaphore(1) // a client's: one stream at a time is begun
+  private val reading = AtomicBoolean(false) // someone is reading frames
+  @volatile private var changed = Future.Promise[Unit]() // completed after each frame, and replaced
+
+  /** A stream, as this end keeps track of it. */
+  private final class Flow(val id: Int, var sendWindow: Long):
+    val inbound = ArrayDeque[Array[Byte]]()
+    var head: Seq[Header] | Null = null
+    var ended = false // the peer has sent all it will
+    var reset: IOException | Null = null
+    var window = Window // how much more the peer may send
+    var consumed = 0 // what was taken and not yet said to be
+    var released = false
+    var due = Long.MaxValue // a client's: when whoever waits on the stream has waited long enough
+    var late = false // it has
+
+  // ---- Waiting, and reading
+
+  private def told(): Unit =
+    val was = synchronized {
+      val was = changed
+      changed = Future.Promise[Unit]()
+      was
+    }
+    was.complete(Success(()))
+
+  /** Waits until `ready`, which is looked at under the lock, reading the connection meanwhile if nobody else is. */
+  private def await(ready: => Boolean)(using Async^): Unit =
+    var done = false
+    while !done do
+      val signal = changed
+      if synchronized(ready) then done = true
+      else if reading.compareAndSet(false, true) then
+        try
+          if !synchronized(ready) then
+            if client then bound()
+            step()
+        finally
+          reading.set(false)
+          told()
+      else signal.asFuture.awaitResult: Unit
+
+  private def dead: Boolean = failure != null || finished
+
+  // A client's: how long the head of a response is waited for, and each piece of its body.
+  @volatile private var headWithin: FiniteDuration | Null = null
+  @volatile private var bodyWithin: FiniteDuration | Null = null
+
+  /** Gives each request `head` for the head of its response to come in, and each read of a body `body` to have
+    * something in: what has nothing by then fails with a `TimeoutException`, and its request is given up, the
+    * connection and the others on it as they were. It is the time of whoever reads the connection, which is one of
+    * those who wait on it: a wait that began while another's read was under way is seen to be over when that read is,
+    * which is within a quarter of the shorter limit.
+    */
+  def within(head: FiniteDuration | Null, body: FiniteDuration | Null): Unit =
+    headWithin = head
+    bodyWithin = body
+
+  // How long the read that is about to be made may take: until the first of those who wait has waited enough.
+  private def bound(): Unit =
+    val head = headWithin
+    val body = bodyWithin
+    if head != null || body != null then
+      val shortest = math.min(
+        if head == null then Long.MaxValue else head.toNanos,
+        if body == null then Long.MaxValue else body.toNanos
+      )
+      val due = synchronized {
+        var due = Long.MaxValue
+        streams.values().forEach(flow => if flow.due < due then due = flow.due)
+        due
+      }
+      val remaining = if due == Long.MaxValue then Long.MaxValue else due - System.nanoTime()
+      connection.readWithin(math.max(math.min(remaining, shortest / 4), 1000000L).nanos)
+
+  private def waitingUntil(flow: Flow, limit: FiniteDuration | Null): Unit =
+    if limit != null then synchronized { flow.due = System.nanoTime() + limit.toNanos }
+
+  // Under the lock, when a wait is over: whether it was for too long.
+  private def overdue(flow: Flow): Boolean =
+    flow.due = Long.MaxValue
+    val late = flow.late
+    flow.late = false
+    late
+
+  /** Ends the connection for everyone who waits on it. */
+  private def fail(e: IOException): Unit = synchronized {
+    if failure == null then failure = e
+    streams.values().forEach(flow => if flow.reset == null && !flow.ended then flow.reset = e)
+  }
+
+  private def error(message: String, code: Int): Nothing = throw new Http2Exception(message, code)
+
+  /** Whether `count` bytes are held: with less, more is read until they are, or the connection ends. */
+  private def need(count: Int)(using Async^): Boolean =
+    while until - from < count do
+      val chunk = connection.readOrNull()
+      if chunk == null then return false
+      val size = chunk.size
+      if from == until then
+        from = 0
+        until = 0
+      if held.length - until < size then
+        val kept = until - from
+        val room = if held.length - kept >= size then held else new Array[Byte](math.max(held.length * 2, kept + size))
+        System.arraycopy(held, from, room, 0, kept)
+        held = room
+        from = 0
+        until = kept
+      chunk.copyToArray(held, until)
+      until += size
+    true
+
+  private def int(at: Int): Int =
+    ((held(at) & 0xff) << 24) | ((held(at + 1) & 0xff) << 16) | ((held(at + 2) & 0xff) << 8) | (held(at + 3) & 0xff)
+
+  /** Reads one frame and acts on it. What goes wrong with it ends the connection, the peer told why if it can be. */
+  private def step()(using Async^): Unit =
+    try
+      if !need(9) then
+        synchronized { finished = true }
+        fail(new IOException("The connection ended"))
+      else
+        val length = ((held(from) & 0xff) << 16) | ((held(from + 1) & 0xff) << 8) | (held(from + 2) & 0xff)
+        val kind = held(from + 3) & 0xff
+        val flags = held(from + 4) & 0xff
+        val stream = int(from + 5) & 0x7fffffff
+        if length > DefaultFrame then error(s"A frame of $length bytes", FrameSize)
+        if !need(9 + length) then
+          synchronized { finished = true }
+          fail(new IOException("The connection ended in the middle of a frame"))
+        else
+          val start = from + 9
+          from += 9 + length
+          frame(kind, flags, stream, start, length)
+    catch
+      case e: CancellationException => throw e
+      case e: Http2Exception        =>
+        fail(e)
+        try goAway(e.code)
+        catch case NonFatal(_) => ()
+      case e: HpackException =>
+        fail(e)
+        try goAway(Compression)
+        catch case NonFatal(_) => ()
+      case e: IOException => fail(e)
+      // A read that had nothing in time: those who have waited long enough are told, and the connection is as it was.
+      case e: TimeoutException =>
+        synchronized {
+          val now = System.nanoTime()
+          streams.values().forEach(flow => if flow.due <= now then flow.late = true)
+        }
+
+  /** The payload of a frame that may be padded: where it begins and how long it is, the padding left out. */
+  private def unpadded(flags: Int, start: Int, length: Int): (Int, Int) =
+    if (flags & Padded) == 0 then (start, length)
+    else
+      if length < 1 then error("A padded frame with no room for its padding", FrameSize)
+      val padding = held(start) & 0xff
+      if padding >= length then error("A frame with more padding than there is of it", Protocol)
+      (start + 1, length - 1 - padding)
+
+  private def frame(kind: Int, flags: Int, stream: Int, start: Int, length: Int)(using Async^): Unit = kind match
+    case Data =>
+      if stream == 0 then error("Data that is of no stream", Protocol)
+      val (at, size) = unpadded(flags, start, length)
+      val bytes = java.util.Arrays.copyOfRange(held, at, at + size)
+      // The whole frame counts against what there was room for, its padding too.
+      val unknown = synchronized {
+        val flow = streams.get(stream)
+        if flow == null || flow.released || flow.reset != null then true
+        else
+          if flow.ended then error("Data after the end of its stream", StreamClosed)
+          flow.window -= length
+          if flow.window < 0 then error("More data than there was room for", FlowControl)
+          if size > 0 then flow.inbound.addLast(bytes)
+          // What padding there was is nobody's to take: it is given back at once.
+          flow.consumed += length - size
+          consumed += length - size
+          if (flags & EndStream) != 0 then flow.ended = true
+          false
+      }
+      // Of a stream that is done with here, or never was: nobody will take it, and its room is given back at once.
+      if unknown then credit(null, length)
+    case Headers =>
+      if stream == 0 then error("Headers that are of no stream", Protocol)
+      var (at, size) = unpadded(flags, start, length)
+      if (flags & Priority) != 0 then
+        if size < 5 then error("Headers with no room for their priority", FrameSize)
+        at += 5
+        size -= 5
+      val block = new ByteArrayOutputStream(size)
+      block.write(held, at, size)
+      // A block that goes on does so in the frames that follow, and in nothing else.
+      var whole = (flags & EndHeaders) != 0
+      while !whole do
+        if !need(9) then error("The connection ended in the middle of a block of headers", Protocol)
+        val more = ((held(from) & 0xff) << 16) | ((held(from + 1) & 0xff) << 8) | (held(from + 2) & 0xff)
+        if (held(from + 3) & 0xff) != Continuation || (int(from + 5) & 0x7fffffff) != stream then
+          error("A block of headers with something else in the middle of it", Protocol)
+        if more > DefaultFrame then error(s"A frame of $more bytes", FrameSize)
+        if block.size + more > 4 * maxHead then error("A block of headers that goes on too long", EnhanceYourCalm)
+        whole = (held(from + 4) & EndHeaders) != 0
+        if !need(9 + more) then error("The connection ended in the middle of a block of headers", Protocol)
+        block.write(held, from + 9, more)
+        from += 9 + more
+      val headers = decoder.decode(block.toByteArray)
+      val last = (flags & EndStream) != 0
+      val refused = synchronized {
+        val flow = streams.get(stream)
+        if flow != null then
+          if flow.head == null || flow.head.nn.exists(h => h.name == ":status" && h.value.startsWith("1")) then
+            flow.head = headers
+          else if !last then error("Headers in the middle of a stream that are not its last", Protocol)
+          // else what follows a body, which nothing here is made of
+          if last then flow.ended = true
+          false
+        else if client || ((stream & 1) == 1 && stream <= lastPeerStream) then false // of a stream done with here
+        else if (stream & 1) == 0 then error(s"A stream numbered $stream", Protocol)
+        else
+          lastPeerStream = stream
+          if refusing || streams.size >= Streams then true
+          else
+            val flow = new Flow(stream, peerWindow.toLong)
+            flow.head = headers
+            flow.ended = last
+            streams.put(stream, flow)
+            accepted.addLast(flow)
+            false
+      }
+      if refused then write(ResetStream, 0, stream, intBytes(RefusedStream))
+    case PriorityFrame =>
+      if length != 5 then error("A priority that is not one", FrameSize)
+    case ResetStream =>
+      if length != 4 then error("A reset that is not one", FrameSize)
+      if stream == 0 then error("A reset of no stream", Protocol)
+      val code = int(start)
+      synchronized {
+        val flow = streams.get(stream)
+        if flow != null && flow.reset == null then
+          flow.reset =
+            if code == RefusedStream then new Http2Refused("The request was not taken")
+            else new IOException(s"The peer gave the stream up (${named(code)})")
+      }
+    case Settings =>
+      if stream != 0 then error("Settings that are of a stream", Protocol)
+      if (flags & Ack) != 0 then
+        if length != 0 then error("An acknowledgement with something in it", FrameSize)
+      else
+        if length % 6 != 0 then error("Settings that are not settings", FrameSize)
+        synchronized {
+          var at = start
+          while at < start + length do
+            val id = ((held(at) & 0xff) << 8) | (held(at + 1) & 0xff)
+            val value = int(at + 2)
+            id match
+              case 3 => peerStreams = if value < 0 then Int.MaxValue else value
+              case 4 =>
+                if value < 0 then error("A window larger than a window can be", FlowControl)
+                val change = value - peerWindow
+                peerWindow = value
+                streams.values().forEach(flow => flow.sendWindow += change)
+              case 5 =>
+                if value < DefaultFrame || value > 16777215 then error("A frame size that is not allowed", Protocol)
+                peerFrame = value
+              case _ => () // the table's size, which nothing is written with; and what is not known
+            at += 6
+        }
+        write(Settings, Ack, 0, Array.emptyByteArray)
+    case PushPromise => error("A push, which was not asked for", Protocol)
+    case Ping        =>
+      if length != 8 then error("A ping that is not one", FrameSize)
+      if stream != 0 then error("A ping that is of a stream", Protocol)
+      if (flags & Ack) == 0 then write(Ping, Ack, 0, java.util.Arrays.copyOfRange(held, start, start + 8))
+    case GoAway =>
+      if length < 8 then error("A leave-taking that is not one", FrameSize)
+      val last = int(start) & 0x7fffffff
+      val code = int(start + 4)
+      synchronized {
+        peerLeft = last
+        // What the peer will not go on with was never begun there.
+        if client then
+          streams.values().forEach { flow =>
+            if flow.id > last && flow.reset == null then
+              flow.reset =
+                if code == NoError then new Http2Refused("The server is leaving")
+                else new Http2Exception(s"The server left (${named(code)})", code)
+          }
+      }
+    case WindowUpdate =>
+      if length != 4 then error("A window update that is not one", FrameSize)
+      val more = int(start) & 0x7fffffff
+      if more == 0 then error("A window update of nothing", Protocol)
+      synchronized {
+        if stream == 0 then
+          sendWindow += more
+          if sendWindow > Int.MaxValue then error("A window larger than a window can be", FlowControl)
+        else
+          val flow = streams.get(stream)
+          if flow != null then flow.sendWindow += more
+      }
+    case Continuation => error("The rest of a block of headers, with no beginning", Protocol)
+    case _            => () // what is not known is passed over
+
+  // ---- Writing
+
+  /** Writes whole frames, as one write. */
+  private def put(bytes: Array[Byte])(using Async^): Unit =
+    val guard = writing.acquire()
+    try connection.write(ByteChunk.wrap(bytes))
+    finally guard.release()
+
+  private def header(into: Array[Byte], at: Int, length: Int, kind: Int, flags: Int, stream: Int): Unit =
+    into(at) = (length >>> 16).toByte
+    into(at + 1) = (length >>> 8).toByte
+    into(at + 2) = length.toByte
+    into(at + 3) = kind.toByte
+    into(at + 4) = flags.toByte
+    into(at + 5) = (stream >>> 24).toByte
+    into(at + 6) = (stream >>> 16).toByte
+    into(at + 7) = (stream >>> 8).toByte
+    into(at + 8) = stream.toByte
+
+  private def framed(kind: Int, flags: Int, stream: Int, payload: Array[Byte], offset: Int, length: Int): Array[Byte] =
+    val bytes = new Array[Byte](9 + length)
+    header(bytes, 0, length, kind, flags, stream)
+    System.arraycopy(payload, offset, bytes, 9, length)
+    bytes
+
+  private def write(kind: Int, flags: Int, stream: Int, payload: Array[Byte])(using Async^): Unit =
+    put(framed(kind, flags, stream, payload, 0, payload.length))
+
+  /** Tells the peer that this end is leaving, and why: no stream after the last it began is gone on with. */
+  def goAway(code: Int = NoError)(using Async^): Unit =
+    val last = synchronized {
+      refusing = true
+      lastPeerStream
+    }
+    write(GoAway, 0, 0, intBytes(last) ++ intBytes(code))
+
+  /** Writes a block of headers, in as many frames as the peer's frames take it in: one after another, with nothing
+    * between them.
+    */
+  private def putHeaders(stream: Int, headers: Seq[Header], last: Boolean)(using Async^): Unit =
+    val block = encoder.encode(headers)
+    val most = synchronized(peerFrame)
+    val out = new ByteArrayOutputStream(block.length + 18)
+    var offset = 0
+    var first = true
+    while first || offset < block.length do
+      val size = math.min(most, block.length - offset)
+      val whole = offset + size == block.length
+      val flags = (if whole then EndHeaders else 0) | (if first && last then EndStream else 0)
+      out.write(framed(if first then Headers else Continuation, flags, stream, block, offset, size))
+      offset += size
+      first = false
+    put(out.toByteArray)
+
+  /** Writes `bytes` as the data of `flow`, as the peer has room for it, waiting where it has none. */
+  private def putData(flow: Flow, bytes: Array[Byte], last: Boolean)(using Async^): Unit =
+    var offset = 0
+    while offset < bytes.length do
+      await(dead || flow.reset != null || (sendWindow > 0 && flow.sendWindow > 0))
+      val size = synchronized {
+        if flow.reset != null then throw flow.reset.nn
+        if failure != null then throw failure.nn
+        val size =
+          math.min(math.min(bytes.length - offset, peerFrame).toLong, math.min(sendWindow, flow.sendWindow)).toInt
+        sendWindow -= size
+        flow.sendWindow -= size
+        size
+      }
+      val end = last && offset + size == bytes.length
+      put(framed(Data, if end then EndStream else 0, flow.id, bytes, offset, size))
+      offset += size
+    if last && bytes.length == 0 then
+      synchronized {
+        if flow.reset != null then throw flow.reset.nn
+        if failure != null then throw failure.nn
+      }
+      write(Data, EndStream, flow.id, Array.emptyByteArray)
+
+  /** Says that `count` bytes were taken, of `flow` and of the connection: the peer is told it has room again once it is
+    * worth telling.
+    */
+  private def credit(flow: Flow | Null, count: Int)(using Async^): Unit =
+    val (ofStream, ofAll) = synchronized {
+      consumed += count
+      val ofAll = if consumed >= ConnectionWindow / 2 then consumed else 0
+      consumed -= ofAll
+      val ofStream =
+        if flow == null then 0
+        else
+          flow.consumed += count
+          if flow.ended || flow.released || flow.consumed < Window / 2 then 0
+          else
+            val give = flow.consumed
+            flow.consumed = 0
+            flow.window += give
+            give
+      (ofStream, ofAll)
+    }
+    if ofStream > 0 || ofAll > 0 then
+      val out = new ByteArrayOutputStream(26)
+      if ofAll > 0 then out.write(framed(WindowUpdate, 0, 0, intBytes(ofAll), 0, 4))
+      if ofStream > 0 then out.write(framed(WindowUpdate, 0, flow.nn.id, intBytes(ofStream), 0, 4))
+      put(out.toByteArray)
+
+  /** What the peer sends of a stream, as it comes. */
+  private final class Body(flow: Flow) extends ByteSource:
+    def readOrNull()(using Async^): Chunk[Byte] | Null =
+      waitingUntil(flow, bodyWithin)
+      await(!flow.inbound.isEmpty || flow.ended || flow.reset != null || dead || flow.late)
+      val bytes = synchronized {
+        val late = overdue(flow)
+        if !flow.inbound.isEmpty then flow.inbound.pollFirst()
+        else if flow.ended then null
+        else if late then throw new TimeoutException(s"Nothing of the body within $bodyWithin")
+        else if flow.reset != null then throw flow.reset.nn
+        else throw failure.nn
+      }
+      if bytes == null then null
+      else
+        credit(flow, bytes.length)
+        ByteChunk.wrap(bytes)
+
+  /** Where a body is written, as the data of a stream. */
+  private final class Sink(flow: Flow) extends Http1.Framed:
+    def write(bytes: Chunk[Byte])(using Async^): Unit =
+      if bytes.size > 0 then putData(flow, bytes.toArray, last = false)
+    def end()(using Async^): Unit = putData(flow, Array.emptyByteArray, last = true)
+
+  private def body(flow: Flow): ByteSource^{this} =
+    if synchronized(flow.ended && flow.inbound.isEmpty) then Http1.Empty else new Body(flow)
+
+  /** Lets go of a stream: the peer is told to stop, if it has not sent all of it, and what it had sent is dropped. */
+  private def release(flow: Flow, code: Int)(using Async^): Unit =
+    val (tell, left) = synchronized {
+      if flow.released then (false, 0)
+      else
+        flow.released = true
+        streams.remove(flow.id)
+        var left = 0
+        flow.inbound.forEach(bytes => left += bytes.length)
+        flow.inbound.clear()
+        (!flow.ended && flow.reset == null && failure == null, left)
+    }
+    try
+      if tell then write(ResetStream, 0, flow.id, intBytes(code))
+      if left > 0 then credit(null, left)
+    catch case _: IOException => () // of a connection that is gone
+    told()
+
+  private def start()(using Async^): Unit =
+    val out = new ByteArrayOutputStream(64)
+    if client then out.write(Preface, 0, Preface.length)
+    val settings = new ByteArrayOutputStream(24)
+    def setting(id: Int, value: Int): Unit =
+      settings.write(id >>> 8)
+      settings.write(id)
+      settings.write(intBytes(value), 0, 4)
+    if client then setting(2, 0) // nothing is to be pushed
+    else setting(3, Streams)
+    setting(4, Window)
+    setting(6, maxHead)
+    val payload = settings.toByteArray
+    out.write(framed(Settings, 0, 0, payload, 0, payload.length))
+    out.write(framed(WindowUpdate, 0, 0, intBytes(ConnectionWindow - DefaultWindow), 0, 4))
+    put(out.toByteArray)
+
+  // ---- A client's
+
+  private var begun = false
+
+  /** Whether a request may be begun on it: it has not ended, nor has its peer said it is leaving. */
+  def usable: Boolean = synchronized(failure == null && !finished && peerLeft == Int.MaxValue && nextStream > 0)
+
+  /** How many requests are under way on it. */
+  def active: Int = synchronized(streams.size)
+
+  /** Sends `request`, and gives its response, and what is to be done when the response is done with: the body is read
+    * until then, and whatever of it was not read is given up.
+    */
+  def exchange[C^](request: HttpRequest[HttpBody^{C}])(using Async^): Http2.Answer^{this} =
+    val first = synchronized {
+      val first = !begun
+      begun = true
+      first
+    }
+    if first then start()
+    val length = request.body.length
+    val bodiless = length.contains(0L)
+    val headers = Seq(
+      Header(":method", request.method),
+      Header(":scheme", request.scheme.toLowerCase),
+      Header(":authority", request.authority),
+      Header(":path", if request.target.isEmpty then "/" else request.target)
+    ) ++ plain(request.headers) ++ (if bodiless then Nil else length.map(n => Header("content-length", n.toString)))
+    // One at a time from its number to its head: a server takes streams in the order of their numbers, and no other.
+    val guard = opening.acquire()
+    val flow =
+      try
+        val flow = synchronized {
+          if failure != null then throw new Http2Refused(s"The connection has ended: ${failure.nn.getMessage}")
+          if finished || peerLeft != Int.MaxValue then throw new Http2Refused("The server is leaving")
+          if streams.size >= peerStreams then throw new Http2Refused("The server takes no more requests at once")
+          val flow = new Flow(nextStream, peerWindow.toLong)
+          nextStream += 2
+          streams.put(flow.id, flow)
+          flow
+        }
+        try putHeaders(flow.id, headers, last = bodiless)
+        catch
+          case e: Throwable =>
+            synchronized(streams.remove(flow.id))
+            throw e
+        flow
+      finally guard.release()
+    try
+      if bodiless then request.body.written(Success(()))
+      else
+        try request.body.writeTo(new Sink(flow))
+        catch
+          // A server may answer before it has read all it was sent, and say it wants no more.
+          case e: IOException if synchronized(flow.head != null) => ()
+      waitingUntil(flow, headWithin)
+      await(flow.reset != null || dead || answered(flow) || flow.late)
+      val head = synchronized {
+        val late = overdue(flow)
+        if answered(flow) then flow.head.nn
+        else if late then throw new TimeoutException(s"No response within $headWithin")
+        else if flow.reset != null then throw flow.reset.nn
+        else throw failure.nn
+      }
+      val status = head.find(_.name == ":status").map(_.value).flatMap(_.toIntOption).getOrElse {
+        throw new Http2Exception("A response with no status", Protocol)
+      }
+      val bodyless = request.method == "HEAD" || status == 204 || status == 304
+      new Answer(status, head.filterNot(_.name.startsWith(":")), if bodyless then Http1.Empty else body(flow), flow.id)
+    catch
+      case e: Throwable =>
+        try release(flow, Cancel)
+        catch case NonFatal(_) => ()
+        throw e
+
+  /** Lets go of the request that `answer` is of: whatever of its body was not read is given up. */
+  def done(answer: Http2.Answer^)(using Async^): Unit =
+    val flow = synchronized(streams.get(answer.stream))
+    if flow != null then release(flow, Cancel)
+
+  // The head of the response itself, and not of what a server may send before it.
+  private def answered(flow: Flow): Boolean =
+    flow.head != null && !flow.head.nn.exists(h => h.name == ":status" && h.value.startsWith("1"))
+
+  // ---- A server's
+
+  /** Serves the requests of the connection with `handler`, each in a future of its own, until the client ends the
+    * connection, or leaves it with nothing under way after this end has said it is leaving (`goAway`). `busy` is told
+    * whether anything is under way, as that changes.
+    */
+  def serve[C^](secure: Boolean, handler: HttpHandlerOf[C]^{C}, maxBody: Long, busy: Boolean => Unit)(using
+      Async^
+  ): Unit =
+    if !need(Preface.length) then throw new IOException("The connection ended before it began")
+    if !java.util.Arrays.equals(held, from, from + Preface.length, Preface, 0, Preface.length) then
+      throw new Http2Exception("A connection that does not begin as HTTP/2 does", Protocol)
+    from += Preface.length
+    start()
+    Async.group { spawn ?=>
+      var more = true
+      while more do
+        await(!accepted.isEmpty || dead)
+        var flow = synchronized(accepted.pollFirst())
+        while flow != null do
+          val serving = flow
+          busy(true)
+          Future {
+            try respond(serving, secure, handler, maxBody)
+            catch
+              case e: CancellationException => throw e
+              case e: IOException           => () // the stream's, or the connection's: there is nobody to tell
+            finally
+              try release(serving, NoError)
+              catch case _: CancellationException => ()
+              if active == 0 then busy(false)
+          }
+          flow = synchronized(accepted.pollFirst())
+        more = !synchronized(dead)
+    }
+    val ended = synchronized(failure)
+    if ended != null && !synchronized(finished) then throw ended
+
+  private def respond[C^](flow: Flow, secure: Boolean, handler: HttpHandlerOf[C]^{C}, maxBody: Long)(using
+      Async^
+  ): Unit =
+    val head = flow.head.nn
+    def pseudo(name: String): Option[String] = head.find(_.name == name).map(_.value)
+    val request =
+      for
+        method <- pseudo(":method")
+        path <- pseudo(":path") if path.nonEmpty
+        scheme <- pseudo(":scheme")
+      yield
+        val whole = body(flow)
+        val limited =
+          if maxBody == Long.MaxValue then whole
+          else
+            new ByteSource:
+              private var read = 0L
+              def readOrNull()(using Async^): Chunk[Byte] | Null =
+                val chunk = whole.readOrNull()
+                if chunk != null then
+                  read += chunk.size
+                  if read > maxBody then throw new HttpException(s"A body of more than $maxBody bytes", 413)
+                chunk
+        // A cookie may come in pieces, which are one header to whoever reads it.
+        val cookies = head.filter(_.name == "cookie").map(_.value)
+        val headers = head.filterNot(h => h.name.startsWith(":") || h.name == "cookie" || OfConnection(h.name)) ++
+          (if cookies.isEmpty then Nil else Seq(Header("cookie", cookies.mkString("; "))))
+        HttpRequest(
+          method,
+          scheme,
+          pseudo(":authority").orElse(Http1.header(head, "host")).getOrElse(""),
+          path,
+          headers,
+          NoBody
+        ) -> limited
+    request match
+      case None =>
+        // Not a request: the stream is given up, and the connection is not.
+        write(ResetStream, 0, flow.id, intBytes(Protocol))
+      case Some((request, body)) =>
+        // The request's own scope: its body is of it, and so may its answer be, which is written before it ends.
+        Scope:
+          val incoming = Incoming(request, Lent(body))
+          val declared = Http1.header(head, "content-length").flatMap(_.trim.toLongOption)
+          val response =
+            if declared.exists(_ > maxBody) then
+              HttpResponse(413, Nil, HttpBody.text(s"A body of more than $maxBody bytes"))
+            else
+              try handler(incoming)
+              catch
+                case e: CancellationException => throw e
+                case e: HttpException         => HttpResponse(e.status, Nil, HttpBody.text(e.getMessage))
+                case NonFatal(e)              => HttpResponse(500)
+          val answer = response.body match
+            case HttpBody.Upgrade(_) => HttpResponse(501, Nil, HttpBody.text("No change of protocol over HTTP/2"))
+            case _                   => response
+          val code = answer.status
+          val length = answer.body.length
+          val bodiless = request.method == "HEAD" || code < 200 || code == 204 || code == 304
+          val headers = Seq(Header(":status", code.toString)) ++ plain(answer.headers) ++
+            (if code < 200 || code == 204 then Nil else length.map(n => Header("content-length", n.toString)))
+          if bodiless || length.contains(0L) then
+            putHeaders(flow.id, headers, last = true)
+            answer.body.written(Success(()))
+          else
+            putHeaders(flow.id, headers, last = false)
+            answer.body.writeTo(new Sink(flow))
+
+private[http] object Http2:
+
+  /** What a server answered a request with, over a connection that speaks HTTP/2. */
+  final class Answer(val status: Int, val headers: Seq[Header], lent: ByteSource^, val stream: Int):
+    // Trusted: the body is the answer's, which is the connection's.
+    val body: ByteSource = unsafeAssumePure(lent)
+
+  /** What a client sends first, before any frame. */
+  val Preface: Array[Byte] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(ISO_8859_1)
+
+  private inline val Data = 0
+  private inline val Headers = 1
+  private inline val PriorityFrame = 2
+  private inline val ResetStream = 3
+  private inline val Settings = 4
+  private inline val PushPromise = 5
+  private inline val Ping = 6
+  private inline val GoAway = 7
+  private inline val WindowUpdate = 8
+  private inline val Continuation = 9
+
+  private inline val EndStream = 0x1
+  private inline val Ack = 0x1
+  private inline val EndHeaders = 0x4
+  private inline val Padded = 0x8
+  private inline val Priority = 0x20
+
+  inline val NoError = 0
+  private inline val Protocol = 1
+  private inline val FlowControl = 3
+  private inline val StreamClosed = 5
+  private inline val FrameSize = 6
+  private inline val RefusedStream = 7
+  private inline val Cancel = 8
+  private inline val Compression = 9
+  private inline val EnhanceYourCalm = 11
+
+  private inline val DefaultWindow = 65535
+  private inline val DefaultFrame = 16384
+
+  /** How much of one stream is taken before its reader has taken any of it, and of all of a connection's together. */
+  private inline val Window = 1024 * 1024
+  private inline val ConnectionWindow = 4 * 1024 * 1024
+
+  /** How many streams a server serves at once, of one connection. */
+  private inline val Streams = 100
+
+  /** How large a table of headers the peer may keep for what it writes. */
+  private inline val HeaderTable = 4096
+
+  private def named(code: Int): String = code match
+    case 0  => "NO_ERROR"
+    case 1  => "PROTOCOL_ERROR"
+    case 2  => "INTERNAL_ERROR"
+    case 3  => "FLOW_CONTROL_ERROR"
+    case 4  => "SETTINGS_TIMEOUT"
+    case 5  => "STREAM_CLOSED"
+    case 6  => "FRAME_SIZE_ERROR"
+    case 7  => "REFUSED_STREAM"
+    case 8  => "CANCEL"
+    case 9  => "COMPRESSION_ERROR"
+    case 10 => "CONNECT_ERROR"
+    case 11 => "ENHANCE_YOUR_CALM"
+    case 12 => "INADEQUATE_SECURITY"
+    case 13 => "HTTP_1_1_REQUIRED"
+    case _  => s"error $code"
+
+  private def intBytes(value: Int): Array[Byte] =
+    Array((value >>> 24).toByte, (value >>> 16).toByte, (value >>> 8).toByte, value.toByte)
+
+  /** The headers that are of a connection, and not of a message: HTTP/2 has none of them. */
+  private val OfConnection =
+    Set(
+      "connection",
+      "keep-alive",
+      "proxy-connection",
+      "transfer-encoding",
+      "upgrade",
+      "host",
+      "content-length",
+      "expect"
+    )
+
+  /** A message's headers as HTTP/2 has them: in lower case, and none that are of a connection. */
+  private def plain(headers: Seq[Header]): Seq[Header] =
+    headers.collect {
+      case header if !OfConnection(header.name.toLowerCase) && !header.name.startsWith(":") =>
+        Header(header.name.toLowerCase, header.value)
+    }

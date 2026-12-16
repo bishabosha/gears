@@ -11,12 +11,14 @@ import gears.async.streams.Shutdown
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
 import gears.async.streams.net.StreamServer
+import gears.async.tls.SecureConnection
 import gears.async.tls.TlsServer
 
 import java.io.IOException
 import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.duration.*
 import scala.util.Success
 import scala.util.control.NonFatal
@@ -63,6 +65,16 @@ object HttpServer:
     def unlimited(): Unit =
       due = System.nanoTime() + Never
       alarm.moveTo(due)
+
+    // What tells the client that the server is stopping, where the connection has a way to say so while it is used.
+    @volatile var leave: (Async^ -> Unit) | Null = null
+    private val left = AtomicBoolean(false)
+
+    def leaving()(using async: Async^): Unit =
+      val tell = leave
+      if tell != null && left.compareAndSet(false, true) then
+        try tell(async)
+        catch case _: IOException => ()
 
   private val Never = 365L * 24 * 3600 * 1_000_000_000L
 
@@ -112,7 +124,9 @@ object HttpServer:
                 if shutdown.requested && session.idle then throw new Stopped
                 else if System.nanoTime() - session.due >= 0 then
                   throw new TimeoutException("The client was waited on for too long")
-                else session.alarm.moveTo(session.due)
+                else
+                  if shutdown.requested then session.leaving()
+                  session.alarm.moveTo(session.due)
               }
               served.concurrently(watch).handleErrorWith {
                 // A client that is given up on is not heard to its end.
@@ -155,7 +169,53 @@ object HttpServer:
       shutdown: Shutdown,
       session: (Session | Null)^
   )(using Async^): Unit =
-    val http = new Http1(connection, settings.maxHead)
+    // HTTP/2 where the client asked for it: as the protocol agreed on as the connection was secured, or, on one that
+    // is not secured, by beginning as HTTP/2 does.
+    val agreed = connection match
+      case secured: SecureConnection => secured.protocol.contains("h2")
+      case _                         => false
+    var seen = Array.emptyByteArray
+    var matching = !secure && !agreed
+    while matching && seen.length < Http2.Preface.length do
+      val chunk = connection.readOrNull()
+      if chunk == null then matching = false
+      else
+        seen = seen ++ chunk.toArray
+        val most = math.min(seen.length, Http2.Preface.length)
+        matching = java.util.Arrays.equals(seen, 0, most, Http2.Preface, 0, most)
+    if agreed || (matching && seen.length >= Http2.Preface.length) then
+      val http2 = new Http2(connection, client = false, seen, settings.maxHead)
+      if session != null then
+        session.idle = true
+        // Trusted: the session is this connection's, and is done with when it is.
+        session.leave = unsafeAssumePure((async: Async^) => http2.goAway()(using async))
+      http2.serve(
+        secure,
+        handler,
+        settings.maxBody,
+        busy =>
+          if session != null then
+            if busy then
+              session.idle = false
+              session.unlimited()
+            else
+              session.idle = true
+              // Nothing under way: the time a connection is kept for, or none of it if the server is stopping.
+              if shutdown.requested then session.alarm.moveTo(System.nanoTime())
+              else session.within(settings.idleTimeout)
+      )
+      connection.endOfOutput()
+    else serve1(new Http1(connection, settings.maxHead, seen), secure, handler, settings, shutdown, session, connection)
+
+  private def serve1[C^](
+      http: Http1^,
+      secure: Boolean,
+      handler: HttpHandlerOf[C]^{C},
+      settings: Settings,
+      shutdown: Shutdown,
+      session: (Session | Null)^,
+      connection: Connection^
+  )(using Async^): Unit =
     var more = true
     while more do
       more =

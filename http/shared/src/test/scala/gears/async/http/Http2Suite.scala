@@ -1,0 +1,219 @@
+package gears.async.http
+
+import gears.async.Async
+import gears.async.AsyncOperations
+import gears.async.Future
+import gears.async.io.Io
+import gears.async.io.IpAddress
+import gears.async.io.IpSocketAddress
+import gears.async.streams.ByteChunk
+import gears.async.streams.Scope
+import gears.async.streams.Shutdown
+import gears.async.streams.Stream
+import gears.async.streams.net.tcp
+import gears.async.tls.Tls
+import gears.async.tls.TlsContext
+import gears.async.tls.TlsFixtures
+
+import scala.concurrent.duration.*
+
+/** HTTP/2, between this module's client and its server, over TCP on the loopback: spoken at once where the connection
+  * is not secured, and agreed on where it is.
+  */
+class Http2Suite extends IoSuite:
+
+  private def handler(using AsyncOperations): HttpHandler = HttpHandler: request =>
+    request.target match
+      case "/hello"  => HttpResponse(200, Seq(Header("X-Scheme", request.scheme)), HttpBody.text("hello"))
+      case "/echo"   => HttpResponse(200, Nil, HttpBody.Bytes(Http1.all(request.body)))
+      case "/stream" => HttpResponse(200, Nil, HttpBody.Streamed(request.body.reads))
+      case "/length" => HttpResponse(200, Nil, HttpBody.text(Http1.all(request.body).length.toString))
+      case "/ticks"  =>
+        val line = ByteChunk.wrap("tick\n".getBytes("UTF-8"))
+        HttpResponse(200, Nil, HttpBody.Streamed(Stream.ticks(5.millis).map(_ => line)))
+      case "/slow" =>
+        summon[AsyncOperations].sleep(400)
+        HttpResponse(200, Nil, HttpBody.text("at last"))
+      case "/slower" =>
+        summon[AsyncOperations].sleep(250)
+        HttpResponse(200, Nil, HttpBody.text("at last"))
+      case "/nothing" => HttpResponse(204)
+      case _          => HttpResponse(404)
+
+  /** A server of `handler` for `body`, which is given where it is: secured with `context`, if there is one. */
+  private def serving[T](
+      context: TlsContext | Null = null,
+      settings: HttpServer.Settings = HttpServer.Settings(),
+      shutdown: Shutdown = Shutdown()
+  )(body: (String, Future[Unit]) => (Scope, Async.Spawn) ?=> T)(using Io[backend.Interface], Async.Spawn): T = Scope:
+    val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+    val tls = if context == null then null else Tls.server(context)
+    val serving = Future(HttpServer.serve(listener, handler, tls, settings, shutdown))
+    try body(s"localhost:${listener.address.asInstanceOf[IpSocketAddress].port}", serving)
+    finally serving.cancel()
+
+  private val direct = HttpClient.Settings(priorKnowledge = true)
+
+  private def text(client: HttpClient, request: HttpRequest[HttpBody])(using Async): String = Scope:
+    new String(Http1.all(client.send(request).body), "UTF-8")
+
+  test("requests at once go over one connection, each answered as it is ready") {
+    Io.run(using backend):
+      serving() { (authority, _) =>
+        def request(target: String, body: HttpBody = HttpBody.Empty) =
+          HttpRequest(if body == HttpBody.Empty then "GET" else "POST", "http", authority, target, Nil, body)
+        val client = HttpClient(TlsFixtures.trusting, settings = direct)
+        val hello = text(client, request("/hello"))
+        assertEquals(hello, "hello")
+        val echoed = text(client, request("/echo", HttpBody.text("a body")))
+        assertEquals(echoed, "a body")
+        val streamed = text(client, request("/stream", HttpBody.Streamed(Stream(ByteChunk.wrap("in pieces".getBytes)))))
+        assertEquals(streamed, "in pieces")
+        val statuses = Scope:
+          (client.send(request("/nowhere")).status, client.send(request("/nothing")).status)
+        assertEquals(statuses, (404, 204))
+        val head = Scope:
+          val response = client.send(request("/hello").copy(method = "HEAD"))
+          (response.status, response.header("x-scheme"), Http1.all(response.body).length)
+        assertEquals(head, (200, Some("http"), 0))
+        // Three that each take a while, and one that takes none, all begun at once: the one is not kept waiting, and
+        // the three take the time of one.
+        val began = System.nanoTime()
+        val slow = (1 to 3).map(_ => Future(text(client, request("/slow"))))
+        val quick = Future {
+          val answer = text(client, request("/hello"))
+          (answer, (System.nanoTime() - began).nanos)
+        }
+        val (answer, after) = quick.await
+        val all = slow.map(_.await)
+        val took = (System.nanoTime() - began).nanos
+        assertEquals(answer, "hello")
+        assertEquals(all, Seq.fill(3)("at last"))
+        assert(after < 300.millis, s"the quick one took $after")
+        assert(took < 1.second, s"the three took $took")
+        assertEquals(client.opened, 1, "connections opened")
+      }
+  }
+
+  test("bodies larger than there is room for at once go both ways, held to their readers") {
+    Io.run(using backend):
+      serving() { (authority, _) =>
+        val client = HttpClient(TlsFixtures.trusting, settings = direct)
+        val large = Array.tabulate[Byte](3 * 1024 * 1024 + 17)(i => (i * 31 + i / 1000).toByte)
+        val back = Scope:
+          val response =
+            // Taken whole before it is sent back: a client sends all of a request before it reads any of the answer,
+            // so that one sent back as it came would wait on a client that waits on it.
+            client.send(HttpRequest("POST", "http", authority, "/echo", Nil, HttpBody.Bytes(large)))
+          Http1.all(response.body)
+        assert(java.util.Arrays.equals(back, large), s"${back.length} bytes came back, of ${large.length}")
+        // In pieces, of no length said before.
+        val pieces = Stream(0.until(large.length, 70_000)*).map { at =>
+          ByteChunk.wrap(java.util.Arrays.copyOfRange(large, at, math.min(at + 70_000, large.length)))
+        }
+        val counted = text(client, HttpRequest("POST", "http", authority, "/length", Nil, HttpBody.Streamed(pieces)))
+        assertEquals(counted, large.length.toString)
+        assertEquals(client.opened, 1)
+      }
+  }
+
+  test("a body that is left is given up, and its connection goes on with the others") {
+    Io.run(using backend):
+      serving() { (authority, _) =>
+        val client = HttpClient(TlsFixtures.trusting, settings = direct)
+        def get(target: String) = HttpRequest("GET", "http", authority, target, Nil, HttpBody.Empty)
+        val some = Scope:
+          val body = client.send(get("/ticks")).body
+          new String(body.readOrNull().nn.toArray, "UTF-8").take(4)
+        assertEquals(some, "tick")
+        for _ <- 1 to 3 do
+          val hello = text(client, get("/hello"))
+          assertEquals(hello, "hello")
+        assertEquals(client.opened, 1)
+      }
+  }
+
+  test("a connection that is secured speaks HTTP/2 where both ends offer it, and HTTP/1.1 where one does not") {
+    Io.run(using backend):
+      def atOnce(context: TlsContext, settings: HttpClient.Settings): Int =
+        serving(context) { (authority, _) =>
+          val client = HttpClient(TlsFixtures.trusting, settings = settings)
+          def get(target: String) = HttpRequest("GET", "https", authority, target, Nil, HttpBody.Empty)
+          // Read to its end, so that the connection is one to use again whatever it speaks.
+          val scheme = Scope:
+            val response = client.send(get("/hello"))
+            Http1.all(response.body)
+            response.header("x-scheme")
+          assertEquals(scheme, Some("https"))
+          val slow = (1 to 3).map(_ => Future(text(client, get("/slow"))))
+          assertEquals(slow.map(_.await), Seq.fill(3)("at last"))
+          client.opened
+        }
+      val both = atOnce(TlsFixtures.localhost.protocols("h2", "http/1.1"), HttpClient.Settings())
+      assertEquals(both, 1, "connections where both ends speak HTTP/2")
+      val server = atOnce(TlsFixtures.localhost.protocols("h2", "http/1.1"), HttpClient.Settings(http2 = false))
+      assertEquals(server, 3, "connections where the client does not")
+      val neither = atOnce(TlsFixtures.localhost, HttpClient.Settings())
+      assertEquals(neither, 3, "connections where the server offers nothing")
+  }
+
+  test("a server that is asked to stop answers what it was asked, and takes no more") {
+    Io.run(using backend):
+      val shutdown = Shutdown()
+      serving(shutdown = shutdown) { (authority, served) =>
+        val client = HttpClient(TlsFixtures.trusting, settings = direct.copy(responseTimeout = 300.millis))
+        def get(target: String) = HttpRequest("GET", "http", authority, target, Nil, HttpBody.Empty)
+        val hello = text(client, get("/hello"))
+        assertEquals(hello, "hello")
+        val slow = Future(text(client, get("/hello").copy(target = "/slower")))
+        summon[AsyncOperations].sleep(100)
+        val began = System.nanoTime()
+        shutdown.request()
+        assertEquals(slow.await, "at last")
+        served.await
+        val took = (System.nanoTime() - began).nanos
+        assert(took < 2.seconds, s"the server took $took to stop")
+        // The connection was said to be one to leave: the next request is over another, which nobody answers, the
+        // listener being the test's to close.
+        val after = scala.util.Try(text(client, get("/hello")))
+        assert(after.isFailure, s"a request after the stop: $after")
+        assertEquals(client.opened, 2)
+      }
+  }
+
+  test("a response that does not come in time is given up, and the connection goes on with the others") {
+    Io.run(using backend):
+      serving() { (authority, _) =>
+        val client = HttpClient(TlsFixtures.trusting, settings = direct.copy(responseTimeout = 100.millis))
+        def get(target: String) = HttpRequest("GET", "http", authority, target, Nil, HttpBody.Empty)
+        val began = System.nanoTime()
+        val late = scala.util.Try(text(client, get("/slow")))
+        val took = (System.nanoTime() - began).nanos
+        assert(late.failed.toOption.exists(_.isInstanceOf[java.util.concurrent.TimeoutException]), s"it was $late")
+        assert(took >= 100.millis && took < 300.millis, s"it took $took")
+        // One that is in time, begun while another waits that will not be.
+        val slow = Future(scala.util.Try(text(client, get("/slow"))))
+        val hello = text(client, get("/hello"))
+        assertEquals(hello, "hello")
+        assert(slow.await.isFailure)
+        val again = text(client, get("/hello"))
+        assertEquals(again, "hello")
+        assertEquals(client.opened, 1)
+      }
+  }
+
+  test("a body longer than the server takes is refused, and the connection goes on") {
+    Io.run(using backend):
+      serving(settings = HttpServer.Settings(maxBody = 1000)) { (authority, _) =>
+        val client = HttpClient(TlsFixtures.trusting, settings = direct)
+        def post(target: String, body: HttpBody) = HttpRequest("POST", "http", authority, target, Nil, body)
+        val said = Scope(client.send(post("/length", HttpBody.Bytes(new Array[Byte](5000)))).status)
+        assertEquals(said, 413)
+        val pieces = Stream(ByteChunk.wrap(new Array[Byte](600)), ByteChunk.wrap(new Array[Byte](600)))
+        val unsaid = Scope(client.send(post("/length", HttpBody.Streamed(pieces))).status)
+        assertEquals(unsaid, 413)
+        val within = text(client, post("/length", HttpBody.Bytes(new Array[Byte](900))))
+        assertEquals(within, "900")
+        assertEquals(client.opened, 1)
+      }
+  }

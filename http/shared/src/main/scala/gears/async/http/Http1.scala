@@ -35,7 +35,7 @@ final case class ResponseHead(status: Int, headers: Seq[Header], version: String
   *
   * A head is of `maxHead` bytes at most, and one that is longer fails the read with an `HttpException`.
   */
-final class Http1(lent: Connection^, maxHead: Int = 64 * 1024):
+final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[Byte] = Array.emptyByteArray):
   import Http1.*
 
   // Trusted: this is the connection's (`Http1^{lent}`), as are the bodies it reads and writes, and uses it as its own
@@ -43,12 +43,13 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024):
   private val connection: Connection = unsafeAssumePure(lent)
 
   // What was read from the connection and not yet taken: between `from` and `until`.
-  private var held = new Array[Byte](8192)
+  // It begins with `already`, which was read from the connection before this was made of it.
+  private var held = java.util.Arrays.copyOf(already, math.max(already.length, 8192))
   private var from = 0
-  private var until = 0
+  private var until = already.length
   // The body being read, if one is, until it is at its end.
   private var reading: (Body^{this}) | Null = null
-  private var received = 0L
+  private var received = already.length.toLong
   private var ended = false
 
   /** How many bytes the connection has been read for, so far. */

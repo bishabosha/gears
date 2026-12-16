@@ -88,19 +88,29 @@ final class HttpClient private (
     val secure = HttpClient.secure(request)
     val (host, port) = HttpClient.hostAndPort(request.authority, if secure then 443 else 80)
     val key = (secure, host.toLowerCase, port)
-    val again = HttpClient.Repeatable(request.method) && (request.body match
+    // A body that is at hand can be sent again: of a request that changes nothing by being made twice, or of any that
+    // the server said it did not take, as one that speaks HTTP/2 can.
+    val replayable = request.body match
       case HttpBody.Empty | HttpBody.Bytes(_) => true
-      case _                                  => false)
-    try attempt(key, request, fresh = false, again)
-    catch case stale: HttpClient.Stale => attempt(key, request, fresh = true, again = false)
+      case _                                  => false
+    val again = HttpClient.Repeatable(request.method) && replayable
+    try attempt(key, request, fresh = false, again, replayable)
+    catch case stale: HttpClient.Stale => attempt(key, request, fresh = true, again = false, replayable = false)
 
-  private def attempt[C^](key: HttpClient.Key, request: HttpRequest[HttpBody^{C}], fresh: Boolean, again: Boolean)(using
+  private def attempt[C^](
+      key: HttpClient.Key,
+      request: HttpRequest[HttpBody^{C}],
+      fresh: Boolean,
+      again: Boolean,
+      replayable: Boolean
+  )(using
       s: Scope^,
       a: Async^
   ): HttpResponse[ByteSource^{s, this}] =
     // The head is the caller's to keep, and the body the scope's: they leave the attempt apart.
     var head: HttpResponse[Unit] | Null = null
-    val body: ByteSource^{s, this} = Scope.extend(attempted(key, request, fresh, again, answer => head = answer))
+    val body: ByteSource^{s, this} =
+      Scope.extend(attempted(key, request, fresh, again, replayable, answer => head = answer))
     head.nn.copy(body = body)
 
   private def attempted[C^](
@@ -108,45 +118,64 @@ final class HttpClient private (
       request: HttpRequest[HttpBody^{C}],
       fresh: Boolean,
       again: Boolean,
+      replayable: Boolean,
       told: HttpResponse[Unit] => Unit
   )(using s: Scope^, a: Async^): ByteSource^{s, this} =
     val lease = pool.lease(key, fresh)
-    val http = lease.value.http
-    val connection = lease.value.connection
-    var answered = false
-    var keepable = false
-    // Before the lease is given back: whether its connection is one to keep, and if not, whether to wait for it.
-    Scope.bracket(lease) { lease =>
-      val kept = lease.value
-      if answered && keepable && !kept.http.bodyUnread && !kept.http.connectionEnded then
-        kept.connection.readWithin(null)
-        lease.keep()
-      else if !answered || kept.http.bodyUnread then kept.connection.abandon()
-    }
     val asking =
       if !compressed || request.header("Accept-Encoding").nonEmpty then request
       else request.copy(headers = request.headers :+ Header("Accept-Encoding", "gzip, deflate"))
-    val before = http.bytesReceived
-    connection.readWithin(settings.responseTimeout)
-    val (response, kept) =
-      try HttpClient.exchange(http, asking, keep = settings.kept > 0)
-      catch
-        case e: IOException if lease.reused && again && http.bytesReceived == before => throw new HttpClient.Stale(e)
-    answered = true
-    keepable = kept
-    connection.readWithin(settings.bodyTimeout)
+    val http2 = lease.value.http2
+    var status = 0
+    var headers = Seq.empty[Header]
+    val body: ByteSource^{s, this} =
+      if http2 != null then
+        // A connection that carries many requests at once: kept for as long as it will take another.
+        Scope.bracket(lease)(lease => if lease.value.http2.nn.usable then lease.keep())
+        val answer = Scope.bracket {
+          try http2.exchange(asking)
+          catch case e: Http2Refused if replayable => throw new HttpClient.Stale(e)
+        }(answer => http2.done(answer))
+        status = answer.status
+        headers = answer.headers
+        answer.body
+      else
+        val http = lease.value.http.nn
+        val connection = lease.value.connection
+        var answered = false
+        var keepable = false
+        // Before the lease is given back: whether its connection is one to keep, and if not, whether to wait for it.
+        Scope.bracket(lease) { lease =>
+          val kept = lease.value
+          val http = kept.http.nn
+          if answered && keepable && !http.bodyUnread && !http.connectionEnded then
+            kept.connection.readWithin(null)
+            lease.keep()
+          else if !answered || http.bodyUnread then kept.connection.abandon()
+        }
+        val before = http.bytesReceived
+        connection.readWithin(settings.responseTimeout)
+        val (response, kept) =
+          try HttpClient.exchange(http, asking, keep = settings.kept > 0)
+          catch
+            case e: IOException if lease.reused && again && http.bytesReceived == before =>
+              throw new HttpClient.Stale(e)
+        answered = true
+        keepable = kept
+        connection.readWithin(settings.bodyTimeout)
+        status = response.status
+        headers = response.headers
+        response.body
     val coded =
       if asking eq request then None
-      else response.header("Content-Encoding").map(_.trim).filter(ContentEncoding.known)
+      else Http1.header(headers, "Content-Encoding").map(_.trim).filter(ContentEncoding.known)
     coded match
       case None =>
-        told(response.copy(body = ()))
-        response.body
+        told(HttpResponse(status, headers, ()))
+        body
       case Some(_) =>
-        told(
-          response.copy(headers = response.headers.filterNot(_.name.equalsIgnoreCase("Content-Encoding")), body = ())
-        )
-        Scope.bracket(ContentEncoding.decode(response.body))(_.close())
+        told(HttpResponse(status, headers.filterNot(_.name.equalsIgnoreCase("Content-Encoding")), ()))
+        Scope.bracket(ContentEncoding.decode(body))(_.close())
 
 object HttpClient:
 
@@ -162,12 +191,20 @@ object HttpClient:
     *   over a connection of its own
     * @param idleTimeout
     *   how long a connection waits to be used again before it is closed
+    * @param http2
+    *   whether a server is offered HTTP/2 as its connection is secured, and spoken to in it if it takes it: many
+    *   requests at once over one connection. The context's own protocols are then left out, for `h2` and `http/1.1`
+    * @param priorKnowledge
+    *   whether HTTP/2 is spoken over connections that are not secured, which is for servers known to speak it: there is
+    *   no asking
     */
   final case class Settings(
       responseTimeout: FiniteDuration | Null = 60.seconds,
       bodyTimeout: FiniteDuration | Null = null,
       kept: Int = 8,
-      idleTimeout: FiniteDuration = 30.seconds
+      idleTimeout: FiniteDuration = 30.seconds,
+      http2: Boolean = true,
+      priorKnowledge: Boolean = false
   )
 
   /** Where a connection is to: whether it is secured, the host, and the port. */
@@ -177,7 +214,7 @@ object HttpClient:
   private[http] final class Upgraded(val head: ResponseHead, val connection: Connection^)
 
   /** A connection as it is kept: with what was read from it and not yet taken. Whoever has the lease of it has it. */
-  private[http] final class Kept(val connection: Connection, val http: Http1)
+  private[http] final class Kept(val connection: Connection, val http: Http1 | Null, val http2: Http2 | Null)
 
   /** A request failed on a connection that had been kept, before any of its response came. */
   private final class Stale(cause: IOException) extends IOException(cause)
@@ -202,16 +239,26 @@ object HttpClient:
       io: Io[IpStreams & Resolving],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): HttpClient^{s} =
-    val tls = Tls.client(context)
+    // The connections of requests offer HTTP/2 where it is wanted. Those that are to be another protocol's, as a web
+    // socket's, are asked for over HTTP/1.1, which is all they offer.
+    val plain = Tls.client(if settings.http2 then context.protocols("http/1.1") else context)
+    val tls = if settings.http2 then Tls.client(context.protocols("h2", "http/1.1")) else plain
     val opened = AtomicInteger(0)
-    val pool = Pool[Key, Kept](settings.idleTimeout, settings.kept) { (secure, host, port) =>
-      val connection = if secure then tls.connect(host, port) else tcp.connect(host, port)
+    val pool = Pool[Key, Kept](settings.idleTimeout, settings.kept, shared = _.http2 != null) { (secure, host, port) =>
+      // Trusted, of each: the connection is of a scope of the pool's own, which lasts as long as any lease of it does.
+      val (kept: Connection, second) =
+        if secure then
+          val secured = tls.connect(host, port)
+          (unsafeAssumePure(secured), secured.protocol.contains("h2"))
+        else (unsafeAssumePure(tcp.connect(host, port)), settings.priorKnowledge)
       opened.incrementAndGet()
-      // Trusted: the connection is of a scope of the pool's own, which lasts as long as any lease of it does.
-      val kept: Connection = unsafeAssumePure(connection)
-      new Kept(kept, new Http1(kept))
+      if second then
+        val http2 = new Http2(kept, client = true, Array.emptyByteArray, 64 * 1024)
+        http2.within(settings.responseTimeout, settings.bodyTimeout)
+        new Kept(kept, null, http2)
+      else new Kept(kept, new Http1(kept), null)
     }
-    new HttpClient(tls, compressed, settings, pool, opened)
+    new HttpClient(plain, compressed, settings, pool, opened)
 
   /** The host and the port of `authority`: `fallback`, where it names none. An IPv6 address is in brackets. */
   private[http] def hostAndPort(authority: String, fallback: Int): (String, Int) =
