@@ -723,6 +723,33 @@ trait StreamServerContract extends ContractSuite {
     }
   }
 
+  test("a connection that is reset is closed with a reset, which its peer reads as a failure and not an end") {
+    running { io ?=>
+      def cut(client: Connection): Stream[Nothing] = Stream.evalSink(client.reset())
+      serving(io)(cut) { (address, _) =>
+        val client = connect(io, address)
+        // The client has sent nothing, and nothing of its own is unread: only the reset tells it.
+        assertEquals(next(io, client), "reset")
+        close(io, client)
+      }
+    }
+  }
+
+  test("a connection knows the address it is at, and its peer's") {
+    running { io ?=>
+      val seen = Future.Promise[(IpSocketAddress | UnixAddress, IpSocketAddress | UnixAddress)]()
+      def told(client: Connection): Stream[Nothing] =
+        Stream.evalSink(seen.complete(Success((client.localAddress, client.peerAddress))))
+      serving(io)(told) { (address, _) =>
+        val client = connect(io, address)
+        val (local, peer) = seen.asFuture.await
+        assertEquals(local, address)
+        assertEquals(peer, io.ops.localAddress(client))
+        close(io, client)
+      }
+    }
+  }
+
   test("a stream that has nothing for too long fails, and one that keeps having something does not") {
     running { io ?=>
       given Io[backend.Interface] = io
