@@ -235,6 +235,33 @@ line that leaks) and bare (at the handler): `incoming.request` kept as `HttpRequ
 `HttpRequest[ByteSource^]`, its body kept, the `Incoming` kept, a closure over the body kept, an answer of one
 request's body given for a later request; and the server keeping an answer beyond the request's scope.
 
+**`read` given the body itself.** Rather than bytes already read, what makes the `A` is given the body, and reads it
+with the `Async` it is written in (`handler-scope-spikes/request-capability/read-given-body`):
+
+```scala
+final class Incoming(val head: HttpRequest[Unit], source: ByteSource^):
+  def body: ByteSource^{this} = source
+  def read[A](make: ByteSource^{this} => A): HttpRequest[A] = head.copy(body = make(body))
+  def request: HttpRequest[ByteSource^{this}] = read(body => body)
+
+object Handler:
+  def of[C^, A](make: (a: Async^) ?->{C} (body: ByteSource^) ->{a, C} A)(
+      answer: (a: Async^) ?->{C} HttpRequest[A] ->{a, C} HttpResponse[HttpBody^{C}]
+  ): Handler[C] = (incoming: Incoming^) => answer(incoming.read(body => make(body)))
+
+def text(body: ByteSource^)(using Async^): String
+
+val request = incoming.read(text)                        // HttpRequest[String], of nothing
+Handler.of[C, String](text)(request => ...)              // and Handler.of(body => text(body))(...), nothing written
+```
+
+`read` does not ask that `A` be plain: what is made of the body is of the request (`read(body => body)` is `request`,
+an `HttpRequest[ByteSource^{incoming}]`), and is rejected where it is kept. `of` does ask it, since its body is any
+body: `Handler.of[C, ByteSource^{C}](body => body)` is rejected at `body => body`, written or inferred, kept or only
+answered with, as is a closure over the body, and a `make` that puts the body in a `var`. Within a handler, `read`
+whose function puts the body in a `var`, and `read`'s result (the body, or a closure over it) kept, are rejected at
+the line, with the handler's parameter written, and at the handler with it bare.
+
 Not tried against it: web sockets and upgrades, `ContentEncoding.handler`, and the HTTP/1 and HTTP/2 servers.
 
 ## As built
