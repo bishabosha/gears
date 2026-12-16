@@ -10,11 +10,16 @@ import gears.async.http.direct.GearsStreams
 import gears.async.http.tapirserver.TapirServer
 import gears.async.io.Io
 import gears.async.io.nio.NioBackend
+import gears.async.streams.ByteChunk
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.tls.TlsTestSupport
 
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.*
 import scala.util.Success
 
@@ -26,10 +31,12 @@ import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AsyncFunSuite
 import sttp.capabilities.WebSockets
 import sttp.monad.MonadError
+import sttp.tapir.*
 import sttp.tapir.server.ServerEndpoint
 import sttp.tapir.server.interceptor.CustomiseInterceptors
 import sttp.tapir.server.tests.*
 import sttp.tapir.tests.Port
+import sttp.tapir.tests.Test
 
 /** A server of tapir's suite: one `TapirServer`, in a program of its own (`Io.run`) on a thread of its own, since the
   * suite is not gears' and waits as cats-effect does.
@@ -90,8 +97,9 @@ class GearsTestServerInterpreter extends TestServerInterpreter[Direct, GearsStre
       route: TapirServer,
       gracefulShutdownTimeout: Option[FiniteDuration]
   ): Resource[IO, (Port, IO[Unit])] =
-    // A request whose client has gone is given up, as the suite asks: which this server does where it is told to.
-    val watching = HttpServer.Settings(stopWhenGone = true)
+    // A request whose client has gone is given up, and requests sent one after another are answered at once, as the
+    // suite asks: which this server does where it is told to.
+    val watching = HttpServer.Settings(stopWhenGone = true, pipelining = 16)
     val server = route.settings(gracefulShutdownTimeout.fold(watching)(grace => watching.copy(grace = grace)))
     Resource
       .make(IO.blocking { val running = new Running(server); running.port; running })(running =>
@@ -105,18 +113,6 @@ class GearsTestServerInterpreter extends TestServerInterpreter[Direct, GearsStre
 /** Tapir's suite for its servers, against `TapirServer`. Some of it alone, by a part of the tests' names:
   * `httpTapirServerTests/testOnly *GearsTapirServerTest -- -z "web socket"`.
   */
-object GearsTapirServerTest:
-
-  /** The tests that ask what this server does not do, by a part of their names: both are of how tapir's servers over
-    * Netty stop, which are the only ones of tapir's that these are run against. They ask that requests sent one after
-    * another over a connection, before the first is answered, are all being answered at once: here they are answered in
-    * turn, and the next is not begun by a server that is stopping.
-    */
-  val notServed: List[String] = List(
-    "Server completes in-flight pipelined requests, but doesn't handle new ones, during shutdown",
-    "Server completes a failed pipelined request, and the next one, during shutdown"
-  )
-
 class GearsTapirServerTest extends AsyncFunSuite with BeforeAndAfterAll:
   given MonadError[Direct] = DirectMonad
 
@@ -133,6 +129,102 @@ class GearsTapirServerTest extends AsyncFunSuite with BeforeAndAfterAll:
 
     val drain: GearsStreams.BinaryStream => Direct[Unit] = stream => stream.foreachDrop
 
+    // Tapir's `ServerCancellationTests` asks for cats-effect's `Async` of what the server's logic is in, and so is
+    // not run as it is: this is the first of its two, as tapir's own server that blocks has it. The second is of a
+    // client that goes having sent a part of a body that the logic does not read, which this server does not find
+    // out: it looks for a client's going once the body has been read (`HttpServer.Settings.stopWhenGone`).
+    def cancellation(create: CreateServerTest[Direct, Any, Unit, TapirServer]): Test =
+      val started = new CountDownLatch(1)
+      val interrupted = new CountDownLatch(1)
+      create.testServerLogic(
+        endpoint.get
+          .out(stringBody)
+          .serverLogicSuccess[Direct]: _ =>
+            DirectMonad.blocking:
+              started.countDown()
+              try
+                Thread.sleep(15000)
+                "done"
+              catch
+                case e: InterruptedException =>
+                  interrupted.countDown()
+                  throw e
+        ,
+        "client disconnecting interrupts the server logic"
+      ): (_, baseUri) =>
+        for
+          startedBeforeDisconnect <- rawSocket(baseUri.port.get).use: socket =>
+            sendRaw(socket, rawGet()) >> IO.blocking(started.await(10, TimeUnit.SECONDS))
+          wasInterrupted <- IO.blocking(interrupted.await(10, TimeUnit.SECONDS))
+        yield assert(
+          startedBeforeDisconnect && wasInterrupted,
+          s"started $startedBeforeDisconnect, stopped $wasInterrupted"
+        )
+
+    // What the suite does not ask of a client that goes: a body that the logic reads as it comes fails the read
+    // that finds it cut short, and a body that is written as it is made is made no more once it cannot be written.
+    // Neither is of what the server is told to look for: reading and writing find a client gone themselves.
+    def cutShort(create: CreateServerTest[Direct, GearsStreams, Unit, TapirServer]): List[Test] =
+      val reading = new CountDownLatch(1)
+      val failed = new CountDownLatch(1)
+      val made = new AtomicInteger(0)
+      List(
+        create.testServerLogic(
+          endpoint.post
+            .in(streamBinaryBody(GearsStreams)(CodecFormat.OctetStream()))
+            .out(stringBody)
+            .serverLogicSuccess[Direct]: stream =>
+              reading.countDown()
+              try
+                stream.foreachDrop
+                "read"
+              catch
+                case e: java.io.IOException =>
+                  failed.countDown()
+                  throw e
+          ,
+          "client disconnecting while its body is read fails the read"
+        ): (_, baseUri) =>
+          val begun = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\nhello"
+          for
+            wasReading <- rawSocket(baseUri.port.get).use: socket =>
+              sendRaw(socket, begun.getBytes(StandardCharsets.US_ASCII)) >>
+                IO.blocking(reading.await(10, TimeUnit.SECONDS))
+            wasFailed <- IO.blocking(failed.await(10, TimeUnit.SECONDS))
+          yield assert(wasReading && wasFailed, s"reading $wasReading, failed $wasFailed")
+        ,
+        create.testServerLogic(
+          endpoint.get
+            .out(streamBinaryBody(GearsStreams)(CodecFormat.OctetStream()))
+            .serverLogicSuccess[Direct]: _ =>
+              Stream
+                .ticks(20.millis)(using Running.operations.nn)
+                .map: _ =>
+                  made.incrementAndGet()
+                  ByteChunk.wrap(new Array[Byte](4096))
+          ,
+          "client disconnecting while its answer is written stops the answer being made"
+        ): (_, baseUri) =>
+          for
+            _ <- rawSocket(baseUri.port.get).use: socket =>
+              sendRaw(socket, rawGet()) >> IO.blocking {
+                // Until some of the body has come, past the answer's head.
+                val in = socket.getInputStream
+                val buffer = new Array[Byte](4096)
+                var came = 0
+                var last = 0
+                while came < 3 * 4096 && last >= 0 do
+                  last = in.read(buffer)
+                  if last > 0 then came += last
+              }
+            // Made no more, some time after: what was made before the server found out is not counted.
+            _ <- IO.sleep(1.second)
+            before <- IO(made.get())
+            _ <- IO.sleep(1.second)
+            after <- IO(made.get())
+          yield assert(before > 0 && after == before, s"made $before, and then $after")
+      )
+
     val tests =
       new AllServerTests(createServerTest, interpreter, backend).tests() ++
         new ServerGracefulShutdownTests(createServerTest).tests() ++
@@ -142,12 +234,13 @@ class GearsTapirServerTest extends AsyncFunSuite with BeforeAndAfterAll:
           Stream.ticks(100.millis)(using Running.operations.nn).map(_ => "tick")
         ) ++
         webSocketTests.unsupportedVersionTests() ++
-        new ServerIncompleteRequestBodyTests(createServerTest).tests()
+        new ServerIncompleteRequestBodyTests(createServerTest).tests() :+
+        cancellation(createServerTest) :++
+        cutShort(createServerTest)
 
     tests.foreach: t =>
       given Position = t.pos
-      if GearsTapirServerTest.notServed.exists(t.name.contains) then this.ignore(t.name)(t.f())
-      else this.test(t.name)(t.f())
+      this.test(t.name)(t.f())
 
   override protected def afterAll(): Unit =
     stopBackend.unsafeRunSync()
