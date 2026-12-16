@@ -279,6 +279,8 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
     def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = connection.localAddress
     def peerAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = connection.peerAddress
     def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = connection.readWithin(limit)
+    def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit =
+      connection.writeWithin(limit)
 
   /** Writes the head of a request. */
   def writeRequestHead(head: RequestHead)(using Async^): Unit =

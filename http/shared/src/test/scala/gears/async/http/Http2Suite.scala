@@ -257,23 +257,28 @@ class Http2Suite extends IoSuite:
       stream.toByte
     ) ++ payload
 
-  /** What a server at `port` makes of `frames`, sent at once by a client that says nothing else: how many pings it
-    * answered, and why it left, if it did. It is read until it has answered `pings`, or has left.
+  /** What a server has sent a client that only listens: the pings it answered, why it left, if it did, and the streams
+    * it gave up, with why.
     */
-  private def sent(port: Int, frames: Seq[Array[Byte]], pings: Int)(using
-      Io[backend.Interface],
-      Async
-  ): (Int, Option[Int]) = Scope:
+  private final case class Heard(answered: Int = 0, left: Option[Int] = None, resets: Seq[(Int, Int)] = Nil)
+
+  /** What a server at `port` makes of `frames`, sent at once by a client that says nothing else: it is read until what
+    * was heard is `enough`, or the connection ends.
+    */
+  private def heard(port: Int, frames: Seq[Array[Byte]], settings: Array[Byte] = Array.emptyByteArray)(
+      enough: Heard => Boolean
+  )(using Io[backend.Interface], Async): Heard = Scope:
     val connection = tcp.connect(IpSocketAddress(IpAddress.IPv4Loopback, port))
     val out = new java.io.ByteArrayOutputStream()
     out.write(Http2.Preface)
-    out.write(frame(4, 0, 0, Array.emptyByteArray))
+    out.write(frame(4, 0, 0, settings))
     frames.foreach(out.write)
     connection.write(ByteChunk.wrap(out.toByteArray))
     var held = Array.emptyByteArray
-    var answered = 0
-    var left = Option.empty[Int]
+    var all = Heard()
     var more = true
+    def int(at: Int): Int =
+      ((held(at) & 0xff) << 24) | ((held(at + 1) & 0xff) << 16) | ((held(at + 2) & 0xff) << 8) | (held(at + 3) & 0xff)
     while more do
       var parsing = true
       while parsing do
@@ -282,19 +287,24 @@ class Http2Suite extends IoSuite:
           val length = ((held(0) & 0xff) << 16) | ((held(1) & 0xff) << 8) | (held(2) & 0xff)
           if held.length < 9 + length then parsing = false
           else
-            if held(3) == 6 && (held(4) & 1) != 0 then answered += 1
-            if held(3) == 7 then
-              left = Some(
-                ((held(13) & 0xff) << 24) | ((held(14) & 0xff) << 16) | ((held(15) & 0xff) << 8) | (held(16) & 0xff)
-              )
+            if held(3) == 6 && (held(4) & 1) != 0 then all = all.copy(answered = all.answered + 1)
+            if held(3) == 7 then all = all.copy(left = Some(int(13)))
+            if held(3) == 3 then all = all.copy(resets = all.resets :+ (int(5), int(9)))
             held = held.drop(9 + length)
-      if answered == pings || left.nonEmpty then more = false
+      if enough(all) || all.left.nonEmpty then more = false
       else
         val chunk =
           try connection.readOrNull()
           catch case _: java.io.IOException => null
         if chunk == null then more = false else held = held ++ chunk.toArray
-    (answered, left)
+    all
+
+  private def sent(port: Int, frames: Seq[Array[Byte]], pings: Int)(using
+      Io[backend.Interface],
+      Async
+  ): (Int, Option[Int]) =
+    val all = heard(port, frames)(_.answered == pings)
+    (all.answered, all.left)
 
   private def ping = frame(6, 0, 0, new Array[Byte](8))
 
@@ -364,6 +374,35 @@ class Http2Suite extends IoSuite:
         assertEquals(ended.get(), started.get(), "those begun, of requests that were given up, are all stopped")
         assert(most.get() <= 100, s"${most.get()} were answered at once")
         serving.cancel()
+  }
+
+  test("a client that makes no room for more of a response has that request given up, and the connection goes on") {
+    Io.run(using backend):
+      serving(settings = HttpServer.Settings(writeTimeout = 200.millis)) { (authority, _) =>
+        val port = authority.substring(authority.indexOf(':') + 1).toInt
+        val encoder = new Hpack.Encoder
+        val asked = frame(
+          1,
+          0x5,
+          1,
+          encoder.encode(
+            Seq(
+              Header(":method", "GET"),
+              Header(":scheme", "http"),
+              Header(":authority", authority),
+              Header(":path", "/ticks")
+            )
+          )
+        )
+        // Room for ten bytes of each stream, and never more: the stream is given up, and the server does not leave.
+        val little = Array[Byte](0, 4, 0, 0, 0, 10)
+        val began = System.nanoTime()
+        val all = heard(port, Seq(asked), little)(_.resets.nonEmpty)
+        val took = (System.nanoTime() - began).nanos
+        assertEquals(all.resets.map(_(0)), Seq(1), s"$all")
+        assertEquals(all.left, None)
+        assert(took >= 150.millis && took < 5.seconds, s"given up after $took")
+      }
   }
 
   test("a server that is asked to stop answers what it was asked, and takes no more") {

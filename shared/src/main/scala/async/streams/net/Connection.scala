@@ -61,6 +61,17 @@ trait Connection extends ByteSource with ByteSink:
     */
   def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit
 
+  /** Gives the connection `limit` to take something of what is being written, each time it is offered some, or no
+    * limit, with `null`, which is how a connection begins: for a peer that has stopped reading, which is otherwise
+    * waited on for as long as it likes. It is not a time for the whole of a write, which may be as long as the peer
+    * goes on taking it.
+    *
+    * A write that the connection takes nothing of in that time fails with a `TimeoutException`. Unlike a read, part of
+    * it may have gone: the connection is no longer one to write to, and is reset when it is closed, so that the peer
+    * does not read what it has as the whole.
+    */
+  def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit
+
 object Connection:
 
   /** A connection over the socket `open` opens, closed gracefully when the scope ends, reading into and writing from
@@ -99,9 +110,20 @@ object Connection:
     val writer = ByteSink.writing(sock, wbuf)
     new Connection {
       def readOrNull()(using Async^): Chunk[Byte] | Null = reader.readOrNull()
-      def write(bytes: Chunk[Byte])(using Async^): Unit = writer.write(bytes)
+      def write(bytes: Chunk[Byte])(using Async^): Unit =
+        try writer.write(bytes)
+        catch
+          case e: java.util.concurrent.TimeoutException =>
+            leaving(2)
+            throw e
       override private[async] def readBuffer(f: ByteBuffer^ => Unit)(using Async^): Boolean = reader.readBuffer(f)
-      override private[async] def writeBuffer(src: ByteBuffer^)(using Async^): Unit = writer.writeBuffer(src)
+      override private[async] def writeBuffer(src: ByteBuffer^)(using Async^): Unit =
+        try writer.writeBuffer(src)
+        catch
+          case e: java.util.concurrent.TimeoutException =>
+            leaving(2)
+            throw e
+      def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = writer.within(limit)
       def endOfOutput()(using Async^): Unit = writer.once(io.perform(io.ops.shutdownOutput(sock)))
       def abandon(): Unit = leaving(1)
       def reset(): Unit = leaving(2)

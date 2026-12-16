@@ -164,6 +164,68 @@ class HttpConnectionSuite extends IoSuite:
       }
   }
 
+  private val piece = ByteChunk.wrap(Array.fill[Byte](64 * 1024)('a'))
+
+  /** What `connection` has to its end, counted, and whether that was an end or a failure. */
+  private def drained(connection: gears.async.streams.net.Connection)(using Async): (Long, String) =
+    var read = 0L
+    try
+      var chunk = connection.readOrNull()
+      while chunk != null do
+        read += chunk.size
+        chunk = connection.readOrNull()
+      (read, "end")
+    catch case _: IOException => (read, "reset")
+
+  test("a connection that takes nothing of a write in time fails the write, and is reset") {
+    Io.run(using backend):
+      Scope:
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        val failed = Future.Promise[(Long, Throwable)]()
+        val writing = Future:
+          Scope:
+            val connection = listener.accept()
+            connection.writeWithin(200.millis)
+            var written = 0L
+            try
+              while written < 1024L * 1024 * 1024 do
+                connection.write(piece)
+                written += piece.size
+              failed.complete(scala.util.Success((written, new IllegalStateException("all of it was taken"))))
+            catch case e: Throwable => failed.complete(scala.util.Success((written, e)))
+        val client = tcp.connect(listener.address.asInstanceOf[IpSocketAddress])
+        val began = System.nanoTime()
+        val (written, how) = failed.asFuture.await
+        val took = (System.nanoTime() - began).nanos
+        assert(how.isInstanceOf[TimeoutException], s"after $written bytes: $how")
+        assert(took >= 150.millis && took < 5.seconds, s"given up after $took")
+        writing.awaitResult
+        val (read, ending) = drained(client)
+        assertEquals(ending, "reset", s"after $read bytes of $written")
+  }
+
+  test("a client that stops reading a response is given up on, and its connection reset") {
+    Io.run(using backend):
+      Scope:
+        val ended = Future.Promise[scala.util.Try[Unit]]()
+        val large: HttpHandler = HttpHandler: request =>
+          val body = HttpBody.Streamed(Stream((1 to 16 * 1024)*).map(_ => piece))
+          HttpResponse(200, Nil, HttpBody.Listened(body, result => ended.complete(scala.util.Success(result))))
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        val settings = HttpServer.Settings(writeTimeout = 200.millis)
+        val serving = Future(HttpServer.serve(listener, large, settings = settings))
+        val client = tcp.connect(listener.address.asInstanceOf[IpSocketAddress])
+        client.write(ByteChunk.wrap("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes("UTF-8")))
+        val began = System.nanoTime()
+        val result = ended.asFuture.await
+        val took = (System.nanoTime() - began).nanos
+        assert(result.failed.toOption.exists(_.isInstanceOf[TimeoutException]), s"the response: $result")
+        assert(took < 5.seconds, s"given up after $took")
+        val (read, ending) = drained(client)
+        assertEquals(ending, "reset", s"after $read bytes")
+        serving.cancel()
+  }
+
   test("a response that fails when part of it is sent has its connection reset, and is not read as one that ended") {
     Io.run(using backend):
       serving() { address =>

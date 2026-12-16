@@ -212,6 +212,10 @@ object HttpClient:
     *   secured, what is left of that for each wait on the server while it is. What is not made in time fails the
     *   request, with an `IOException` where no address answered, and a `TimeoutException` where one did and then said
     *   nothing
+    * @param writeTimeout
+    *   how long a server has to take something of a request, each time it is sent some: one that takes nothing in that
+    *   time fails the request with a `TimeoutException`, and its connection is reset. With `null`, which is the
+    *   default, a server that stops reading is waited on
     */
   final case class Settings(
       responseTimeout: FiniteDuration | Null = 60.seconds,
@@ -222,7 +226,8 @@ object HttpClient:
       priorKnowledge: Boolean = false,
       socket: SocketOptions = SocketOptions.default,
       keepAlive: FiniteDuration | Null = null,
-      connectTimeout: FiniteDuration = 30.seconds
+      connectTimeout: FiniteDuration = 30.seconds,
+      writeTimeout: FiniteDuration | Null = null
   )
 
   /** Where a connection is to: whether it is secured, the host, and the port. */
@@ -277,10 +282,12 @@ object HttpClient:
         else
           (unsafeAssumePure(tcp.connect(host, port, settings.socket, settings.connectTimeout)), settings.priorKnowledge)
       opened.incrementAndGet()
+      kept.writeWithin(settings.writeTimeout)
       if second then
         val http2 = new Http2(kept, client = true, Array.emptyByteArray, 64 * 1024)
         http2.within(settings.responseTimeout, settings.bodyTimeout)
         http2.pinging(settings.keepAlive)
+        http2.sendingWithin(settings.writeTimeout)
         new Kept(kept, null, http2)
       else new Kept(kept, new Http1(kept), null)
     }
