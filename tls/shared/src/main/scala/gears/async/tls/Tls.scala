@@ -79,9 +79,9 @@ trait TlsClient:
   )(using s: Scope^, a: Async^): SecureConnection^{s, this} =
     Scope.extend(secure(tcp.connect(host, port), host))
 
-  /** A connection as `connect(host, port)` makes it, whose socket opens with `options`, and which has `timeout` to
-    * connect in, and then what is left of it for each wait on the server as it is secured: a server that takes the
-    * connection and says nothing fails it then, with a `TimeoutException`, and it is closed.
+  /** A connection as `connect(host, port)` makes it, whose socket opens with `options`, and which has `timeout` to be
+    * made in, connected and secured: a server that takes the connection and then says nothing, or too little at a time,
+    * fails it then, with a `TimeoutException`, and it is closed.
     */
   final def connect(
       host: String,
@@ -95,8 +95,7 @@ trait TlsClient:
     Scope.extend:
       val began = System.nanoTime()
       val plain = tcp.connect(host, port, options, timeout)
-      val left = math.max(timeout.toNanos - (System.nanoTime() - began), 1000000L)
-      plain.readWithin(scala.concurrent.duration.FiniteDuration(left, java.util.concurrent.TimeUnit.NANOSECONDS))
+      plain.readUntil(began + timeout.toNanos)
       val secured = secure(plain, host)
       plain.readWithin(null)
       secured
