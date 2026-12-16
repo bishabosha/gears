@@ -2,7 +2,6 @@ package gears.async.io
 package node
 
 import gears.async.Async
-import gears.async.CompletionGroup
 import gears.async.Future
 import gears.async.js.UnsafeJsAsyncFromSync
 
@@ -30,18 +29,9 @@ object NodeBackend extends Backend {
     val run = new NodeRun
     // By the time this returns the program's futures have been cancelled and have ended, so nothing of its own is
     // under way on what it left open.
-    // The program is a future of a group of its own, which is cancelled if the process is told to end while it runs
-    // (`Termination`): it then unwinds as it does when it fails.
-    val group = CompletionGroup()
-    val running = Termination.begun(() => group.cancel())
-    try
-      Async.fromSync(using UnsafeJsAsyncFromSync) {
-        Async.withNewCompletionGroup(group)(Future(program(using run)).awaitResult).get
-      }
-    finally {
-      run.end()
-      Termination.ended(running) // which does not return where the process is ending
-    }
+    // As a future, so that the program's awaits can be cancelled (see `Backend.run`).
+    try Async.fromSync(using UnsafeJsAsyncFromSync)(Future(program(using run)).awaitResult).get
+    finally run.end()
   }
 
   /** Launches `program` inside `js.async` from a non-suspending context and returns a `js.Promise` resolving with its

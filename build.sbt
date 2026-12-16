@@ -205,7 +205,9 @@ lazy val ioReferenceDemos =
       publish / skip := true,
       scalacOptions += "-release:21",
       Compile / mainClass := Some("referencedemos.ReferenceDemos"),
-      run / fork := true
+      run / fork := true,
+      testFrameworks += MUnitFramework,
+      Test / fork := true
     )
     .dependsOn(ioReference, ioTestkit.jvm)
 
@@ -286,15 +288,20 @@ lazy val ioPollerDemos =
   crossProject(JSPlatform, JVMPlatform, NativePlatform)
     .crossType(CrossType.Full)
     .in(file("io-poller/demos"))
-    .settings(publish / skip := true)
+    .settings(publish / skip := true, testFrameworks += MUnitFramework)
     .jsSettings(jsWasmSettings)
     .jsSettings(
       scalaJSUseMainModuleInitializer := true,
-      Compile / mainClass := Some("nodedemos.NodeDemos")
+      Compile / mainClass := Some("nodedemos.NodeDemos"),
+      linkedDemos(Def.task {
+        val linked = (Compile / fastLinkJS).value
+        (Compile / fastLinkJS / scalaJSLinkerOutputDirectory).value / "main.js"
+      })
     )
     .jvmSettings(
       scalacOptions += "-release:21",
       run / fork := true,
+      Test / fork := true,
       Compile / mainClass := Some("niodemos.NioDemos"),
       // For `--backend nio-pool`.
       run / javaOptions += "--add-opens=java.base/java.lang=ALL-UNNAMED"
@@ -302,7 +309,8 @@ lazy val ioPollerDemos =
     .nativeSettings(
       scalacOptions += "-release:21",
       run / fork := true,
-      Compile / mainClass := Some("eventpollingdemos.EventPollingDemos")
+      Compile / mainClass := Some("eventpollingdemos.EventPollingDemos"),
+      linkedDemos(Def.task(fileConverter.value.toPath((Compile / nativeLink).value).toFile))
     )
     .dependsOn(ioPoller, ioTestkit)
 
@@ -607,6 +615,17 @@ lazy val tlsChat =
     .nativeSettings(scalacOptions += "-release:21", tlsNativeLinking)
     // The tests' certificate and buffers are what the program uses, and a backend of each platform's.
     .dependsOn(tls % "compile->test", ioPoller, ioTestkit)
+
+// Generates `LinkedDemos.path`, the linked demo application's location, for its tests to run it as a separate process
+// (`TerminationContract`).
+def linkedDemos(linked: Def.Initialize[Task[File]]) =
+  Test / sourceGenerators += Def.task {
+    val pack = (Compile / mainClass).value.get.split('.').init.mkString(".")
+    val out = (Test / sourceManaged).value / "LinkedDemos.scala"
+    val path = linked.value.getAbsolutePath.replace("\\", "\\\\")
+    IO.write(out, s"package $pack\n\nobject LinkedDemos {\n  val path = \"$path\"\n}\n")
+    Seq(out)
+  }.taskValue
 
 // The bench: scenarios over every capability (`io-bench/shared`), run over this branch's backends, the JVM's
 // (`ioCapBenchJVM/run`) and the native one (`ioCapBenchNative/nativeLink`), and by `io-bench/compare` over another branch's too.
