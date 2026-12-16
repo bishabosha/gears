@@ -37,6 +37,8 @@ trait TlsTestSupport:
       written += bytes.size
       if bytes.nonEmpty then out.sendImmediately(bytes)
     def endOfOutput()(using Async): Unit = out.sendImmediately(Chunk.empty)
+    def abandon(): Unit = ()
+    def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = ()
 
   /** The two ends of a connection in memory. */
   protected def pair(): (MemoryConnection, MemoryConnection) =
