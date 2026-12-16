@@ -45,6 +45,12 @@ trait SecureConnection extends Connection:
   /** The cipher suite it uses, as the library names it. */
   def cipher: String
 
+  /** The peer's own certificate, as it is encoded (DER), if it gave one: a server's, to a client, and to a server a
+    * client's, which gives one only where the server asks (`TlsContext.requiringClientCertificate`). It has been
+    * checked, as the connection was secured, against what this end trusts.
+    */
+  def peerCertificate: Option[Array[Byte]]
+
 /** What an application secures its outgoing connections with: its settings, read once and shared by them all. */
 trait TlsClient:
 
@@ -72,6 +78,27 @@ trait TlsClient:
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): SecureConnection^{s, this} =
     Scope.extend(secure(tcp.connect(host, port), host))
+
+  /** A connection as `connect(host, port)` makes it, whose socket opens with `options`, and which has `timeout` to be
+    * made in, connected and secured: a server that takes the connection and then says nothing, or too little at a time,
+    * fails it then, with a `TimeoutException`, and it is closed.
+    */
+  final def connect(
+      host: String,
+      port: Int,
+      options: gears.async.io.SocketOptions,
+      timeout: scala.concurrent.duration.FiniteDuration = gears.async.streams.net.StreamClient.ConnectTimeout
+  )(using
+      io: Io[IpStreams & Resolving],
+      support: StreamApp.IoSupport
+  )(using s: Scope^, a: Async^): SecureConnection^{s, this} =
+    Scope.extend:
+      val began = System.nanoTime()
+      val plain = tcp.connect(host, port, options, timeout)
+      plain.readUntil(began + timeout.toNanos)
+      val secured = secure(plain, host)
+      plain.readWithin(null)
+      secured
 
 /** What an application secures the connections it accepts with. */
 trait TlsServer:

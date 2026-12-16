@@ -37,6 +37,13 @@ trait TlsTestSupport:
       written += bytes.size
       if bytes.nonEmpty then out.sendImmediately(bytes)
     def endOfOutput()(using Async): Unit = out.sendImmediately(Chunk.empty)
+    def abandon(): Unit = ()
+    def reset(): Unit = ()
+    def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = gears.async.io.UnixAddress("")
+    def peerAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = gears.async.io.UnixAddress("")
+    def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = ()
+    def readUntil(nanoTime: Long): Unit = ()
+    def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = ()
 
   /** The two ends of a connection in memory. */
   protected def pair(): (MemoryConnection, MemoryConnection) =
