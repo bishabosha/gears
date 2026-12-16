@@ -1,10 +1,15 @@
 package gears.async.http.sttpclient
 
 import gears.async.Async
+import gears.async.BufferedChannel
+import gears.async.Future
 import gears.async.http.Http1
 import gears.async.http.HttpBody
 import gears.async.http.HttpClient
+import gears.async.http.HttpException
 import gears.async.http.HttpRequest
+import gears.async.http.WebSocket
+import gears.async.http.WebSocketMessage
 import gears.async.http.direct.Direct
 import gears.async.http.direct.DirectMonad
 import gears.async.http.direct.GearsStreams
@@ -21,6 +26,7 @@ import gears.async.tls.TlsContext
 import java.nio.charset.Charset
 
 import sttp.capabilities.Effect
+import sttp.capabilities.WebSockets
 import sttp.client4.*
 import sttp.client4.internal.BodyFromResponseAs
 import sttp.client4.internal.SttpFile
@@ -28,9 +34,12 @@ import sttp.client4.wrappers.FollowRedirectsBackend
 import sttp.client4.ws.GotAWebSocketException
 import sttp.client4.ws.NotAWebSocketException
 import sttp.model.Header
+import sttp.model.Headers
 import sttp.model.ResponseMetadata
 import sttp.model.StatusCode
 import sttp.monad.MonadError
+import sttp.ws.WebSocketClosed
+import sttp.ws.WebSocketFrame
 
 /** A backend of sttp's client over an `HttpClient`: a request's `send` is of the effect `Direct`, and a body that is
   * streamed is one of gears' streams (`GearsStreams`).
@@ -43,24 +52,69 @@ import sttp.monad.MonadError
   * accepts compressed is left out, and left to the client under it, which asks for the response compressed and gives
   * its body as it was before (`HttpClient.send`). Bodies of files and of several parts are not sent yet, nor is a
   * response's stream handed out to be read after `send` has returned (`asStreamUnsafe`).
+  *
+  * A request for a web socket (`asWebSocket`, `asWebSocketStream`) is opened with `WebSocket.connect`, and is the
+  * socket's for as long as what was given to use it runs: over HTTP/1.1, or as a stream of a connection that speaks
+  * HTTP/2. Messages come and go whole, pings are answered and pongs passed over by the socket itself, and a socket is
+  * not handed out to be used after `send` has returned (`asWebSocketUnsafe`). Of an answer that is not a socket there
+  * is its status, and nothing of its headers or its body.
   */
-final class GearsBackend private (client: HttpClient) extends StreamBackend[Direct, GearsStreams]:
+final class GearsBackend private (client: HttpClient) extends WebSocketStreamBackend[Direct, GearsStreams]:
 
   def monad: MonadError[Direct] = DirectMonad
 
   def close(): Direct[Unit] = ()
 
-  def send[T](request: GenericRequest[T, GearsStreams & Effect[Direct]]): Direct[Response[T]] =
+  def send[T](request: GenericRequest[T, GearsStreams & WebSockets & Effect[Direct]]): Direct[Response[T]] =
     val uri = request.uri
     val host = uri.host.getOrElse(throw new IllegalArgumentException(s"A request is sent to a host: `$uri` has none"))
     val named = if host.contains(':') then s"[$host]" else host
     val path = uri.pathToString
     val query = uri.queryToString
+    val authority = uri.port.fold(named)(port => s"$named:$port")
+    val target = (if path.isEmpty then "/" else path) + (if query.isEmpty then "" else "?" + query)
+    if request.isWebSocket then socket(request, s"${uri.scheme.getOrElse("ws")}://$authority$target")
+    else exchange(request, uri.scheme.getOrElse("http"), authority, target)
+
+  /** Opens the web socket `request` asks for, at `url`, and has what the request reads its response as use it. */
+  private def socket[T](request: GenericRequest[T, ?], url: String): Direct[Response[T]] =
+    // The protocols asked for are the socket's to ask for, and to hold the answer to.
+    val protocols = request.headers
+      .filter(_.name.equalsIgnoreCase("Sec-WebSocket-Protocol"))
+      .flatMap(_.value.split(',').map(_.trim))
+      .filter(_.nonEmpty)
+    val headers = request.headers
+      .filterNot(h => h.name.equalsIgnoreCase("Accept-Encoding") || h.name.equalsIgnoreCase("Sec-WebSocket-Protocol"))
+      .map(header => gears.async.http.Header(header.name, header.value))
+    Scope {
+      val opened: WebSocket | Int =
+        try WebSocket.connect(client, url, protocols, headers)
+        catch case refused: HttpException => refused.status
+      opened match
+        case opened: WebSocket =>
+          val status = GearsBackend.Opened
+          val said = opened.protocol.map(Header("Sec-WebSocket-Protocol", _)).toList
+          val read = GearsBackend.Bodies(request.response, ResponseMetadata(status, "", said), Right(opened))
+          Response(read, status, "", said, Nil, request.onlyMetadata)
+        case refused: Int =>
+          // Not a socket: what the request makes of an answer that is none, which is given as its status alone.
+          val status = StatusCode(refused)
+          val nothing = Http1.bytes(Array.emptyByteArray)
+          val read = GearsBackend.Bodies(request.response, ResponseMetadata(status, "", Nil), Left(nothing))
+          Response(read, status, "", Nil, Nil, request.onlyMetadata)
+    }
+
+  private def exchange[T](
+      request: GenericRequest[T, ?],
+      scheme: String,
+      authority: String,
+      target: String
+  ): Direct[Response[T]] =
     val sent = HttpRequest(
       request.method.method,
-      uri.scheme.getOrElse("http"),
-      uri.port.fold(named)(port => s"$named:$port"),
-      (if path.isEmpty then "/" else path) + (if query.isEmpty then "" else "?" + query),
+      scheme,
+      authority,
+      target,
       request.headers
         .filterNot(_.name.equalsIgnoreCase("Accept-Encoding"))
         .map(header => gears.async.http.Header(header.name, header.value)),
@@ -77,7 +131,8 @@ final class GearsBackend private (client: HttpClient) extends StreamBackend[Dire
 object GearsBackend:
 
   /** A backend over `client`, which follows redirects as sttp's backends do. */
-  def apply(client: HttpClient): StreamBackend[Direct, GearsStreams] = FollowRedirectsBackend(new GearsBackend(client))
+  def apply(client: HttpClient): WebSocketStreamBackend[Direct, GearsStreams] =
+    FollowRedirectsBackend(new GearsBackend(client))
 
   /** A backend over a client of its own, whose secured connections are set up with `context`, by default the platform's
     * own: for as long as the scope it is made in.
@@ -85,8 +140,22 @@ object GearsBackend:
   def apply(context: TlsContext = TlsContext.system)(using
       io: Io[IpStreams & Resolving],
       support: StreamApp.IoSupport
-  )(using Scope, Async): StreamBackend[Direct, GearsStreams] =
+  )(using Scope, Async): WebSocketStreamBackend[Direct, GearsStreams] =
     apply(HttpClient(context))
+
+  /** The status sttp takes an answer that is a web socket to have, which is not the same on every platform: 101, and on
+    * JavaScript 200, where sttp's own backend is not told of 101. It is asked of sttp, by what `asWebSocket` reads as a
+    * socket.
+    */
+  private val Opened: StatusCode =
+    def conditions(read: GenericResponseAs[?, ?]): List[ConditionalResponseAs[?]] = read match
+      case read: ResponseAsFromMetadata[?, ?] => read.conditions
+      case MappedResponseAs(raw, _, _)        => conditions(raw)
+      case _                                  => Nil
+    val asked = conditions(sttp.client4.ws.async.asWebSocket[Direct, Unit](_ => ()).delegate)
+    List(StatusCode.SwitchingProtocols, StatusCode.Ok)
+      .find(status => asked.exists(_.condition(ResponseMetadata(status, "", Nil))))
+      .getOrElse(StatusCode.SwitchingProtocols)
 
   private def notYet(what: String): Nothing =
     throw new UnsupportedOperationException(s"$what is not sent or read by this backend yet")
@@ -106,7 +175,75 @@ object GearsBackend:
     case _: FileBody         => notYet("A body that is a file")
     case _: MultipartBody[?] => notYet("A body of several parts")
 
-  private object Bodies extends BodyFromResponseAs[Direct, ByteSource, Unit, Stream[Chunk[Byte]]](using DirectMonad):
+  /** A web socket of gears' as sttp's: a message is a frame that is the whole of it, and the closing is a frame too,
+    * the last there is to receive. What sttp would send in pieces is not sent.
+    */
+  private final class Socket(socket: WebSocket, val upgradeHeaders: Headers) extends sttp.ws.WebSocket[Direct]:
+    private var ended: Option[WebSocketFrame.Close] = None // what the other end closed with, once it was received
+    private var closed = false // from this end
+
+    def monad: MonadError[Direct] = DirectMonad
+
+    def receive(): Direct[WebSocketFrame] =
+      if ended.nonEmpty then throw WebSocketClosed(ended)
+      socket.receive() match
+        case null =>
+          val (code, reason) = socket.closedWith.getOrElse((1005, ""))
+          val close = WebSocketFrame.Close(code, reason)
+          ended = Some(close)
+          close
+        case WebSocketMessage.Text(text)    => WebSocketFrame.Text(text, true, None)
+        case WebSocketMessage.Binary(bytes) => WebSocketFrame.Binary(bytes, true, None)
+
+    def send(frame: WebSocketFrame, isContinuation: Boolean = false): Direct[Unit] =
+      if isContinuation then notYet("A message in pieces")
+      if closed || ended.nonEmpty then throw WebSocketClosed(ended)
+      frame match
+        case WebSocketFrame.Text(text, last, _) =>
+          if !last then notYet("A message in pieces")
+          socket.sendText(text)
+        case WebSocketFrame.Binary(bytes, last, _) =>
+          if !last then notYet("A message in pieces")
+          socket.sendBinary(bytes)
+        case WebSocketFrame.Close(code, reason) =>
+          closed = true
+          socket.close(code, reason)
+        case WebSocketFrame.Ping(payload) => socket.ping(payload)
+        case _: WebSocketFrame.Pong       => () // a ping is answered by the socket itself, as it is read
+
+    def isOpen(): Direct[Boolean] = !closed && ended.isEmpty && socket.closedWith.isEmpty
+
+  /** Runs `socket` through `pipe`: what is received to what is sent. The socket is read by a future of its own, a
+    * message ahead of the pipe at most, so that its closing is seen whatever the pipe reads: the pipe is then stopped.
+    */
+  private def piped(
+      socket: WebSocket,
+      pipe: Stream[WebSocketFrame.Data[?]] => Stream[WebSocketFrame]
+  )(using Async): Unit =
+    val received = BufferedChannel[WebSocketFrame.Data[?] | Stream.End.type](1)
+    Async.group:
+      val reading = Future:
+        var open = true
+        while open do
+          socket.receive() match
+            case null                           => open = false
+            case WebSocketMessage.Text(text)    => received.send(WebSocketFrame.Text(text, true, None))
+            case WebSocketMessage.Binary(bytes) => received.send(WebSocketFrame.Binary(bytes, true, None))
+        received.send(Stream.End)
+      val sending = Future:
+        pipe(Stream.fromChannel[WebSocketFrame.Data[?]](received)).evalSink {
+          case WebSocketFrame.Text(text, _, _)    => socket.sendText(text)
+          case WebSocketFrame.Binary(bytes, _, _) => socket.sendBinary(bytes)
+          case WebSocketFrame.Close(code, reason) => socket.close(code, reason)
+          case WebSocketFrame.Ping(payload)       => socket.ping(payload)
+          case _: WebSocketFrame.Pong             => ()
+        }.foreachDrop
+      Async.either(reading, sending).awaitResult match
+        case Left(read)  => read.get
+        case Right(sent) => sent.get
+
+  private object Bodies
+      extends BodyFromResponseAs[Direct, ByteSource, WebSocket, Stream[Chunk[Byte]]](using DirectMonad):
     protected def withReplayableBody(
         response: ByteSource,
         replayableBody: Either[Array[Byte], SttpFile]
@@ -124,7 +261,16 @@ object GearsBackend:
     protected def handleWS[T](
         responseAs: GenericWebSocketResponseAs[T, ?],
         meta: ResponseMetadata,
-        ws: Unit
-    ): Direct[T] = notYet("A web socket")
+        ws: WebSocket
+    ): Direct[T] =
+      responseAs match
+        case ResponseAsWebSocket(use) =>
+          val run = use.asInstanceOf[(sttp.ws.WebSocket[Direct], ResponseMetadata) => Direct[T]]
+          run(new Socket(ws, Headers(meta.headers)), meta)
+        case ResponseAsWebSocketStream(_, pipe) =>
+          piped(ws, pipe.asInstanceOf[Stream[WebSocketFrame.Data[?]] => Stream[WebSocketFrame]]).asInstanceOf[T]
+        case _: ResponseAsWebSocketUnsafe[?] =>
+          notYet("A web socket handed out to be used after `send` has returned")
     protected def cleanupWhenNotAWebSocket(response: ByteSource, e: NotAWebSocketException): Direct[Unit] = ()
-    protected def cleanupWhenGotWebSocket(response: Unit, e: GotAWebSocketException): Direct[Unit] = ()
+    // A socket that was not asked for as one is closed, as its scope ends.
+    protected def cleanupWhenGotWebSocket(response: WebSocket, e: GotAWebSocketException): Direct[Unit] = ()
