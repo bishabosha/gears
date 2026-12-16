@@ -131,6 +131,8 @@ sealed trait NioStreamSockets extends StreamSockets {
 
   override def peerAddress(handle: NioConnection): IpSocketAddress | UnixAddress =
     NioSockets.addressOf(handle, peer = true)
+
+  override def resetOnClose(handle: NioConnection): Unit = NioSockets.resetOnClose(handle)
 }
 
 sealed trait NioIpStreams extends IpStreams {
