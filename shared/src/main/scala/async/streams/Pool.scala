@@ -7,6 +7,9 @@ import java.util.HashMap
 import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NonFatal
 
+import language.experimental.captureChecking
+import caps.unsafe.unsafeAssumePure
+
 /** Things that are opened, kept when they are done with, and used again by whoever next asks for the like: the
   * connections of a client to the servers it asks things of, each kept for the next request to the same server.
   * {{{
@@ -27,9 +30,11 @@ import scala.util.control.NonFatal
   * Nothing looks at what waits but whoever next asks: something that has waited too long is closed then, or with the
   * pool. And nothing here tells whether what was kept still works, which only using it does: see `Lease.reused`.
   *
-  * This file is not capture checked: what is lent is of a scope of the pool's own, and is used in the borrower's.
+  * This file is capture checked. To code that is too, what is lent is the lease's (`lease.value`), and the lease the
+  * borrower's scope's: neither can be kept beyond that scope. What is opened is of a scope of the pool's own, which no
+  * type names: that it lasts as long as any lease of it is the pool's doing, and trusted here.
   */
-final class Pool[K, R] private (idle: FiniteDuration, kept: Int, open: K => (Scope, Async) ?=> R):
+final class Pool[K, R] private (idle: FiniteDuration, kept: Int, open: K -> (Scope^, Async^) ?-> R):
   import Pool.*
 
   private final class Entry(val value: R, val scope: Scope):
@@ -39,7 +44,7 @@ final class Pool[K, R] private (idle: FiniteDuration, kept: Int, open: K => (Sco
   private val waiting = HashMap[K, ArrayDeque[Entry]]()
   private var closed = false
 
-  private def close(entry: Entry)(using Async): Unit =
+  private def close(entry: Entry)(using Async^): Unit =
     try entry.scope.releases.close()
     catch case NonFatal(_) => () // of something nobody uses any longer
 
@@ -47,7 +52,7 @@ final class Pool[K, R] private (idle: FiniteDuration, kept: Int, open: K => (Sco
     * `fresh`, a new one. When the scope ends it is given back to the pool, to be kept if the lease was told so
     * (`keep`), and closed otherwise.
     */
-  def lease(key: K, fresh: Boolean = false)(using Scope, Async): Lease[R] =
+  def lease(key: K, fresh: Boolean = false)(using s: Scope^, a: Async^): Lease[R]^{s} =
     var found: Entry | Null = null
     var stale = List.empty[Entry]
     synchronized {
@@ -92,7 +97,7 @@ final class Pool[K, R] private (idle: FiniteDuration, kept: Int, open: K => (Sco
     @volatile var kept = false
     def keep(): Unit = kept = true
 
-  private def closeAll()(using Async): Unit =
+  private def closeAll()(using Async^): Unit =
     var all = List.empty[Entry]
     synchronized {
       closed = true
@@ -105,7 +110,7 @@ object Pool:
 
   /** What a pool lends, for as long as the scope it was asked for in. */
   trait Lease[+R]:
-    def value: R
+    def value: R^{this}
 
     /** Whether it was used before, and waited in the pool since: where it may have stopped working meanwhile, as a
       * connection its server has closed, and what fails on it may be worth trying again on a `fresh` one.
@@ -119,7 +124,19 @@ object Pool:
 
   /** A pool of what `open` opens for a key, for as long as the scope: of each key's, at most `kept` wait at once, and
     * none for longer than `idle`.
+    * {{{
+    * Pool[Address, Connection](idle = 30.seconds, kept = 4)(address => tcp.connect(address))
+    * }}}
     */
-  def apply[K, R](idle: FiniteDuration, kept: Int)(open: K => (Scope, Async) ?=> R)(using Scope, Async): Pool[K, R] =
-    require(kept >= 0, "A pool keeps some, or none")
-    Scope.bracket(new Pool[K, R](idle, kept, open))(_.closeAll())
+  def apply[K, R]: Opening[K, R] = new Opening[K, R]
+
+  /** A pool about to be made: what `Pool[K, R]` is, so that what the opener is made of need not be said with them. */
+  final class Opening[K, R] private[Pool] ():
+    def apply[C^](idle: FiniteDuration, kept: Int)(open: K ->{C} (s: Scope^, a: Async^) ?->{C} R^{s, a, C})(using
+        s: Scope^,
+        a: Async^
+    ): Pool[K, R]^{s, C} =
+      require(kept >= 0, "A pool keeps some, or none")
+      // Trusted: what is opened is kept by the pool with its scope, and the opener for as long as the pool.
+      val opening = unsafeAssumePure(open).asInstanceOf[K -> (Scope^, Async^) ?-> R]
+      Scope.bracket(new Pool[K, R](idle, kept, opening))(_.closeAll())
