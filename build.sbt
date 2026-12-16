@@ -83,19 +83,9 @@ lazy val jsWasmSettings = Seq(
       .withWasmFeatures(_.withUseJSPI(true)) // enable js.async/js.await
       .withModuleKind(ModuleKind.ESModule) // required by the Wasm backend
   },
-  jsEnv := Def.uncached {
-    val config = NodeJSEnv
-      .Config()
-      .withArgs(
-        List(
-          "--stack-size=204800",
-          // Without it, Node 26 (26.0.0 and 26.15.0) ends some test runs with "SuspendError: trying to suspend JS
-          // frames", at a plain await on a stack that is all Wasm: which run depends on the layout of the code.
-          "--experimental-wasm-growable-stacks"
-        )
-      )
-    new NodeJSEnv(config)
-  }
+  // Without it, Node 26 (26.0.0 and 26.15.0) ends some test runs with "SuspendError: trying to suspend JS frames", at
+  // a plain await on a stack that is all Wasm: which run depends on the layout of the code.
+  jsEnv := Def.uncached(nodeWith("--experimental-wasm-growable-stacks"))
 )
 
 // Turns each `src/main/js/<package>/<Name>.mjs` into a constant `<Name>Module.Address` in that package: the file as a
@@ -141,6 +131,16 @@ lazy val jsGlueModules = Seq(
     }
   }.taskValue
 )
+
+/** Node, as tests and programs are run on it, with `stacks` saying what the stacks that code suspends on are. */
+def nodeWith(stacks: String): NodeJSEnv =
+  new NodeJSEnv(NodeJSEnv.Config().withArgs(List("--stack-size=204800", stacks)))
+
+// Tapir's server is the one suite that stacks that grow do not do for: on Node 26.15.0 it ends with "RangeError:
+// Maximum call stack size exceeded", five frames into a future that has just begun, whatever the logic of the endpoint
+// asked is. Stacks of 16 MB that do not grow are what it passes with, which `tlsJS` in turn does not ("SuspendError"),
+// so they are this project's only.
+lazy val jsFixedStacks = Seq(jsEnv := Def.uncached(nodeWith("--wasm-stack-switching-stack-size=16384")))
 
 // gears' I/O interface lives in the core project, in `gears.async.io` (shared, so every platform has it), with what a
 // backend shares in `gears.async.io.internal` and the runner, `Io.run`, per platform. Backends live in projects of
@@ -429,6 +429,7 @@ lazy val httpTapir =
       libraryDependencies += "com.softwaremill.sttp.tapir" %% "tapir-server" % "1.14.2"
     )
     .jsSettings(jsWasmSettings)
+    .jsSettings(jsFixedStacks)
     .jsSettings(Test / parallelExecution := false)
     .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
     .nativeSettings(tlsNativeLinking)

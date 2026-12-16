@@ -1,0 +1,333 @@
+package gears.async.http.tapirserver
+
+import gears.async.Async
+import gears.async.Future
+import gears.async.http.Header
+import gears.async.http.Http1
+import gears.async.http.HttpBody
+import gears.async.http.HttpClient
+import gears.async.http.HttpException
+import gears.async.http.HttpRequest
+import gears.async.http.HttpResponse
+import gears.async.http.HttpServer
+import gears.async.http.IoSuite
+import gears.async.http.ReceivedBody
+import gears.async.http.ServerSentEvent
+import gears.async.http.ServerSentEvents
+import gears.async.http.WebSocket
+import gears.async.http.WebSocketMessage.Text
+import gears.async.http.direct.Direct
+import gears.async.http.direct.GearsStreams
+import gears.async.io.Io
+import gears.async.io.IpAddress
+import gears.async.io.IpSocketAddress
+import gears.async.streams.ByteChunk
+import gears.async.streams.Chunk
+import gears.async.streams.Scope
+import gears.async.streams.Stream
+import gears.async.streams.net.tcp
+import gears.async.tls.Tls
+import gears.async.tls.TlsFixtures
+
+import java.nio.charset.StandardCharsets.UTF_8
+
+import sttp.model.StatusCode
+import sttp.tapir.CodecFormat
+import sttp.tapir.server.ServerEndpoint
+
+/** Tapir's endpoints served by `TapirServer`, and asked by this module's own client: what the suite of sttp's client
+  * does not ask, which is whatever tapir and sttp do not both have a word for.
+  */
+class TapirServerSuite extends IoSuite:
+  import sttp.tapir.*
+
+  private type Served = ServerEndpoint[GearsStreams & sttp.capabilities.WebSockets, Direct]
+
+  private val hello: Served =
+    endpoint.get
+      .in("hello")
+      .in(query[String]("name"))
+      .out(stringBody)
+      .serverLogicSuccess[Direct](name => s"hello, $name")
+
+  /** The version of HTTP a request came by, as tapir is told it. */
+  private val version: Served =
+    endpoint.get.in("version").in(extractFromRequest(_.protocol)).out(stringBody).serverLogicSuccess[Direct](identity)
+
+  private val failing: Served =
+    endpoint.get.in("failing").out(stringBody).serverLogicSuccess[Direct](_ => throw new IllegalStateException("no"))
+
+  private val refusing: Served =
+    endpoint.get
+      .in("refusing")
+      .in(query[Int]("code"))
+      .errorOut(statusCode)
+      .errorOut(stringBody)
+      .out(stringBody)
+      .serverLogic[Direct](code =>
+        if code == 200 then Right("fine") else Left((StatusCode(code), s"refused with $code"))
+      )
+
+  private val events: Served =
+    endpoint.get
+      .in("events")
+      .in(query[Int]("count"))
+      .out(streamTextBody(GearsStreams)(CodecFormat.TextEventStream(), Some(UTF_8)))
+      .serverLogicSuccess[Direct] { count =>
+        Stream((1 to count)*).map(n => ServerSentEvents.encoded(ServerSentEvent(s"event $n", id = Some(n.toString))))
+      }
+
+  /** A stream that is made as it is sent, a part at a time, with a wait between. */
+  private val ticking: Served =
+    endpoint.get
+      .in("ticking")
+      .out(streamBinaryBody(GearsStreams)(CodecFormat.OctetStream()))
+      .serverLogicSuccess[Direct] { _ =>
+        Stream((1 to 5)*).evalMap { n =>
+          Async.group(Future(()).await)
+          ByteChunk.wrap(s"tick $n\n".getBytes(UTF_8)): Chunk[Byte]
+        }
+      }
+
+  private val reversing: Served =
+    endpoint.get
+      .in("reversing")
+      .out(webSocketBody[String, CodecFormat.TextPlain, String, CodecFormat.TextPlain](GearsStreams))
+      .serverLogicSuccess[Direct](_ => (received: Stream[String]) => received.map(_.reverse))
+
+  /** One that reads the closing too, and closes when it is told to. */
+  private val counting: Served =
+    endpoint.get
+      .in("counting")
+      .out(webSocketBody[Option[Int], CodecFormat.TextPlain, Option[String], CodecFormat.TextPlain](GearsStreams))
+      .serverLogicSuccess[Direct] { _ => (received: Stream[Option[Int]]) =>
+        var sum = 0
+        received.map {
+          case Some(0) => None // which is the closing, as this end sends it
+          case Some(n) =>
+            sum += n
+            Some(s"so far $sum")
+          case None => Some(s"closed at $sum") // the closing, as it was received: there is nobody to read this
+        }
+      }
+
+  private val whoami: Served =
+    endpoint.get
+      .in("whoami")
+      .in(TapirServer.connection)
+      .out(stringBody)
+      .serverLogicSuccess[Direct] { connection =>
+        val peer = connection.peerAddress.asInstanceOf[IpSocketAddress]
+        val local = connection.localAddress.asInstanceOf[IpSocketAddress]
+        val secured = connection.tls.map(tls => s"${tls.protocol.getOrElse("-")} ${tls.clientCertificate.isDefined}")
+        s"${peer.address == IpAddress.IPv4Loopback} ${peer.port > 0} ${local.port} ${secured.getOrElse("plain")}"
+      }
+
+  /** What it was sent, and what trailed it, each as what trails the answer. */
+  private val trailed: Served =
+    endpoint.post
+      .in("trailed")
+      .in(streamBinaryBody(GearsStreams)(CodecFormat.OctetStream()))
+      .in(TapirServer.requestTrailers)
+      .in(TapirServer.responseTrailers)
+      .out(streamBinaryBody(GearsStreams)(CodecFormat.OctetStream()))
+      .serverLogicSuccess[Direct] { (body, received, sent) =>
+        val before = received().size
+        var read = 0
+        // Said now, and worked out once the body has gone: by then the request's has been read, with what trailed it.
+        sent.set(
+          Seq(Header("X-Read", read.toString), Header("X-Before", before.toString)) ++
+            received().map(header => Header("X-Was-" + header.name, header.value))
+        )
+        body.map { chunk =>
+          read += chunk.size
+          chunk
+        }
+      }
+
+  private val endpoints =
+    List(hello, version, failing, refusing, events, ticking, reversing, counting, whoami, trailed)
+
+  /** The endpoints served, plainly or secured, and where: `body` is given the port. */
+  private def serving[T](secure: Boolean = false)(body: Int => (Scope, Async.Spawn) ?=> T)(using
+      Io[backend.Interface],
+      Async.Spawn
+  ): T = Scope:
+    val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+    val tls = if secure then Tls.server(TlsFixtures.localhost.protocols("h2", "http/1.1")) else null
+    val served = Future(HttpServer.serve(listener, TapirServer.handler(endpoints), tls))
+    try body(listener.address.asInstanceOf[IpSocketAddress].port)
+    finally served.cancel()
+
+  private def get(client: HttpClient, scheme: String, port: Int, target: String)(using
+      Scope,
+      Async
+  ): HttpResponse[ReceivedBody] =
+    client.send(HttpRequest("GET", scheme, s"localhost:$port", target, Nil, HttpBody.Empty))
+
+  private def text(body: ReceivedBody)(using Async): String = new String(Http1.all(body), UTF_8)
+
+  private def named(headers: Seq[Header]): Seq[(String, String)] =
+    headers.map(header => (header.name.toLowerCase, header.value))
+
+  private val second = HttpClient.Settings(priorKnowledge = true)
+
+  test("an endpoint is answered over HTTP/1.1 and over HTTP/2, and is told which where the connection says") {
+    Io.run(using backend):
+      serving() { port =>
+        for settings <- Seq(HttpClient.Settings(), second) do
+          val client = HttpClient(settings = settings)
+          val greetings = (1 to 4).map(n => Future(Scope(text(get(client, "http", port, s"/hello?name=$n").body))))
+          assertEquals(greetings.map(_.await), (1 to 4).map(n => s"hello, $n"))
+        // At once over HTTP/2 they are one connection's.
+        val client = HttpClient(settings = second)
+        (1 to 4).map(n => Future(Scope(text(get(client, "http", port, s"/hello?name=$n").body)))).foreach(_.await)
+        assertEquals(client.opened, 1)
+      }
+      // The version is what the connection agreed to as it was secured: one that was not secured says nothing of it.
+      serving(secure = true) { port =>
+        val agreed = HttpClient(TlsFixtures.trusting)
+        assertEquals(Scope(text(get(agreed, "https", port, "/version").body)), "HTTP/2")
+        val first = HttpClient(TlsFixtures.trusting, settings = HttpClient.Settings(http2 = false))
+        assertEquals(Scope(text(get(first, "https", port, "/version").body)), "HTTP/1.1")
+      }
+  }
+
+  test(
+    "what goes wrong is answered as tapir answers it: a failure, a refusal, what cannot be read, and nothing there"
+  ) {
+    Io.run(using backend):
+      serving() { port =>
+        for settings <- Seq(HttpClient.Settings(), second) do
+          val client = HttpClient(settings = settings)
+          def asked(target: String): (Int, String) = Scope:
+            val response = get(client, "http", port, target)
+            (response.status, text(response.body))
+          // Logic that throws is a failure of the server's, and says nothing of what it was.
+          val (failed, said) = asked("/failing")
+          assertEquals(failed, 500)
+          assert(!said.contains("no"), said)
+          assertEquals(asked("/refusing?code=200"), (200, "fine"))
+          assertEquals(asked("/refusing?code=409"), (409, "refused with 409"))
+          assertEquals(asked("/refusing?code=503"), (503, "refused with 503"))
+          // What an endpoint cannot read of a request is the request's fault.
+          assertEquals(asked("/refusing?code=many")(0), 400)
+          assertEquals(asked("/hello")(0), 400)
+          // Tapir's answer to what no endpoint takes is this, where there are endpoints of other methods.
+          assertEquals(asked("/nowhere")(0), 405)
+          // And the server goes on.
+          assertEquals(asked("/hello?name=after"), (200, "hello, after"))
+      }
+  }
+
+  test("a body that is a stream is sent as it is made: events, and parts with waits between") {
+    Io.run(using backend):
+      serving() { port =>
+        for settings <- Seq(HttpClient.Settings(), second) do
+          val client = HttpClient(settings = settings)
+          Scope:
+            val response = get(client, "http", port, "/events?count=3")
+            assertEquals(response.header("Content-Type").map(_.takeWhile(_ != ';')), Some("text/event-stream"))
+            val read = ServerSentEvents.events(response).runToList
+            assertEquals(
+              read.map(event => (event.data, event.id)),
+              (1 to 3).toList.map(n => (s"event $n", Some(s"$n")))
+            )
+          assertEquals(
+            Scope(text(get(client, "http", port, "/ticking").body)),
+            (1 to 5).map(n => s"tick $n\n").mkString
+          )
+      }
+  }
+
+  test("an endpoint that is a web socket is served as one: messages each way, and its end") {
+    Io.run(using backend):
+      for secure <- Seq(false, true) do
+        serving(secure) { port =>
+          val client = HttpClient(TlsFixtures.trusting)
+          val at = s"${if secure then "wss" else "ws"}://localhost:$port"
+          Scope:
+            val socket = WebSocket.connect(client, s"$at/reversing")
+            for word <- Seq("abc", "héllo", "x" * 70000) do
+              socket.sendText(word)
+              assertEquals(socket.receive(), Text(word.reverse))
+            socket.close(1000, "done")
+            assertEquals(socket.receive(), null)
+          // What is not a request for a socket is told so, and the server goes on.
+          val scheme = if secure then "https" else "http"
+          Scope:
+            assertEquals(get(client, scheme, port, "/reversing").status, 400)
+          assertEquals(Scope(text(get(client, scheme, port, "/hello?name=after").body)), "hello, after")
+        }
+  }
+
+  test("a web socket's endpoint ends it by what it sends, is given its closing, and closes on what it cannot read") {
+    Io.run(using backend):
+      serving() { port =>
+        val client = HttpClient()
+        val at = s"ws://localhost:$port/counting"
+        // The endpoint closes: `None` of what it sends is the closing.
+        Scope:
+          val socket = WebSocket.connect(client, at)
+          socket.sendText("2")
+          assertEquals(socket.receive(), Text("so far 2"))
+          socket.sendText("40")
+          assertEquals(socket.receive(), Text("so far 42"))
+          socket.sendText("0")
+          assertEquals(socket.receive(), null)
+          assert(socket.closedWith.isDefined, "the endpoint closed it")
+        // The client closes: the endpoint is given that as the last it receives, and ends.
+        Scope:
+          val socket = WebSocket.connect(client, at)
+          socket.sendText("7")
+          assertEquals(socket.receive(), Text("so far 7"))
+          socket.close(1000, "enough")
+          assertEquals(socket.receive(), null)
+        // What is not a number is not a message of this endpoint's: the socket is closed for it.
+        Scope:
+          val socket = WebSocket.connect(client, at)
+          socket.sendText("seven")
+          assertEquals(socket.receive(), null)
+          assertEquals(socket.closedWith.map(_(0)), Some(1007))
+        // And the server goes on.
+        assertEquals(Scope(text(get(client, "http", port, "/hello?name=after").body)), "hello, after")
+      }
+  }
+
+  test("an endpoint is told of the connection its request came over, and how it is secured") {
+    Io.run(using backend):
+      serving() { port =>
+        for settings <- Seq(HttpClient.Settings(), second) do
+          val client = HttpClient(settings = settings)
+          assertEquals(Scope(text(get(client, "http", port, "/whoami").body)), s"true true $port plain")
+      }
+      serving(secure = true) { port =>
+        val client = HttpClient(TlsFixtures.trusting)
+        // Secured, HTTP/2 agreed on, and no certificate asked of the client.
+        assertEquals(Scope(text(get(client, "https", port, "/whoami").body)), s"true true $port h2 false")
+      }
+  }
+
+  test("what trails a request is read by an endpoint, and what an endpoint says trails its response") {
+    Io.run(using backend):
+      serving() { port =>
+        for settings <- Seq(HttpClient.Settings(), second) do
+          val client = HttpClient(settings = settings)
+          val parts = Stream((1 to 3)*).map(n => ByteChunk.wrap(s"part $n\n".getBytes(UTF_8)): Chunk[Byte])
+          val body = HttpBody.Trailed(HttpBody.Streamed(parts), () => Seq(Header("X-Check", "abc")))
+          Scope:
+            val response = client.send(HttpRequest("POST", "http", s"localhost:$port", "/trailed", Nil, body))
+            assertEquals(response.body.trailers, Nil)
+            assertEquals(text(response.body), "part 1\npart 2\npart 3\n")
+            // None had come before the body was read, and what did come was read by the end of it.
+            assertEquals(
+              named(response.body.trailers).toSet,
+              Set(("x-read", "21"), ("x-before", "0"), ("x-was-x-check", "abc"))
+            )
+          // An endpoint that says nothing of what trails its response has nothing trail it.
+          Scope:
+            val plain = get(client, "http", port, "/hello?name=plain")
+            assertEquals(text(plain.body), "hello, plain")
+            assertEquals(plain.body.trailers, Nil)
+      }
+  }

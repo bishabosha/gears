@@ -1,17 +1,22 @@
 package gears.async.http.tapirserver
 
+import gears.async.Async
 import gears.async.http.Http1
 import gears.async.http.HttpBody
 import gears.async.http.HttpException
 import gears.async.http.HttpHandler
 import gears.async.http.HttpRequest
 import gears.async.http.HttpResponse
+import gears.async.http.ReceivedBody
+import gears.async.http.WebSocket
+import gears.async.http.WebSocketMessage
 import gears.async.http.direct.Direct
 import gears.async.http.direct.DirectMonad
 import gears.async.http.direct.GearsStreams
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
 import gears.async.streams.Stream
+import gears.async.streams.net.Connection
 
 import java.io.ByteArrayInputStream
 import java.io.InputStream
@@ -20,6 +25,7 @@ import java.nio.charset.Charset
 import scala.util.Try
 
 import sttp.capabilities.Streams
+import sttp.capabilities.WebSockets
 import sttp.model.HasHeaders
 import sttp.model.Header
 import sttp.model.Method
@@ -29,6 +35,8 @@ import sttp.monad.MonadError
 import sttp.tapir.AttributeKey
 import sttp.tapir.AttributeMap
 import sttp.tapir.CodecFormat
+import sttp.tapir.DecodeResult
+import sttp.tapir.EndpointInput
 import sttp.tapir.InputStreamRange
 import sttp.tapir.RawBodyType
 import sttp.tapir.WebSocketBodyOutput
@@ -43,6 +51,7 @@ import sttp.tapir.server.interpreter.RawValue
 import sttp.tapir.server.interpreter.RequestBody
 import sttp.tapir.server.interpreter.ServerInterpreter
 import sttp.tapir.server.interpreter.ToResponseBody
+import sttp.ws.WebSocketFrame
 
 /** Tapir's endpoints as what an `HttpServer` serves: their logic is of the effect `Direct`, and a body that is streamed
   * is one of gears' streams (`GearsStreams`).
@@ -51,9 +60,67 @@ import sttp.tapir.server.interpreter.ToResponseBody
   * Scope(HttpServer.serve(tcp.bind(address), TapirServer.handler(List(hello))))
   * }}}
   * It makes requests and responses of tapir's out of those of `gears.async.http`, and nothing else. Bodies of files and
-  * of several parts are not taken or made yet, nor are web sockets.
+  * of several parts are not taken or made yet.
+  *
+  * A web socket is an endpoint whose output is `webSocketBody` of `GearsStreams`: a function of the stream of what is
+  * received to the stream of what is sent, which is over HTTP/1.1 only, as web sockets are here. Messages come and go
+  * whole, pings are answered and the closing is done by the socket itself, and nothing is sent of its own accord to
+  * keep a socket open (tapir's `autoPing` is not kept to).
+  *
+  * What tapir has no word for is asked of the request, by inputs of this server's own: `connection`, `requestTrailers`
+  * and `responseTrailers`. Tapir's own `connectionInfo` says whether the connection is secured and no more, its
+  * addresses being of a type that not every platform has.
   */
 object TapirServer:
+
+  /** The headers that trailed a request's body: asked once the body has been read, and none before that. */
+  final class RequestTrailers private[tapirserver] (body: ReceivedBody):
+    def apply(): Seq[gears.async.http.Header] = body.trailers
+
+  /** The headers that are to trail a response's body, which the logic of an endpoint says: what it gives is not worked
+    * out then, but when the body has been written, so that it may be of what the body turned out to be. A response of
+    * an endpoint that takes this is sent as one that may have them, which over HTTP/1.1 is in chunks.
+    */
+  final class ResponseTrailers private[tapirserver] ():
+    @volatile private var headers: () => Seq[gears.async.http.Header] = () => Nil
+    def set(trailers: => Seq[gears.async.http.Header]): Unit = headers = () => trailers
+    def apply(): Seq[gears.async.http.Header] = headers()
+
+  private val Connected = new AttributeKey[gears.async.http.ConnectionInfo]("gears.async.http.ConnectionInfo")
+  private val Received = new AttributeKey[RequestTrailers]("gears.async.http.tapirserver.RequestTrailers")
+  private val Trailing = new AttributeKey[Trailed]("gears.async.http.tapirserver.ResponseTrailers")
+
+  /** The response's trailers, and whether an endpoint took them. */
+  private final class Trailed:
+    val trailers = new ResponseTrailers
+    @volatile var taken = false
+
+  private def asked[T](what: String, request: ServerRequest, key: AttributeKey[T]): T =
+    request
+      .attribute(key)
+      .getOrElse(throw new IllegalStateException(s"$what is of a request that `TapirServer` serves"))
+
+  /** What is known of the connection a request came over: its addresses, and how it is secured, with the certificate
+    * its client gave, if it gave one.
+    * {{{
+    * endpoint.get.in("whoami").in(TapirServer.connection).out(stringBody)
+    *   .serverLogicSuccess[Direct](connection => connection.peerAddress.toString)
+    * }}}
+    */
+  val connection: EndpointInput[gears.async.http.ConnectionInfo] =
+    sttp.tapir.extractFromRequest(asked("The connection", _, Connected))
+
+  /** The headers that trail the request's body, to be asked for once the body has been read. */
+  val requestTrailers: EndpointInput[RequestTrailers] =
+    sttp.tapir.extractFromRequest(asked("What trails a request", _, Received))
+
+  /** Where the logic of an endpoint says what is to trail the response's body. */
+  val responseTrailers: EndpointInput[ResponseTrailers] =
+    sttp.tapir.extractFromRequest { request =>
+      val trailed = asked("What trails a response", request, Trailing)
+      trailed.taken = true
+      trailed.trailers
+    }
 
   /** The interceptors tapir gives a server that asks for nothing else: its answers to what no endpoint takes, and to
     * what fails.
@@ -63,12 +130,12 @@ object TapirServer:
   /** A handler that answers each request with what `endpoints` make of it, and one that none of them takes with 404.
     */
   def handler(
-      endpoints: List[ServerEndpoint[GearsStreams, Direct]],
+      endpoints: List[ServerEndpoint[GearsStreams & WebSockets, Direct]],
       interceptors: List[Interceptor[Direct]] = interceptors
   ): HttpHandler =
     given MonadError[Direct] = DirectMonad
     given BodyListener[Direct, HttpBody] = Listener
-    val interpreter = new ServerInterpreter[GearsStreams, Direct, HttpBody, GearsStreams](
+    val interpreter = new ServerInterpreter[GearsStreams & WebSockets, Direct, HttpBody, GearsStreams](
       _ => endpoints,
       RequestBodies,
       ResponseBodies,
@@ -77,14 +144,90 @@ object TapirServer:
     )
     HttpHandler: incoming =>
       val request = incoming.request
-      interpreter(Request(request, uri(request), AttributeMap.Empty)) match
+      val trailed = new Trailed
+      val attributes = AttributeMap.Empty
+        .put(Connected, incoming.connection)
+        .put(Received, new RequestTrailers(request.body))
+        .put(Trailing, trailed)
+      val second = incoming.connection.tls.flatMap(_.protocol).contains("h2")
+      interpreter(Request(request, uri(request), attributes, if second then "HTTP/2" else "HTTP/1.1")) match
         case RequestResult.Response(response, _) =>
-          HttpResponse(
-            response.code.code,
-            response.headers.map(header => gears.async.http.Header(header.name, header.value)),
-            response.body.getOrElse(HttpBody.Empty)
-          )
+          val headers = response.headers.map(header => gears.async.http.Header(header.name, header.value))
+          val body = response.body.getOrElse(HttpBody.Empty)
+          socket(body, Nil) match
+            case Some((socket, after)) =>
+              // The endpoint's answer is a web socket: whether the request asked for one is the socket's to say.
+              val agreed = WebSocket.accept(request) { opened =>
+                val served = Try(socket.serve(opened))
+                after.foreach(_(served.map(_ => ())))
+                served.get
+              }
+              if agreed.status != 101 then agreed
+              else
+                agreed.copy(headers = agreed.headers ++ headers.filterNot(header => Framing(header.name.toLowerCase)))
+            case None =>
+              HttpResponse(
+                response.code.code,
+                headers,
+                if trailed.taken then HttpBody.Trailed(body, () => trailed.trailers()) else body
+              )
         case RequestResult.Failure(_) => HttpResponse(404)
+
+  /** The headers of an endpoint's answer that say how a body is sent, which a web socket has none of. */
+  private val Framing = Set("content-type", "content-length", "transfer-encoding")
+
+  /** The web socket `body` is, if it is one, and what is to be told when it is done with. */
+  private def socket(
+      body: HttpBody,
+      after: List[Try[Unit] => Async ?=> Unit]
+  ): Option[(Socket, List[Try[Unit] => Async ?=> Unit])] =
+    body match
+      case HttpBody.Upgrade(socket: Socket) => Some((socket, after))
+      case HttpBody.Listened(inner, told)   => socket(inner, told :: after)
+      case _                                => None
+
+  /** An endpoint's web socket, as the body of its answer: it is the handler that agrees to it, which knows the request,
+    * and this is what it is then to do.
+    */
+  private final class Socket(val serve: WebSocket => Async ?=> Unit) extends ((Connection, Async) => Unit):
+    def apply(connection: Connection, async: Async): Unit =
+      throw new IllegalStateException("A web socket of an endpoint is agreed to by `TapirServer`'s handler")
+
+  /** Serves `opened` with `pipe`: what is received, as `o` reads it, to what is sent, as `o` writes it. */
+  private def piped[REQ, RESP](
+      pipe: Stream[REQ] => Stream[RESP],
+      o: WebSocketBodyOutput[?, REQ, RESP, ?, GearsStreams],
+      opened: WebSocket
+  )(using Async): Unit =
+    def read(frame: WebSocketFrame): REQ | Null =
+      o.requests.decode(frame) match
+        case DecodeResult.Value(value)     => value
+        case failure: DecodeResult.Failure =>
+          // Not what the endpoint takes: the socket is closed for it, as one sent what cannot be read (1007).
+          opened.close(1007, "Not a message that is read here")
+          throw new HttpException(s"A message of a web socket was not read: $failure")
+    var ended = false
+    val received: Stream[REQ] = Stream.untilNull[REQ]:
+      if ended then null
+      else
+        opened.receive() match
+          case null =>
+            ended = true
+            // An endpoint that reads the closing too is given it, as the last of what is received.
+            if o.decodeCloseRequests then
+              val (code, reason) = opened.closedWith.getOrElse((1005, ""))
+              read(WebSocketFrame.Close(code, reason))
+            else null
+          case WebSocketMessage.Text(text)    => read(WebSocketFrame.Text(text, true, None))
+          case WebSocketMessage.Binary(bytes) => read(WebSocketFrame.Binary(bytes, true, None))
+    pipe(received).evalSink { sent =>
+      o.responses.encode(sent) match
+        case WebSocketFrame.Text(text, _, _)    => opened.sendText(text)
+        case WebSocketFrame.Binary(bytes, _, _) => opened.sendBinary(bytes)
+        case WebSocketFrame.Close(code, reason) => opened.close(code, reason)
+        case WebSocketFrame.Ping(payload)       => opened.ping(payload)
+        case _: WebSocketFrame.Pong             => ()
+    }.foreachDrop
 
   /** Where `request` was sent, as its scheme, its authority and its target say. */
   private def uri(request: HttpRequest[ByteSource]): Uri =
@@ -96,14 +239,18 @@ object TapirServer:
       else target
     Uri.parse(text).getOrElse(throw new HttpException(s"Not what a request can ask for: `${target.take(80)}`"))
 
-  private final case class Request(request: HttpRequest[ByteSource], uri: Uri, attributes: AttributeMap)
-      extends ServerRequest:
-    def protocol: String = "HTTP/1.1"
+  private final case class Request(
+      request: HttpRequest[ByteSource],
+      uri: Uri,
+      attributes: AttributeMap,
+      protocol: String
+  ) extends ServerRequest:
     def connectionInfo: ConnectionInfo = ConnectionInfo(None, None, Some(request.scheme == "https"))
     def underlying: Any = request
     def pathSegments: List[String] = uri.pathSegments.segments.map(_.v).filter(_.nonEmpty).toList
     def queryParameters: QueryParams = uri.params
-    def method: Method = Method(request.method)
+    // A web socket is asked for with CONNECT over HTTP/2, and is an endpoint of GET whichever way it was asked for.
+    def method: Method = Method(if WebSocket.asked(request) then "GET" else request.method)
     // The host is the request's authority, and tapir is told it as the header it came as.
     val headers: Seq[Header] =
       (if request.authority.isEmpty then Nil else Seq(Header("Host", request.authority))) ++
@@ -179,7 +326,8 @@ object TapirServer:
     def fromWebSocketPipe[REQ, RESP](
         pipe: streams.Pipe[REQ, RESP],
         o: WebSocketBodyOutput[streams.Pipe[REQ, RESP], REQ, RESP, ?, GearsStreams]
-    ): HttpBody = notYet("A web socket")
+    ): HttpBody =
+      HttpBody.Upgrade(new Socket(opened => piped(pipe.asInstanceOf[Stream[REQ] => Stream[RESP]], o, opened)))
 
   private object Listener extends BodyListener[Direct, HttpBody]:
     def onComplete(body: HttpBody)(cb: Try[Unit] => Direct[Unit]): Direct[HttpBody] =
