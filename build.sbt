@@ -138,9 +138,11 @@ def nodeWith(stacks: String): NodeJSEnv =
 
 // Tapir's server is the one suite that stacks that grow do not do for: on Node 26.15.0 it ends with "RangeError:
 // Maximum call stack size exceeded", five frames into a future that has just begun, whatever the logic of the endpoint
-// asked is. Stacks of 16 MB that do not grow are what it passes with, which `tlsJS` in turn does not ("SuspendError"),
-// so they are this project's only.
-lazy val jsFixedStacks = Seq(jsEnv := Def.uncached(nodeWith("--wasm-stack-switching-stack-size=16384")))
+// asked is. With stacks that do not grow it passes or ends with "SuspendError" by their size and by what the suite is:
+// as it was first written it passed at 16 MB, and with a test more it does not at 16 MB and does at 4 MB and at 64 MB.
+// `tlsJS` in turn does not pass at 16 MB, so the size is this project's only, and is one to change when the suite
+// starts to end that way again.
+lazy val jsFixedStacks = Seq(jsEnv := Def.uncached(nodeWith("--wasm-stack-switching-stack-size=65536")))
 
 // gears' I/O interface lives in the core project, in `gears.async.io` (shared, so every platform has it), with what a
 // backend shares in `gears.async.io.internal` and the runner, `Io.run`, per platform. Backends live in projects of

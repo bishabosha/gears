@@ -1,6 +1,9 @@
 package gears.async.http.tapirserver
 
 import gears.async.Async
+import gears.async.AsyncOperations
+import gears.async.BufferedChannel
+import gears.async.Future
 import gears.async.http.Http1
 import gears.async.http.HttpBody
 import gears.async.http.HttpException
@@ -63,9 +66,11 @@ import sttp.ws.WebSocketFrame
   * of several parts are not taken or made yet.
   *
   * A web socket is an endpoint whose output is `webSocketBody` of `GearsStreams`: a function of the stream of what is
-  * received to the stream of what is sent, which is over HTTP/1.1 only, as web sockets are here. Messages come and go
-  * whole, pings are answered and the closing is done by the socket itself, and nothing is sent of its own accord to
-  * keep a socket open (tapir's `autoPing` is not kept to).
+  * received to the stream of what is sent, which is over HTTP/1.1 only, as web sockets are here. The socket is read
+  * whether or not the function reads what it is given, so pings are answered and its closing is seen, and it is pinged
+  * as the endpoint says (`autoPing`). When the other end closes it, the function's stream is stopped; a message that
+  * the endpoint cannot read closes it (1007). Messages come whole, and pings and pongs are the socket's own business:
+  * an endpoint that asks to be given them (`autoPongOnPing(false)`, `ignorePong(false)`) is one this server fails.
   *
   * What tapir has no word for is asked of the request, by inputs of this server's own: `connection`, `requestTrailers`
   * and `responseTrailers`. Tapir's own `connectionInfo` says whether the connection is secured and no more, its
@@ -132,13 +137,14 @@ object TapirServer:
   def handler(
       endpoints: List[ServerEndpoint[GearsStreams & WebSockets, Direct]],
       interceptors: List[Interceptor[Direct]] = interceptors
-  ): HttpHandler =
+  )(using AsyncOperations): HttpHandler =
     given MonadError[Direct] = DirectMonad
     given BodyListener[Direct, HttpBody] = Listener
+    val responses = new ResponseBodies
     val interpreter = new ServerInterpreter[GearsStreams & WebSockets, Direct, HttpBody, GearsStreams](
       _ => endpoints,
       RequestBodies,
-      ResponseBodies,
+      responses,
       interceptors,
       _ => ()
     )
@@ -149,8 +155,7 @@ object TapirServer:
         .put(Connected, incoming.connection)
         .put(Received, new RequestTrailers(request.body))
         .put(Trailing, trailed)
-      val second = incoming.connection.tls.flatMap(_.protocol).contains("h2")
-      interpreter(Request(request, uri(request), attributes, if second then "HTTP/2" else "HTTP/1.1")) match
+      interpreter(Request(request, uri(request), attributes, incoming.connection.version)) match
         case RequestResult.Response(response, _) =>
           val headers = response.headers.map(header => gears.async.http.Header(header.name, header.value))
           val body = response.body.getOrElse(HttpBody.Empty)
@@ -193,41 +198,55 @@ object TapirServer:
     def apply(connection: Connection, async: Async): Unit =
       throw new IllegalStateException("A web socket of an endpoint is agreed to by `TapirServer`'s handler")
 
-  /** Serves `opened` with `pipe`: what is received, as `o` reads it, to what is sent, as `o` writes it. */
+  /** Serves `opened` with `pipe`: what is received, as `o` reads it, to what is sent, as `o` writes it. The socket is
+    * read by a future of its own, a message ahead of the pipe at most, and pinged by another.
+    */
   private def piped[REQ, RESP](
       pipe: Stream[REQ] => Stream[RESP],
       o: WebSocketBodyOutput[?, REQ, RESP, ?, GearsStreams],
       opened: WebSocket
-  )(using Async): Unit =
-    def read(frame: WebSocketFrame): REQ | Null =
+  )(using Async, AsyncOperations): Unit =
+    val received = BufferedChannel[REQ | Stream.End.type](1)
+    def read(frame: WebSocketFrame): REQ =
       o.requests.decode(frame) match
         case DecodeResult.Value(value)     => value
         case failure: DecodeResult.Failure =>
           // Not what the endpoint takes: the socket is closed for it, as one sent what cannot be read (1007).
           opened.close(1007, "Not a message that is read here")
           throw new HttpException(s"A message of a web socket was not read: $failure")
-    var ended = false
-    val received: Stream[REQ] = Stream.untilNull[REQ]:
-      if ended then null
-      else
-        opened.receive() match
-          case null =>
-            ended = true
-            // An endpoint that reads the closing too is given it, as the last of what is received.
-            if o.decodeCloseRequests then
-              val (code, reason) = opened.closedWith.getOrElse((1005, ""))
-              read(WebSocketFrame.Close(code, reason))
-            else null
-          case WebSocketMessage.Text(text)    => read(WebSocketFrame.Text(text, true, None))
-          case WebSocketMessage.Binary(bytes) => read(WebSocketFrame.Binary(bytes, true, None))
-    pipe(received).evalSink { sent =>
-      o.responses.encode(sent) match
-        case WebSocketFrame.Text(text, _, _)    => opened.sendText(text)
-        case WebSocketFrame.Binary(bytes, _, _) => opened.sendBinary(bytes)
-        case WebSocketFrame.Close(code, reason) => opened.close(code, reason)
-        case WebSocketFrame.Ping(payload)       => opened.ping(payload)
-        case _: WebSocketFrame.Pong             => ()
-    }.foreachDrop
+    Async.group:
+      val reading = Future:
+        var open = true
+        while open do
+          opened.receive() match
+            case null =>
+              open = false
+              // An endpoint that reads the closing too is given it, as the last of what is received.
+              if o.decodeCloseRequests then
+                val (code, reason) = opened.closedWith.getOrElse((1005, ""))
+                received.send(read(WebSocketFrame.Close(code, reason)))
+            case WebSocketMessage.Text(text)    => received.send(read(WebSocketFrame.Text(text, true, None)))
+            case WebSocketMessage.Binary(bytes) => received.send(read(WebSocketFrame.Binary(bytes, true, None)))
+        received.send(Stream.End)
+      val sending = Future:
+        pipe(Stream.fromChannel[REQ](received)).evalSink { sent =>
+          o.responses.encode(sent) match
+            case WebSocketFrame.Text(text, _, _)    => opened.sendText(text)
+            case WebSocketFrame.Binary(bytes, _, _) => opened.sendBinary(bytes)
+            case WebSocketFrame.Close(code, reason) => opened.close(code, reason)
+            case WebSocketFrame.Ping(payload)       => opened.ping(payload)
+            case _: WebSocketFrame.Pong             => ()
+        }.foreachDrop
+      o.autoPing.foreach: (every, ping) =>
+        Future:
+          while true do
+            AsyncOperations.sleep(every.toMillis)
+            opened.ping(ping.payload)
+      // Whichever is done first: the pipe, having sent all it had to, or the reading, the other end having closed the
+      // socket. The rest is stopped as the group is left.
+      Async.either(reading, sending).awaitResult match
+        case Left(read)  => read.get
+        case Right(sent) => sent.get
 
   /** Where `request` was sent, as its scheme, its authority and its target say. */
   private def uri(request: HttpRequest[ByteSource]): Uri =
@@ -295,7 +314,7 @@ object TapirServer:
             bytes
       stream.asInstanceOf[streams.BinaryStream]
 
-  private object ResponseBodies extends ToResponseBody[HttpBody, GearsStreams]:
+  private final class ResponseBodies(using AsyncOperations) extends ToResponseBody[HttpBody, GearsStreams]:
     val streams: Streams[GearsStreams] = GearsStreams
 
     private def all(stream: InputStream): Array[Byte] =
@@ -327,6 +346,9 @@ object TapirServer:
         pipe: streams.Pipe[REQ, RESP],
         o: WebSocketBodyOutput[streams.Pipe[REQ, RESP], REQ, RESP, ?, GearsStreams]
     ): HttpBody =
+      // Pings are answered and pongs passed over by the socket itself, which gives neither to who reads it.
+      if !o.autoPongOnPing then notYet("A web socket whose pings are the endpoint's to answer")
+      if !o.ignorePong then notYet("A web socket whose pongs are given to the endpoint")
       HttpBody.Upgrade(new Socket(opened => piped(pipe.asInstanceOf[Stream[REQ] => Stream[RESP]], o, opened)))
 
   private object Listener extends BodyListener[Direct, HttpBody]:

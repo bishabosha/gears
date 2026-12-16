@@ -1,6 +1,7 @@
 package gears.async.http.tapirserver
 
 import gears.async.Async
+import gears.async.AsyncOperations
 import gears.async.Future
 import gears.async.http.Header
 import gears.async.http.Http1
@@ -30,10 +31,13 @@ import gears.async.tls.Tls
 import gears.async.tls.TlsFixtures
 
 import java.nio.charset.StandardCharsets.UTF_8
+import java.util.concurrent.atomic.AtomicInteger
+import scala.concurrent.duration.*
 
 import sttp.model.StatusCode
 import sttp.tapir.CodecFormat
 import sttp.tapir.server.ServerEndpoint
+import sttp.ws.WebSocketFrame
 
 /** Tapir's endpoints served by `TapirServer`, and asked by this module's own client: what the suite of sttp's client
   * does not ask, which is whatever tapir and sttp do not both have a word for.
@@ -111,6 +115,33 @@ class TapirServerSuite extends IoSuite:
         }
       }
 
+  /** One that sends without being sent anything, reads nothing of what it is given, and is pinged often. */
+  private val pushed = AtomicInteger()
+  private def pushing(using AsyncOperations): Served =
+    endpoint.get
+      .in("pushing")
+      .out(
+        webSocketBody[String, CodecFormat.TextPlain, String, CodecFormat.TextPlain](GearsStreams)
+          .autoPing(Some((20.millis, WebSocketFrame.Ping("hi".getBytes(UTF_8)))))
+      )
+      .serverLogicSuccess[Direct] { _ => (_: Stream[String]) =>
+        var n = 0
+        Stream.untilNull[String]:
+          AsyncOperations.sleep(10)
+          n += 1
+          pushed.incrementAndGet()
+          s"push $n"
+      }
+
+  /** One that asks to answer pings itself, which the socket here does. */
+  private val ponging: Served =
+    endpoint.get
+      .in("ponging")
+      .out(
+        webSocketBody[String, CodecFormat.TextPlain, String, CodecFormat.TextPlain](GearsStreams).autoPongOnPing(false)
+      )
+      .serverLogicSuccess[Direct](_ => (received: Stream[String]) => received)
+
   private val whoami: Served =
     endpoint.get
       .in("whoami")
@@ -145,8 +176,8 @@ class TapirServerSuite extends IoSuite:
         }
       }
 
-  private val endpoints =
-    List(hello, version, failing, refusing, events, ticking, reversing, counting, whoami, trailed)
+  private def endpoints(using AsyncOperations) =
+    List(hello, version, failing, refusing, events, ticking, reversing, counting, pushing, ponging, whoami, trailed)
 
   /** The endpoints served, plainly or secured, and where: `body` is given the port. */
   private def serving[T](secure: Boolean = false)(body: Int => (Scope, Async.Spawn) ?=> T)(using
@@ -172,7 +203,7 @@ class TapirServerSuite extends IoSuite:
 
   private val second = HttpClient.Settings(priorKnowledge = true)
 
-  test("an endpoint is answered over HTTP/1.1 and over HTTP/2, and is told which where the connection says") {
+  test("an endpoint is answered over HTTP/1.1 and over HTTP/2, and is told which") {
     Io.run(using backend):
       serving() { port =>
         for settings <- Seq(HttpClient.Settings(), second) do
@@ -183,8 +214,10 @@ class TapirServerSuite extends IoSuite:
         val client = HttpClient(settings = second)
         (1 to 4).map(n => Future(Scope(text(get(client, "http", port, s"/hello?name=$n").body)))).foreach(_.await)
         assertEquals(client.opened, 1)
+        // Which it was is the connection's to say, secured or not.
+        assertEquals(Scope(text(get(HttpClient(), "http", port, "/version").body)), "HTTP/1.1")
+        assertEquals(Scope(text(get(client, "http", port, "/version").body)), "HTTP/2")
       }
-      // The version is what the connection agreed to as it was secured: one that was not secured says nothing of it.
       serving(secure = true) { port =>
         val agreed = HttpClient(TlsFixtures.trusting)
         assertEquals(Scope(text(get(agreed, "https", port, "/version").body)), "HTTP/2")
@@ -290,6 +323,51 @@ class TapirServerSuite extends IoSuite:
           assertEquals(socket.receive(), null)
           assertEquals(socket.closedWith.map(_(0)), Some(1007))
         // And the server goes on.
+        assertEquals(Scope(text(get(client, "http", port, "/hello?name=after").body)), "hello, after")
+      }
+  }
+
+  test("a web socket is read, pinged and stopped whether or not its endpoint reads what it is sent") {
+    Io.run(using backend):
+      serving() { port =>
+        // Asked for by hand, to see the frames themselves: the socket of this module answers a ping and says nothing.
+        Scope:
+          val connection = tcp.connect(IpSocketAddress(IpAddress.IPv4Loopback, port))
+          val asking = s"GET /pushing HTTP/1.1\r\nHost: localhost:$port\r\nUpgrade: websocket\r\n" +
+            "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+          connection.write(ByteChunk.wrap(asking.getBytes(UTF_8)))
+          val seen = new java.io.ByteArrayOutputStream
+          def has(what: String): Boolean = new String(seen.toByteArray, "ISO-8859-1").contains(what)
+          // A ping of the endpoint's (0x89, two bytes, "hi"), the answer to this end's (0x8a, "yo"), and what is pushed.
+          val ping = "\u0089\u0002hi"
+          val pong = "\u008a\u0002yo"
+          var asked = false
+          while !(has(ping) && has(pong) && has("push 3")) do
+            val bytes = connection.readOrNull()
+            assert(bytes != null, s"the connection ended after ${seen.size} bytes")
+            seen.write(bytes.toArray)
+            if !asked && has("\r\n\r\n") then
+              asked = true
+              // This end's ping, masked with zeros as a client's frames must be masked.
+              connection.write(ByteChunk.wrap(Array[Byte](0x89.toByte, 0x82.toByte, 0, 0, 0, 0, 'y', 'o')))
+        // The other end closes: the endpoint's stream, which has no end of its own, is stopped.
+        val client = HttpClient()
+        Scope:
+          val socket = WebSocket.connect(client, s"ws://localhost:$port/pushing")
+          assertEquals(socket.receive(), Text("push 1"))
+          socket.close(1000, "enough")
+          while socket.receive() != null do ()
+        AsyncOperations.sleep(100)
+        val after = pushed.get
+        AsyncOperations.sleep(100)
+        assertEquals(pushed.get, after)
+        // What the socket cannot do for an endpoint fails the request for it, and is not passed over.
+        val refused = Scope:
+          try
+            WebSocket.connect(client, s"ws://localhost:$port/ponging")
+            0
+          catch case e: HttpException => e.status
+        assertEquals(refused, 500)
         assertEquals(Scope(text(get(client, "http", port, "/hello?name=after").body)), "hello, after")
       }
   }
