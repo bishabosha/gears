@@ -152,8 +152,8 @@ object ContentEncoding:
     * already, by its `Content-Encoding` or by its kind, an answer with no body, or a request that accepts none of the
     * ways here.
     */
-  def handler[C^](handler: HttpHandlerOf[C]^{C}, minimum: Int = 1024): HttpHandlerOf[C]^{C} = new HttpHandlerOf[C]:
-    def apply(using s: Scope^, a: Async^)(request: HttpRequest[ByteSource^{s}]): HttpResponse[HttpBody^{s, C}] =
+  def handler[C^](handler: HttpHandlerOf[C]^{C}, minimum: Int = 1024): HttpHandlerOf[C]^{C} =
+    HttpHandler[C]: (request: Incoming^) =>
       val sent =
         request.header("Content-Encoding").map(_.trim).filter(c => c.nonEmpty && !c.equalsIgnoreCase("identity"))
       sent match
@@ -162,13 +162,14 @@ object ContentEncoding:
         case _ =>
           // What reads a compressed body is the request's: it is freed when the request has been answered, which is
           // after the response is written, as the body may be read until then.
-          val asked: HttpRequest[ByteSource^{s}] =
+          val asked: Incoming^{request} =
             if sent.isEmpty then request
             else
-              request.copy(
-                headers = request.headers.filterNot(_.name.equalsIgnoreCase("Content-Encoding")),
-                body = Scope.bracket(decode(request.body))(_.close())
-              )
+              val scope: Scope^{request} = request.scope
+              Incoming(
+                request.head.copy(headers = request.headers.filterNot(_.name.equalsIgnoreCase("Content-Encoding"))),
+                Scope.bracket(using scope)(decode(request.body))(_.close())
+              )(using scope)
           val answer = handler(asked)
           val response: HttpResponse[HttpBody] = answer.copy(body = trusted(answer.body))
           val status = response.status

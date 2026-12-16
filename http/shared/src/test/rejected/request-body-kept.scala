@@ -1,5 +1,5 @@
 //> using scala 3.10.1
-// A handler keeps the body of its request beyond the request, which is the body's scope.
+// A handler keeps the body of its request beyond the request, which the body is of.
 import language.experimental.captureChecking
 
 import gears.async.*
@@ -10,6 +10,6 @@ import gears.async.http.*
 
 def handler: HttpHandler =
   var kept: Option[ByteSource^] = None
-  HttpHandler: (request: HttpRequest[Unit], body: ByteSource^) =>
-    kept = Some(body)
+  HttpHandler: (incoming: Incoming^) =>
+    kept = Some(incoming.body)
     HttpResponse(200)

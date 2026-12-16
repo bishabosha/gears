@@ -24,7 +24,7 @@ final case class ServerSentEvent(
 /** Events sent by a server over a response that stays open, as browsers' `EventSource` reads them.
   * {{{
   * // A server's handler answers with a stream of them, each written as it is emitted:
-  * request => ServerSentEvents.response(Stream.ticks(1.second).map(n => ServerSentEvent(s"tick $n")))
+  * HttpHandler: incoming => ServerSentEvents.response(Stream.ticks(1.second).map(n => ServerSentEvent(s"tick $n")))
   *
   * // A client reads them off a response, for as long as it wants them:
   * Scope:

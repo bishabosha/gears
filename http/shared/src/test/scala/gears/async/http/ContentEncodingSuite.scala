@@ -112,14 +112,14 @@ class ContentEncodingSuite extends IoSuite:
     assertEquals(accepted("X-GZIP"), Some("gzip"))
   }
 
-  private def handler(using AsyncOperations): HttpHandler = ContentEncoding.handler(HttpHandler { (request, body) =>
+  private def handler(using AsyncOperations): HttpHandler = ContentEncoding.handler(HttpHandler { request =>
     request.target match
       case "/text"  => HttpResponse(200, Seq(Header("Content-Type", "text/plain")), HttpBody.Bytes(text))
       case "/small" => HttpResponse(200, Nil, HttpBody.text("too small to be worth it"))
       case "/image" => HttpResponse(200, Seq(Header("Content-Type", "image/png")), HttpBody.Bytes(text))
-      case "/echo"  => HttpResponse(200, Seq(Header("Vary", "Origin")), HttpBody.Streamed(body.reads))
+      case "/echo"  => HttpResponse(200, Seq(Header("Vary", "Origin")), HttpBody.Streamed(request.body.reads))
       case "/sent"  =>
-        val length = Http1.all(body).length
+        val length = Http1.all(request.body).length
         HttpResponse(200, Nil, HttpBody.text(s"$length ${request.header("Content-Encoding")}"))
       case "/events" =>
         var sent = 0

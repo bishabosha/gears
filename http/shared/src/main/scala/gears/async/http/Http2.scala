@@ -699,22 +699,22 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
           pseudo(":authority").orElse(Http1.header(head, "host")).getOrElse(""),
           path,
           headers,
-          limited
-        )
+          NoBody
+        ) -> limited
     request match
       case None =>
         // Not a request: the stream is given up, and the connection is not.
         write(ResetStream, 0, flow.id, intBytes(Protocol))
-      case Some(request) =>
+      case Some((request, body)) =>
         // The request's own scope: its body is of it, and so may its answer be, which is written before it ends.
         Scope:
-          val lent = request.copy(body = Lent(request.body))
+          val incoming = Incoming(request, Lent(body))
           val declared = Http1.header(head, "content-length").flatMap(_.trim.toLongOption)
           val response =
             if declared.exists(_ > maxBody) then
               HttpResponse(413, Nil, HttpBody.text(s"A body of more than $maxBody bytes"))
             else
-              try handler(lent)
+              try handler(incoming)
               catch
                 case e: CancellationException => throw e
                 case e: HttpException         => HttpResponse(e.status, Nil, HttpBody.text(e.getMessage))

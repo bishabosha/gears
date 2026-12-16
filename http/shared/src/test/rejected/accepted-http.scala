@@ -25,19 +25,35 @@ def ask(using Io[IpStreams & Resolving], StreamApp.IoSupport, Async^): Int =
 
 // A handler whose responses are made of what the application has: a stream of its own.
 // It answers with the body it was sent, too: the body is of the request, and so may the answer be.
-def handler(ticks: Stream[Chunk[Byte]]^): HttpHandlerOf[{ticks}]^{ticks} =
-  HttpHandler[{ticks}]: (request: HttpRequest[Unit], body: ByteSource^) =>
-    request.target match
-      case "/ticks" => HttpResponse(200, Nil, HttpBody.Streamed(ticks))
-      case "/echo"  => HttpResponse(200, Nil, HttpBody.Streamed(body.reads))
-      case "/all"   => HttpResponse(200, Nil, HttpBody.Bytes(Http1.all(body)))
-      case "/ws"    => WebSocket.accept(request)(socket => socket.messages.evalSink(socket.send).foreachDrop)
-      case _        => HttpResponse(404)
+def handler(ticks: Stream[Chunk[Byte]]^): HttpHandlerOf[{ticks}]^{ticks} = HttpHandler: incoming =>
+  incoming.target match
+    case "/ticks" => HttpResponse(200, Nil, HttpBody.Streamed(ticks))
+    case "/echo"  => HttpResponse(200, Nil, HttpBody.Streamed(incoming.body.reads))
+    case "/all"   => HttpResponse(200, Nil, HttpBody.Bytes(Http1.all(incoming.body)))
+    case "/ws"    => WebSocket.accept(incoming.head)(socket => socket.messages.evalSink(socket.send).foreachDrop)
+    case _        => HttpResponse(404)
 
-// A handler written out, with the request whole.
-def whole: HttpHandler = new HttpHandlerOf[{}]:
-  def apply(using s: Scope^, a: Async^)(request: HttpRequest[ByteSource^{s}]): HttpResponse[HttpBody^{s}] =
-    HttpResponse(200, request.headers, HttpBody.Source(request.body))
+// The request whole, and what is made of its body by reading it.
+def whole: HttpHandler = HttpHandler: incoming =>
+  val request = incoming.request
+  HttpResponse(200, request.headers, HttpBody.Source(request.body))
+
+def sized: HttpHandler = HttpHandler: incoming =>
+  val request: HttpRequest[Int] = incoming.read(body => Http1.all(body).length)
+  HttpResponse(200, Nil, HttpBody.text(request.body.toString))
+
+// A handler of plain data, which may be kept.
+def remembering: HttpHandler =
+  var last: Option[HttpRequest[String]] = None
+  HttpHandler.of(body => String(Http1.all(body), "UTF-8")): request =>
+    val before = last
+    last = Some(request)
+    HttpResponse(200, Nil, HttpBody.text(before.fold("")(_.body)))
+
+// A handler over another, which passes on a request of its own making.
+def passing[C^](inner: HttpHandlerOf[C]^{C}): HttpHandlerOf[C]^{C} = HttpHandler[C]: (incoming: Incoming^) =>
+  val scope: Scope^{incoming} = incoming.scope
+  inner(Incoming(incoming.head.copy(target = "/echo"), incoming.body)(using scope))
 
 def serve(listener: StreamServer^, ticks: Stream[Chunk[Byte]]^, shutdown: Shutdown)(using Io[Interface], Async^): Unit =
   HttpServer.serve(listener, ContentEncoding.handler(handler(ticks)), shutdown = shutdown)

@@ -37,45 +37,85 @@ object HttpResponse:
   /** A response of `status` with no body. */
   def apply(status: Int): HttpResponse[HttpBody] = HttpResponse(status, Nil, HttpBody.Empty)
 
+/** What a request has for a body where it is its head alone: no body is there to be read from it. */
+sealed trait NoBody
+
+case object NoBody extends NoBody
+
+/** A request as a server gives it to a handler: its head, and its body as it comes.
+  *
+  * It is what the body is of. The body can be read for as long as the request is being answered, and is the answer's to
+  * be made of, as one that sends back what it was sent is. Neither it nor anything made of it can be kept: nothing that
+  * outlives the request can hold what is of it, and a body that is read after its request fails.
+  *
+  * `scope` is the request's own: what is opened in it is closed once the request has been answered.
+  */
+final class Incoming(val head: HttpRequest[NoBody], source: ByteSource^)(using within: Scope^):
+
+  /** The body, to be read to its end or as much of it as is wanted. */
+  def body: ByteSource^{this} = source
+
+  /** The scope the request is answered in, which ends when it has been. */
+  def scope: Scope^{this} = within
+
+  def method: String = head.method
+  def scheme: String = head.scheme
+  def authority: String = head.authority
+  def target: String = head.target
+  def headers: Seq[Header] = head.headers
+  def header(name: String): Option[String] = head.header(name)
+
+  /** The request with what `make` makes of its body: `make` is given the body itself, and may read it. What it makes is
+    * of this request where it is made of the body, and of nothing where it is not, as text that was read is.
+    * {{{
+    * val request: HttpRequest[String] = incoming.read(body => String(Http1.all(body), "UTF-8"))
+    * }}}
+    */
+  def read[A](make: ByteSource^{this} => A): HttpRequest[A] = head.copy(body = make(body))
+
+  /** The request whole, its body still to be read. */
+  def request: HttpRequest[ByteSource^{this}] = read(body => body)
+
 /** What a server makes of a request. It runs as gears code does, and may suspend.
+  * {{{
+  * val handler = HttpHandler: incoming =>
+  *   incoming.target match
+  *     case "/echo" => HttpResponse(200, Nil, HttpBody.Source(incoming.body))
+  *     case _       => HttpResponse(404)
+  * }}}
+  * Its answer may be made of the request, and is written before the request is over. A handler is made of `C`, as are
+  * its responses where they are not of the request: one that uses nothing that is tracked is an `HttpHandler`.
   *
-  * Each request is served in a scope of its own (`s`), which its body is of: the body can be read for as long as the
-  * request is being answered, and is the answer's to be made of, as one that sends back what it was sent is. It cannot
-  * be kept: nothing that outlives the request can hold what is of the request's scope, and a body that is read after
-  * its request fails.
-  *
-  * A handler is made of `C`, as are its responses where they are not of the request: one that uses nothing that is
-  * tracked is an `HttpHandler`. It is written out as this trait where it wants the request whole, and as a function of
-  * the request's head and its body, with `HttpHandler(...)`, otherwise.
+  * It is a trait, and not the function it is made from, so that it is asked with the `Async` of whoever asks it: a
+  * function that takes its `Async` from where it is, kept as a value where there is one already, would be given that
+  * one there and then, and run with it ever after.
   */
 trait HttpHandlerOf[C^]:
-  def apply(using s: Scope^, a: Async^)(request: HttpRequest[ByteSource^{s}]): HttpResponse[HttpBody^{s, C}]
+  def apply(incoming: Incoming^)(using a: Async^): HttpResponse[HttpBody^{incoming, C}]
 
 /** A handler made of nothing that is tracked. */
 type HttpHandler = HttpHandlerOf[{}]
 
 object HttpHandler:
 
-  /** A handler from a function of a request's head and its body. The body is the call's own: it may be read, and
-    * answered with, and not kept.
-    *
-    * {{{
-    * HttpHandler: (request, body) =>
-    *   request.target match
-    *     case "/echo" => HttpResponse(200, Nil, HttpBody.Source(body))
-    *     case _       => HttpResponse(404)
-    * }}}
-    *
-    * In code that is capture checked the body's type is written, `(request: HttpRequest[Unit], body: ByteSource^)`,
-    * where the answer is made of it.
-    */
+  /** A handler from a function of the request. */
   def apply[C^](
-      answer: (a: Async^) ?->{C} (request: HttpRequest[Unit], body: ByteSource^) ->{a, C} HttpResponse[
-        HttpBody^{body, C}
-      ]
+      answer: (a: Async^) ?->{C} (incoming: Incoming^) ->{a, C} HttpResponse[HttpBody^{incoming, C}]
   ): HttpHandlerOf[C]^{C} = new HttpHandlerOf[C]:
-    def apply(using s: Scope^, a: Async^)(request: HttpRequest[ByteSource^{s}]): HttpResponse[HttpBody^{s, C}] =
-      answer(request.copy(body = ()), request.body)
+    def apply(incoming: Incoming^)(using a: Async^): HttpResponse[HttpBody^{incoming, C}] = answer(incoming)
+
+  /** A handler of requests whose bodies are made into an `A` before it is asked: a function of plain data. What `make`
+    * makes cannot be of the body it is given.
+    * {{{
+    * HttpHandler.of(body => String(Http1.all(body), "UTF-8")): request =>
+    *   HttpResponse(200, Nil, HttpBody.text(request.body.reverse))
+    * }}}
+    */
+  def of[C^, A](make: (a: Async^) ?->{C} (body: ByteSource^) ->{a, C} A)(
+      answer: (a: Async^) ?->{C} HttpRequest[A] ->{a, C} HttpResponse[HttpBody^{C}]
+  ): HttpHandlerOf[C]^{C} = new HttpHandlerOf[C]:
+    def apply(incoming: Incoming^)(using a: Async^): HttpResponse[HttpBody^{incoming, C}] =
+      answer(incoming.read(body => make(body)))
 
 /** The body of a request, as it is lent to a handler: read through to what it is of until the request has been
   * answered, and a failure to read after that.

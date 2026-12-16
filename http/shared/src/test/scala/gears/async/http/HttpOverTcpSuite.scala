@@ -20,13 +20,13 @@ class HttpOverTcpSuite extends IoSuite:
   private def utf8(source: ByteSource)(using Async): String = new String(Http1.all(source), "UTF-8")
 
   /** Answers with what it was asked, and echoes a body: in one piece, or as a stream of no known length. */
-  private val handler: HttpHandler = HttpHandler: (request, body) =>
+  private val handler: HttpHandler = HttpHandler: request =>
     request.target match
       case "/hello" =>
         val text = s"${request.method} ${request.scheme}://${request.authority.takeWhile(_ != ':')}${request.target}"
         HttpResponse(200, Seq(Header("Content-Type", "text/plain")), HttpBody.text(text))
-      case "/echo"   => HttpResponse(200, Nil, HttpBody.Bytes(Http1.all(body)))
-      case "/stream" => HttpResponse(200, Nil, HttpBody.Streamed(body.reads))
+      case "/echo"   => HttpResponse(200, Nil, HttpBody.Bytes(Http1.all(request.body)))
+      case "/stream" => HttpResponse(200, Nil, HttpBody.Streamed(request.body.reads))
       case "/unread" => HttpResponse(202, Nil, HttpBody.Empty)
       case "/fails"  => throw new IllegalStateException("not for a client to read")
       case _         => HttpResponse(404)

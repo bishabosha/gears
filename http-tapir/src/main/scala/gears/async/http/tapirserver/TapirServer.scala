@@ -75,8 +75,8 @@ object TapirServer:
       interceptors,
       _ => ()
     )
-    HttpHandler: (head, body) =>
-      val request = head.copy(body = body)
+    HttpHandler: incoming =>
+      val request = incoming.request
       interpreter(Request(request, uri(request), AttributeMap.Empty)) match
         case RequestResult.Response(response, _) =>
           HttpResponse(

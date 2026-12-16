@@ -10,7 +10,7 @@ import gears.async.http.*
 
 def handler: HttpHandler =
   var last: Option[HttpBody^] = None
-  HttpHandler: (request: HttpRequest[Unit], body: ByteSource^) =>
+  HttpHandler: (incoming: Incoming^) =>
     val before = last
-    last = Some(HttpBody.Source(body))
+    last = Some(HttpBody.Source(incoming.body))
     HttpResponse(200, Nil, before.getOrElse(HttpBody.Empty))

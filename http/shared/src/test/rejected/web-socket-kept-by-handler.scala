@@ -10,4 +10,4 @@ import gears.async.http.*
 
 def handler: HttpHandler =
   var kept: Option[WebSocket] = None
-  HttpHandler((request, body) => WebSocket.accept(request)(socket => kept = Some(socket)))
+  HttpHandler((incoming: Incoming^) => WebSocket.accept(incoming.head)(socket => kept = Some(socket)))

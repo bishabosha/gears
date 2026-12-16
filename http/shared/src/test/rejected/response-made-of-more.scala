@@ -1,5 +1,5 @@
 //> using scala 3.10.1
-// A handler answers with a stream of the application's, and says its responses are made of nothing.
+// A handler answers with a stream of the application, and says its responses are made of nothing.
 import language.experimental.captureChecking
 
 import gears.async.*
@@ -9,4 +9,4 @@ import gears.async.streams.net.{Connection, StreamServer}
 import gears.async.http.*
 
 def handler(ticks: Stream[Chunk[Byte]]^): HttpHandler =
-  HttpHandler((request, body) => HttpResponse(200, Nil, HttpBody.Streamed(ticks)))
+  HttpHandler((incoming: Incoming^) => HttpResponse(200, Nil, HttpBody.Streamed(ticks)))

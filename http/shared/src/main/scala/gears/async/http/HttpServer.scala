@@ -117,7 +117,7 @@ object HttpServer:
               session.within(settings.requestTimeout) // which securing the connection is within, too
               val served = Stream.evalSink {
                 val connection = if tls == null then accepted else tls.secure(accepted)
-                serve(connection, secure = tls != null, handler, settings, shutdown, session)
+                serveSession(connection, secure = tls != null, handler, settings, shutdown, session)
               }
               // The session's waits, each over when its time is out, or when the server is stopping.
               val watch = session.alarm.expiries.evalSink { _ =>
@@ -158,10 +158,10 @@ object HttpServer:
     * connection or one of them says it is the last, and then ends its output. `secure` says whether the connection is a
     * secured one, which a request's scheme is by.
     */
-  def serve[C^](connection: Connection^, secure: Boolean, handler: HttpHandlerOf[C]^{C})(using Async^): Unit =
-    serve(connection, secure, handler, Settings(), Shutdown(), null)
+  def serveConnection[C^](connection: Connection^, secure: Boolean, handler: HttpHandlerOf[C]^{C})(using Async^): Unit =
+    serveSession(connection, secure, handler, Settings(), Shutdown(), null)
 
-  private def serve[C^](
+  private def serveSession[C^](
       connection: Connection^,
       secure: Boolean,
       handler: HttpHandlerOf[C]^{C},
@@ -281,16 +281,19 @@ object HttpServer:
               framed.readOrNull()
       // The request's own scope: its body is of it, and so may its answer be, which is written before it ends.
       Scope:
-        val request = HttpRequest(
-          head.method,
-          if secure then "https" else "http",
-          head.header("Host").getOrElse(""),
-          head.target,
-          head.headers.filterNot(header => Own.exists(header.name.equalsIgnoreCase)),
+        val incoming = Incoming(
+          HttpRequest(
+            head.method,
+            if secure then "https" else "http",
+            head.header("Host").getOrElse(""),
+            head.target,
+            head.headers.filterNot(header => Own.exists(header.name.equalsIgnoreCase)),
+            NoBody
+          ),
           Lent(body)
         )
         val response =
-          try handler(request)
+          try handler(incoming)
           catch
             case e: CancellationException => throw e
             case e: HttpException         => HttpResponse(e.status, Nil, HttpBody.text(e.getMessage))

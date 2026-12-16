@@ -30,7 +30,7 @@ final class WebSocketException(message: String, val code: Int) extends IOExcepti
 /** A web socket (RFC 6455): messages each way over one connection, for as long as both ends want.
   * {{{
   * // A server's handler agrees to one, and serves it:
-  * request => WebSocket.accept(request) { socket =>
+  * HttpHandler: incoming => WebSocket.accept(incoming.head) { socket =>
   *   socket.messages.foreach(message => socket.send(message))  // until the client closes
   * }
   *
