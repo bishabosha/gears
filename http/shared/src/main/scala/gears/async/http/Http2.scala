@@ -84,13 +84,14 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
   private final class Flow(val id: Int, var sendWindow: Long):
     val inbound = ArrayDeque[Array[Byte]]()
     var head: Seq[Header] | Null = null
+    var trailers = Seq.empty[Header] // what came after the body
     var ended = false // the peer has sent all it will
+    var sent = false // and so has this end
     var reset: IOException | Null = null
     var window = Window // how much more the peer may send
     var consumed = 0 // what was taken and not yet said to be
     var released = false
     var dropped = false // let go of from this end, which the peer is to be told whatever it has sent
-    var closed = false // this end has sent all it will
     var due = Long.MaxValue // a client's: when whoever waits on the stream has waited long enough
     var late = false // it has
 
@@ -292,7 +293,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
           if flow.head == null || flow.head.nn.exists(h => h.name == ":status" && h.value.startsWith("1")) then
             flow.head = headers
           else if !last then error("Headers in the middle of a stream that are not its last", Protocol)
-          // else what follows a body, which nothing here is made of
+          else flow.trailers = plain(headers) // what follows a body
           if last then flow.ended = true
           false
         else if client || ((stream & 1) == 1 && stream <= lastPeerStream) then false // of a stream done with here
@@ -441,6 +442,11 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       offset += size
       first = false
     put(out.toByteArray)
+    if last then
+      synchronized {
+        val flow = streams.get(stream)
+        if flow != null then flow.sent = true
+      }
 
   /** Writes `bytes` as the data of `flow`, as the peer has room for it, waiting where it has none. */
   private def putData(flow: Flow, bytes: Array[Byte], last: Boolean)(using Async^): Unit =
@@ -458,6 +464,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       }
       val end = last && offset + size == bytes.length
       put(framed(Data, if end then EndStream else 0, flow.id, bytes, offset, size))
+      if end then synchronized(flow.sent = true)
       offset += size
     if last && bytes.length == 0 then
       synchronized {
@@ -465,6 +472,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
         if failure != null then throw failure.nn
       }
       write(Data, EndStream, flow.id, Array.emptyByteArray)
+      synchronized(flow.sent = true)
 
   /** Says that `count` bytes were taken, of `flow` and of the connection: the peer is told it has room again once it is
     * worth telling.
@@ -493,7 +501,10 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       put(out.toByteArray)
 
   /** What the peer sends of a stream, as it comes. */
-  private final class Body(flow: Flow) extends ByteSource:
+  private final class Body(flow: Flow) extends ReceivedBody:
+    def trailers: Seq[Header] =
+      Http2.this.synchronized(if flow.inbound.isEmpty && flow.ended then flow.trailers else Nil)
+
     def readOrNull()(using Async^): Chunk[Byte] | Null =
       waitingUntil(flow, bodyWithin)
       await(!flow.inbound.isEmpty || flow.ended || flow.reset != null || dead || flow.late)
@@ -514,7 +525,10 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
   private final class Sink(flow: Flow) extends Http1.Framed:
     def write(bytes: Chunk[Byte])(using Async^): Unit =
       if bytes.size > 0 then putData(flow, bytes.toArray, last = false)
-    def end()(using Async^): Unit = putData(flow, Array.emptyByteArray, last = true)
+    def end(trailers: Seq[Header] = Nil)(using Async^): Unit =
+      val sent = plain(trailers)
+      if sent.isEmpty then putData(flow, Array.emptyByteArray, last = true)
+      else putHeaders(flow.id, sent, last = true)
 
   /** A stream as a connection, for the protocol it was asked for as: what is read is what the peer sends of it, and
     * what is written is sent as the peer has room. Its ends are the stream's, and the connection's own are not touched:
@@ -524,15 +538,10 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     private val source = new Body(flow)
     def readOrNull()(using Async^): Chunk[Byte] | Null = source.readOrNull()
     def write(bytes: Chunk[Byte])(using Async^): Unit =
-      if synchronized(flow.closed) then throw new IOException("Nothing more is written of a stream that was ended")
+      if synchronized(flow.sent) then throw new IOException("Nothing more is written of a stream that was ended")
       if bytes.size > 0 then putData(flow, bytes.toArray, last = false)
     def endOfOutput()(using Async^): Unit =
-      val first = synchronized {
-        val was = flow.closed
-        flow.closed = true
-        !was
-      }
-      if first then putData(flow, Array.emptyByteArray, last = true)
+      if !synchronized(flow.sent) then putData(flow, Array.emptyByteArray, last = true)
     def abandon(): Unit = synchronized { flow.dropped = true }
     def reset(): Unit = synchronized { flow.dropped = true }
     def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = connection.localAddress
@@ -541,10 +550,11 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     def readUntil(nanoTime: Long): Unit = ()
     def writeWithin(limit: FiniteDuration | Null): Unit = ()
 
-  private def body(flow: Flow): ByteSource^{this} =
-    if synchronized(flow.ended && flow.inbound.isEmpty) then Http1.Empty else new Body(flow)
+  private def body(flow: Flow): ReceivedBody^{this} = new Body(flow)
 
-  /** Lets go of a stream: the peer is told to stop, if it has not sent all of it, and what it had sent is dropped. */
+  /** Lets go of a stream: the peer is told that it is over, if either end has not sent all of it, and what the peer had
+    * sent is dropped.
+    */
   private def release(flow: Flow, code: Int)(using Async^): Unit =
     val (tell, left) = synchronized {
       if flow.released then (false, 0)
@@ -554,7 +564,8 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
         var left = 0
         flow.inbound.forEach(bytes => left += bytes.length)
         flow.inbound.clear()
-        ((flow.dropped || !flow.ended) && flow.reset == null && failure == null, left)
+        // Told unless both ends have sent all they will: a stream one end has not ended is cut, and is said to be.
+        ((flow.dropped || !(flow.ended && flow.sent)) && flow.reset == null && failure == null, left)
     }
     try
       if tell then write(ResetStream, 0, flow.id, intBytes(code))
@@ -719,7 +730,13 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     * connection, or leaves it with nothing under way after this end has said it is leaving (`goAway`). `busy` is told
     * whether anything is under way, as that changes.
     */
-  def serve[C^](secure: Boolean, handler: HttpHandlerOf[C]^{C}, maxBody: Long, busy: Boolean => Unit)(using
+  def serve[C^](
+      secure: Boolean,
+      info: ConnectionInfo,
+      handler: HttpHandlerOf[C]^{C},
+      maxBody: Long,
+      busy: Boolean => Unit
+  )(using
       Async^
   ): Unit =
     if !need(Preface.length) then throw new IOException("The connection ended before it began")
@@ -736,12 +753,17 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
           val serving = flow
           busy(true)
           Future {
-            try respond(serving, secure, handler, maxBody)
+            // What the client is told if the stream is let go before its response has ended: that it was cut, where
+            // the response failed, which is how it knows that what it has is not all of it.
+            var code = NoError
+            try respond(serving, secure, info, handler, maxBody)
             catch
-              case e: CancellationException => throw e
-              case e: IOException           => () // the stream's, or the connection's: there is nobody to tell
+              case e: CancellationException =>
+                code = Cancel
+                throw e
+              case NonFatal(e) => code = Internal // the response's, or the connection's, where nobody is left to tell
             finally
-              try release(serving, NoError)
+              try release(serving, code)
               catch case _: CancellationException => ()
               if active == 0 then busy(false)
           }
@@ -751,7 +773,13 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     val ended = synchronized(failure)
     if ended != null && !synchronized(finished) then throw ended
 
-  private def respond[C^](flow: Flow, secure: Boolean, handler: HttpHandlerOf[C]^{C}, maxBody: Long)(using
+  private def respond[C^](
+      flow: Flow,
+      secure: Boolean,
+      info: ConnectionInfo,
+      handler: HttpHandlerOf[C]^{C},
+      maxBody: Long
+  )(using
       Async^
   ): Unit =
     val head = flow.head.nn
@@ -798,7 +826,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       case Some((request, body)) =>
         // The request's own scope: its body is of it, and so may its answer be, which is written before it ends.
         Scope:
-          val incoming = Incoming(request, Lent(body))
+          val incoming = Incoming(request, Lent(body), info)
           val declared =
             if protocol.nonEmpty then None else Http1.header(head, "content-length").flatMap(_.trim.toLongOption)
           val response =
@@ -850,9 +878,9 @@ private[http] object Http2:
     i == count
 
   /** What a server answered a request with, over a connection that speaks HTTP/2. */
-  final class Answer(val status: Int, val headers: Seq[Header], lent: ByteSource^, val stream: Int):
+  final class Answer(val status: Int, val headers: Seq[Header], lent: ReceivedBody^, val stream: Int):
     // Trusted: the body is the answer's, which is the connection's.
-    val body: ByteSource = unsafeAssumePure(lent)
+    val body: ReceivedBody = unsafeAssumePure(lent)
 
   /** What a server answered a request for a stream to be another protocol's with, and the stream. */
   final class Tunnelled(val status: Int, val headers: Seq[Header], lent: Connection^, val stream: Int):
@@ -881,6 +909,7 @@ private[http] object Http2:
 
   inline val NoError = 0
   private inline val Protocol = 1
+  private inline val Internal = 2
   private inline val FlowControl = 3
   private inline val StreamClosed = 5
   private inline val FrameSize = 6

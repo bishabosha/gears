@@ -136,12 +136,15 @@ object ContentEncoding:
     case HttpBody.Source(source, _)   => unsafeAssumePure(source.reads)
     case HttpBody.Streamed(stream, _) => unsafeAssumePure(stream)
     case HttpBody.Listened(body, _)   => stream(unsafeAssumePure(body))
+    case HttpBody.Trailed(body, _)    => stream(unsafeAssumePure(body))
     case HttpBody.Upgrade(_)          => Stream()
 
   private def encoded(coding: String, body: HttpBody)(using Async^): HttpBody = body match
     case HttpBody.Bytes(bytes)          => HttpBody.Bytes(encode(coding, bytes))
     case HttpBody.Listened(body, after) =>
       unsafeAssumePure(HttpBody.Listened(encoded(coding, unsafeAssumePure(body)), after))
+    case HttpBody.Trailed(body, trailers) =>
+      unsafeAssumePure(HttpBody.Trailed(encoded(coding, unsafeAssumePure(body)), trailers))
     case other => unsafeAssumePure(HttpBody.Streamed(encode(coding)(stream(other))))
 
   /** `handler`, with bodies compressed on their way in and out.
@@ -168,7 +171,8 @@ object ContentEncoding:
               val scope: Scope^{request} = request.scope
               Incoming(
                 request.head.copy(headers = request.headers.filterNot(_.name.equalsIgnoreCase("Content-Encoding"))),
-                Scope.bracket(using scope)(decode(request.body))(_.close())
+                ReceivedBody(Scope.bracket(using scope)(decode(request.body))(_.close()), request.body),
+                request.connection
               )(using scope)
           val answer = handler(asked)
           val response: HttpResponse[HttpBody] = answer.copy(body = trusted(answer.body))

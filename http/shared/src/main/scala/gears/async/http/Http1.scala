@@ -148,7 +148,7 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
     ResponseHead(first.substring(9, 12).toInt, headers(first.length + 2), first.substring(0, 8))
 
   /** The body of the request whose head was just read: its bytes, to its end. */
-  def requestBody(head: RequestHead): ByteSource^{this} =
+  def requestBody(head: RequestHead): ReceivedBody^{this} =
     framed(head.headers) match
       case Framing.Chunked   => body(new ChunkedBody)
       case Framing.Length(n) => if n == 0 then Empty else body(new FixedBody(n))
@@ -157,7 +157,7 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
   /** The body of the response whose head was just read, which answers a request of `method`. One that says neither its
     * length nor that it is in chunks goes on until the server ends the connection.
     */
-  def responseBody(method: String, head: ResponseHead): ByteSource^{this} =
+  def responseBody(method: String, head: ResponseHead): ReceivedBody^{this} =
     val code = head.status
     if method == "HEAD" || code < 200 || code == 204 || code == 304 then Empty
     else
@@ -166,7 +166,7 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
         case Framing.Length(n) => if n == 0 then Empty else body(new FixedBody(n))
         case Framing.None      => body(new RestBody)
 
-  private def body(next: Body^{this}): ByteSource^{this} =
+  private def body(next: Body^{this}): ReceivedBody^{this} =
     reading = next
     next
 
@@ -191,7 +191,9 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
       from += count
       ByteChunk.wrap(bytes)
 
-  private sealed trait Body extends ByteSource:
+  private sealed trait Body extends ReceivedBody:
+    def trailers: Seq[Header] = Nil
+
     /** Whether all of it has been taken, though its end may not have been read yet. */
     def atEnd: Boolean = false
 
@@ -221,6 +223,8 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
     private var left = 0L // of the chunk being read
     private var ended = false
     private var begun = false
+    private var trailing = Seq.empty[Header]
+    override def trailers: Seq[Header] = trailing
 
     private def size()(using Async^): Long =
       val text = line(maxHead)
@@ -242,8 +246,8 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
           begun = true
           left = size()
         if left == 0 then
-          // What trails the last chunk is headers, which are dropped, to an empty line.
-          headers(0)
+          // What trails the last chunk is headers, to an empty line: but for what only a head may say.
+          trailing = headers(0).filterNot(header => HttpServer.Own.exists(header.name.equalsIgnoreCase))
           ended = true
           if reading eq this then reading = null
           null
@@ -256,13 +260,7 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
   private def write(text: StringBuilder)(using Async^): Unit =
     connection.write(ByteChunk.wrap(text.toString.getBytes(StandardCharsets.ISO_8859_1)))
 
-  private def put(text: StringBuilder, headers: Seq[Header]): Unit =
-    for header <- headers do
-      // A line's end within a name or a value would begin another header, or another message.
-      if !token(header.name, 0, header.name.length) || header.value.exists(c => c == '\r' || c == '\n' || c == 0) then
-        throw new IllegalArgumentException(s"Not a header that can be written: `${shown(header.name)}`")
-      text.append(header.name).append(": ").append(header.value).append("\r\n")
-    text.append("\r\n")
+  private def put(text: StringBuilder, headers: Seq[Header]): Unit = Http1.put(text, headers)
 
   /** The connection, for another protocol to be spoken over it once HTTP has agreed to: what it reads begins with
     * whatever was read from the connection after the last head and not taken. Nothing more is to be asked of this.
@@ -324,10 +322,19 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
             else connection.write(bytes)
 
     /** Ends the body: fails if it was to be of a length, and was given less. */
-    def end()(using Async^): Unit = length match
+    def end(trailers: Seq[Header] = Nil)(using Async^): Unit = length match
       case Some(length) =>
         if written != length then throw new IOException(s"A body of $length bytes was given $written")
-      case None => if framed then connection.write(LastChunk)
+      case None =>
+        if framed then
+          // What says how the message is framed, or what becomes of the connection, is not for a trailer to say.
+          val sent = trailers.filterNot(header => HttpServer.Own.exists(header.name.equalsIgnoreCase))
+          if sent.isEmpty then connection.write(LastChunk)
+          else
+            val text = new StringBuilder(128)
+            text.append("0\r\n")
+            Http1.put(text, sent)
+            connection.write(ByteChunk.wrap(text.toString.getBytes(StandardCharsets.ISO_8859_1)))
 
   /** Where the body of the message whose head was just written is written. */
   def bodySink(length: Option[Long], framed: Boolean = true): BodySink^{this} = new BodySink(length, framed)
@@ -349,7 +356,16 @@ object Http1:
 
   /** Where a body is written, and said to be at its end. */
   trait Framed extends ByteSink:
-    def end()(using Async^): Unit
+    /** Ends the body, with `trailers` after it where they can be sent. */
+    def end(trailers: Seq[Header] = Nil)(using Async^): Unit
+
+  private def put(text: StringBuilder, headers: Seq[Header]): Unit =
+    for header <- headers do
+      // A line's end within a name or a value would begin another header, or another message.
+      if !token(header.name, 0, header.name.length) || header.value.exists(c => c == '\r' || c == '\n' || c == 0) then
+        throw new IllegalArgumentException(s"Not a header that can be written: `${shown(header.name)}`")
+      text.append(header.name).append(": ").append(header.value).append("\r\n")
+    text.append("\r\n")
 
   private inline val TooLong = 431
   private inline val NotSpoken = 505
@@ -357,8 +373,9 @@ object Http1:
   private val LastChunk = ByteChunk.wrap("0\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1))
 
   /** A body of no bytes. */
-  val Empty: ByteSource = new ByteSource:
+  val Empty: ReceivedBody = new ReceivedBody:
     def readOrNull()(using Async^): Chunk[Byte] | Null = null
+    def trailers: Seq[Header] = Nil
 
   /** A body that is `bytes`. */
   def bytes(bytes: Array[Byte]): ByteSource = new ByteSource:

@@ -53,7 +53,7 @@ def remembering: HttpHandler =
 // A handler over another, which passes on a request of its own making.
 def passing[C^](inner: HttpHandlerOf[C]^{C}): HttpHandlerOf[C]^{C} = HttpHandler[C]: (incoming: Incoming^) =>
   val scope: Scope^{incoming} = incoming.scope
-  inner(Incoming(incoming.head.copy(target = "/echo"), incoming.body)(using scope))
+  inner(Incoming(incoming.head.copy(target = "/echo"), incoming.body, incoming.connection)(using scope))
 
 def serve(listener: StreamServer^, ticks: Stream[Chunk[Byte]]^, shutdown: Shutdown)(using Io[Interface], Async^): Unit =
   HttpServer.serve(listener, ContentEncoding.handler(handler(ticks)), shutdown = shutdown)
