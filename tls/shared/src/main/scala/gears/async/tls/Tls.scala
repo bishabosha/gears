@@ -79,6 +79,13 @@ trait TlsClient:
   )(using s: Scope^, a: Async^): SecureConnection^{s, this} =
     Scope.extend(secure(tcp.connect(host, port), host))
 
+  /** A connection as `connect(host, port)` makes it, whose socket opens with `options`. */
+  final def connect(host: String, port: Int, options: gears.async.io.SocketOptions)(using
+      io: Io[IpStreams & Resolving],
+      support: StreamApp.IoSupport
+  )(using s: Scope^, a: Async^): SecureConnection^{s, this} =
+    Scope.extend(secure(tcp.connect(host, port, options), host))
+
 /** What an application secures the connections it accepts with. */
 trait TlsServer:
 
