@@ -638,7 +638,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       Async^
   ): Unit =
     if !need(Preface.length) then throw new IOException("The connection ended before it began")
-    if !java.util.Arrays.equals(held, from, from + Preface.length, Preface, 0, Preface.length) then
+    if !prefaced(held, from, Preface.length) then
       throw new Http2Exception("A connection that does not begin as HTTP/2 does", Protocol)
     from += Preface.length
     start()
@@ -735,6 +735,12 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
             answer.body.writeTo(new Sink(flow))
 
 private[http] object Http2:
+
+  /** Whether the `count` bytes of `bytes` from `at` are those a client's connection begins with, as far as they go. */
+  private[http] def prefaced(bytes: Array[Byte], at: Int, count: Int): Boolean =
+    var i = 0
+    while i < count && bytes(at + i) == Preface(i) do i += 1
+    i == count
 
   /** What a server answered a request with, over a connection that speaks HTTP/2. */
   final class Answer(val status: Int, val headers: Seq[Header], lent: ByteSource^, val stream: Int):

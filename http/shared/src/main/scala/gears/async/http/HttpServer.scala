@@ -182,7 +182,7 @@ object HttpServer:
       else
         seen = seen ++ chunk.toArray
         val most = math.min(seen.length, Http2.Preface.length)
-        matching = java.util.Arrays.equals(seen, 0, most, Http2.Preface, 0, most)
+        matching = Http2.prefaced(seen, 0, most)
     if agreed || (matching && seen.length >= Http2.Preface.length) then
       val http2 = new Http2(connection, client = false, seen, settings.maxHead)
       if session != null then
