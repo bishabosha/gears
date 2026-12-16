@@ -1,0 +1,121 @@
+# A request's body is of its request's scope
+
+A design sketch, not yet built. It closes the one misuse of the HTTP interface that capture checking does not catch
+today: a handler that keeps its request's body beyond the request (`http/shared/src/test/rejected/uncaught-request-body-kept.scala`).
+
+Everything below was compiled with Scala 3.10.1 against a cut-down request type (`Req`, `Res`), each case in a file of
+its own, the accepted ones with no errors at all. It was not tried against the real `HttpBody`, `ContentEncoding`,
+`WebSocket.accept`, or `Http1`.
+
+## Where it stands today
+
+```scala
+type HttpHandlerOf[C^] = HttpRequest[ByteSource] ->{C} Async^ ?->{C} HttpResponse[HttpBody^{C}]
+```
+
+The request's body is pure in the type, and the server lends it with `unsafeAssumePure`. A handler may keep it, and
+read bytes that belong to the next request of the connection.
+
+## The design
+
+The body is of two things: what lasts (`C`: the connection, or the listener it came from), and the scope of the one
+request (`s`). The server opens a scope for each request and closes it before the next. Nothing is cast.
+
+```scala
+// The connection gives the body of the request it is reading, as the client gives a response's.
+def body()(using s: Scope^): ByteSource^{s, this}
+
+trait HttpHandlerOf[C^]:
+  def apply(using s: Scope^, a: Async^)(request: HttpRequest[ByteSource^{s, C}]): HttpResponse[HttpBody^{s, C}]
+
+def serveOne[C^](handler: HttpHandlerOf[C]^{C}, connection: Connection^{C})(using Async^) =
+  Scope: s ?=>
+    val body = connection.body()          // ByteSource^{s, connection}
+    write(handler(request(body)))         // the scope is closed before the next request
+```
+
+Two requests of one connection that is used again have bodies of different capture sets, because they have different
+scopes. A handler is one value for all of them, so it has nowhere to keep what is of a scope it cannot name.
+
+| Case | 3.10.1 |
+|---|---|
+| a handler that reads the body | compiles |
+| a handler that answers with the request's body (echo, proxy) | compiles |
+| the server, two requests of one connection, no cast | compiles |
+| the body kept in `var kept: Option[ByteSource^{C}]` | rejected |
+| the body kept in `var kept: Option[ByteSource^]` | rejected |
+| a closure over the body kept outside | rejected |
+
+`C` is given from outside, by `serve[C^](listener: StreamServer^{C}, handler: HttpHandlerOf[C]^{C})`. It also carries
+what the handler itself is made of, and what its responses may be made of.
+
+## Why a trait, and not a function
+
+The binder of the scope has to be a method. The same design as a function type does not check on 3.10.1:
+
+- `(s: Scope^, a: Async^) ?->{C} Req[ByteSource^{s, C}] ->{s, a, C} Res[...]`: a handler that only reads the body is
+  rejected ("`s` leaks into outer capture set of parameter request"), and a handler that keeps the body in an outer
+  `var` compiles. The link to `s` is lost when the lambda's parameter type is inferred.
+- `(s: Scope^, request: Req[ByteSource^{s, C}]) -> Async^ ?-> ...`: refused, "an illegal function type because it
+  has inter-parameter dependencies", and "a curried dependent context function type. Such types are not yet supported".
+
+A lambda can be had through a factory whose function takes the body as a parameter of its own, which is then the
+call's own and cannot be kept:
+
+```scala
+def streamed[C^](answer: (a: Async^) ?->{C} ByteSource^ ->{a, C} HttpResponse[HttpBody^{C}]): HttpHandlerOf[C]^{C}
+```
+
+Such a lambda cannot answer with the body it was given (the echo): for that the trait is written out.
+
+## What was tried and set aside
+
+- **A capture parameter for each call**, `def apply[C^](request: Req[ByteSource^{C}])`, the server asking for the
+  handler at the body itself (`handler[{body}]`). It rejects the same leaks with nothing cast. It says less: the body
+  has no lifetime that ends, only no place to be put. As a function type it is `[C^] => () -> ...`, the `()` being
+  the compiler's own way round "polymorphic function types cannot wrap impure function types".
+- **The capture set given from outside only**, `HandlerOf[C]` with bodies of `^{C}`. Plain lambdas, the echo works,
+  and a body cannot outlive `C`; but every request's body has the one capture set, so a body kept from one request to
+  the next compiles.
+- **Separation checking** (`language.experimental.separationChecking`, the connection and the body `Mutable`, `body`
+  an `update` method). Two bodies at once are rejected where each is taken as `Body^`, and so is one after another:
+  hiding the connection wants it consumed, and there is no loan that ends. One encoding was tried.
+- **`HttpRequest[ByteSource^]`** as the parameter of a function: the handler cannot read the body ("local `any`
+  leaks into capture scope").
+
+## A framework over it
+
+What a framework gives its users is functions of plain data: it reads and decodes the body inside the request's
+scope, before their function is called, so most routes have nothing of the scope in their types and are ordinary
+lambdas. Only a route that reads its body as it comes is given the body, as a parameter of its own.
+
+```scala
+trait Route[C^]:
+  def attempt(using s: Scope^, a: Async^)(request: HttpRequest[ByteSource^{s, C}]): Option[HttpResponse[HttpBody^{s, C}]]
+
+object Route:
+  def get[C^](path: String)(answer: String ->{C} Async^ ?->{C} Out[C]): Route[C]^{C}
+  def post[C^, A](path: String, decode: String -> A)(answer: A ->{C} Async^ ?->{C} Out[C]): Route[C]^{C}
+  def streamed[C^](path: String)(answer: (a: Async^) ?->{C} ByteSource^ ->{a, C} Out[C]): Route[C]^{C}
+
+def app[C^]: HttpHandlerOf[C]^{C} = routes[C](
+  Route.get("/hello")(path => Res(200, None)),
+  Route.post("/users", User(_))(user => Res(if user.name.isEmpty then 400 else 201, None)),
+  Route.streamed("/upload"): body =>
+    var count = 0
+    var chunk = body.readOrNull()
+    while chunk != null do { count += chunk.size; chunk = body.readOrNull() }
+    Res(if count > 0 then 200 else 204, None)
+)
+```
+
+This compiled as written (with `Req`, `Res`, and `routes` of three), and the streamed route that keeps its body in an
+outer `var` was rejected.
+
+## Not yet tried
+
+- the real `HttpBody` enum, and a response that is a stream of the application's
+- `ContentEncoding.handler`, as a wrapper that passes the request on
+- `WebSocket.accept`, and upgrades
+- `Http1` and `Http2` giving bodies by scope, and what closing the request's scope does to a body that was not read
+- the tapir and sttp adapters
