@@ -8,6 +8,8 @@ import gears.async.http.HttpBody
 import gears.async.http.HttpClient
 import gears.async.http.HttpException
 import gears.async.http.HttpRequest
+import gears.async.http.Multipart
+import gears.async.http.MultipartPart
 import gears.async.http.WebSocket
 import gears.async.http.WebSocketMessage
 import gears.async.http.direct.Direct
@@ -35,6 +37,7 @@ import sttp.client4.ws.GotAWebSocketException
 import sttp.client4.ws.NotAWebSocketException
 import sttp.model.Header
 import sttp.model.Headers
+import sttp.model.Part
 import sttp.model.ResponseMetadata
 import sttp.model.StatusCode
 import sttp.monad.MonadError
@@ -50,8 +53,9 @@ import sttp.ws.WebSocketFrame
   * }}}
   * It makes requests and responses of `gears.async.http` out of sttp's, and nothing else. What a request says it
   * accepts compressed is left out, and left to the client under it, which asks for the response compressed and gives
-  * its body as it was before (`HttpClient.send`). Bodies of files and of several parts are not sent yet, nor is a
-  * response's stream handed out to be read after `send` has returned (`asStreamUnsafe`).
+  * its body as it was before (`HttpClient.send`). A body of several parts is sent whole, its parts being text or bytes
+  * that are at hand. Bodies and parts that are files are not sent yet, nor is a response's stream handed out to be read
+  * after `send` has returned (`asStreamUnsafe`).
   *
   * A request for a web socket (`asWebSocket`, `asWebSocketStream`) is opened with `WebSocket.connect`, and is the
   * socket's for as long as what was given to use it runs: over HTTP/1.1, or as a stream of a connection that speaks
@@ -110,16 +114,18 @@ final class GearsBackend private (client: HttpClient) extends WebSocketStreamBac
       authority: String,
       target: String
   ): Direct[Response[T]] =
-    val sent = HttpRequest(
-      request.method.method,
-      scheme,
-      authority,
-      target,
-      request.headers
-        .filterNot(_.name.equalsIgnoreCase("Accept-Encoding"))
-        .map(header => gears.async.http.Header(header.name, header.value)),
-      GearsBackend.body(request.body)
-    )
+    val headers = request.headers
+      .filterNot(_.name.equalsIgnoreCase("Accept-Encoding"))
+      .map(header => gears.async.http.Header(header.name, header.value))
+    val sent = request.body match
+      case several: MultipartBody[?] =>
+        // Of several parts: made whole, and its kind said with what is between them, which only the body knows.
+        val kind = headers.find(_.name.equalsIgnoreCase("Content-Type")).map(_.value.takeWhile(_ != ';').trim)
+        val (said, body) =
+          Multipart.body(several.parts.map(part => GearsBackend.part(part)), kind.getOrElse("multipart/form-data"))
+        val others = headers.filterNot(_.name.equalsIgnoreCase("Content-Type"))
+        HttpRequest(request.method.method, scheme, authority, target, others :+ said, body)
+      case plain => HttpRequest(request.method.method, scheme, authority, target, headers, GearsBackend.body(plain))
     Scope {
       val response = client.send(sent)
       val status = StatusCode(response.status)
@@ -173,7 +179,22 @@ object GearsBackend:
       finally stream.close()
     case StreamBody(stream)  => HttpBody.Streamed(stream.asInstanceOf[Stream[Chunk[Byte]]])
     case _: FileBody         => notYet("A body that is a file")
-    case _: MultipartBody[?] => notYet("A body of several parts")
+    case _: MultipartBody[?] => notYet("A body of several parts within another")
+
+  /** A part as it is sent: what it carries is at hand, and is not a file or a stream. */
+  private def part(part: Part[? <: BodyPart[?]]): MultipartPart =
+    val bytes = part.body match
+      case basic: BasicBodyPart =>
+        body(basic) match
+          case HttpBody.Bytes(bytes) => bytes
+          case HttpBody.Empty        => Array.emptyByteArray
+          case _                     => notYet("A part that is not at hand")
+      case _ => notYet("A part that is a stream")
+    val headers = Seq(gears.async.http.Header("Content-Disposition", part.contentDispositionHeaderValue)) ++
+      part.headers
+        .filterNot(_.name.equalsIgnoreCase("Content-Disposition"))
+        .map(header => gears.async.http.Header(header.name, header.value))
+    MultipartPart(headers, bytes)
 
   /** A web socket of gears' as sttp's: a message is a frame that is the whole of it, and the closing is a frame too,
     * the last there is to receive. What sttp would send in pieces is not sent.

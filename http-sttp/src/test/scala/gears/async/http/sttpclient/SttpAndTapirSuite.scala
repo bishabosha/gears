@@ -68,6 +68,19 @@ class SttpAndTapirSuite extends IoSuite:
       .out(streamBinaryBody(GearsStreams)(CodecFormat.OctetStream()))
       .serverLogicSuccess[Direct](bytes => bytes)
 
+  /** What it is sent in parts, told back: each part's name, the file it was, and how much it carries. */
+  private val parted: ServerEndpoint[GearsStreams, Direct] =
+    endpoint.post
+      .in("parted")
+      .in(multipartBody)
+      .out(stringBody)
+      .serverLogicSuccess[Direct] { parts =>
+        parts
+          .map(part => s"${part.name}:${part.fileName.getOrElse("-")}:${part.body.length}")
+          .sorted
+          .mkString(" ")
+      }
+
   private val reversing: ServerEndpoint[GearsStreams & WebSockets, Direct] =
     endpoint.get
       .in("reversing")
@@ -167,7 +180,7 @@ class SttpAndTapirSuite extends IoSuite:
       val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
       Scope {
         val tls = Tls.server(TlsFixtures.localhost)
-        val handler = TapirServer.handler(List(hello, moved, echo, streamed))
+        val handler = TapirServer.handler(List(hello, moved, echo, streamed, parted))
         val serving = Future(HttpServer.serve(listener, handler, if secure then tls else null))
         val port = listener.address.asInstanceOf[IpSocketAddress].port
         val base = uri"${if secure then "https" else "http"}://localhost:$port"
@@ -191,6 +204,17 @@ class SttpAndTapirSuite extends IoSuite:
           val missing = basicRequest.get(uri"$base/nowhere").send(backend)
           // Tapir's own interceptor answers what no endpoint takes, and with this where they differ by method too.
           assertEquals(missing.code, StatusCode.MethodNotAllowed)
+
+          // A body of several parts: text, and bytes that were a file.
+          val told = basicRequest
+            .post(uri"$base/parted")
+            .multipartBody(
+              multipart("title", "héllo"),
+              multipart("data", Array.tabulate[Byte](5000)(_.toByte)).fileName("a.bin"),
+              multipart("empty", "")
+            )
+            .send(backend)
+          assertEquals(told.body, Right("data:a.bin:5000 empty:-:0 title:-:6"))
 
           // A body that is a stream, each way: neither end has it whole.
           val large = Array.tabulate[Byte](200_000)(i => (i * 13 + i / 512).toByte)
