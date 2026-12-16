@@ -29,6 +29,25 @@ import caps.unsafe.unsafeAssumePure
   */
 final class Http2Exception(message: String, val code: Int) extends IOException(message)
 
+/** How much an HTTP/2 peer may send of what costs it nothing and this end something, before the connection is ended for
+  * it (`ENHANCE_YOUR_CALM`): what keeps one connection from wearing an end out with frames that ask for nothing. The
+  * defaults are far more than a peer has use for, and a client or a server that is stricter, or laxer, says so.
+  *
+  * @param idleFrames
+  *   how many frames a peer may send at once of those that ask something of this end and nothing of it: a ping,
+  *   settings, a stream's reset, a priority, or data with nothing in it. They are counted together
+  * @param idleFramesPerSecond
+  *   how many more of them it may send with each second that passes, up to `idleFrames` again: with 0, none, and
+  *   `idleFrames` is all a connection ever has
+  * @param windowUpdatesPerFrame
+  *   how many window updates a peer may send for each frame of data it was sent and each stream there has been, and as
+  *   many besides. An upload has many, and is not sent data: it is why these are counted against what was sent
+  */
+final case class Http2Limits(idleFrames: Int = 1000, idleFramesPerSecond: Int = 50, windowUpdatesPerFrame: Int = 10):
+  require(idleFrames > 0, s"A peer may send some frames that ask for nothing: $idleFrames")
+  require(idleFramesPerSecond >= 0, s"A peer is given frames back, or none: $idleFramesPerSecond")
+  require(windowUpdatesPerFrame > 0, s"A peer may send some window updates: $windowUpdatesPerFrame")
+
 /** A request that the peer did not take, on a connection that speaks HTTP/2: nothing was made of it, and it may be sent
   * again, over another connection.
   */
@@ -244,19 +263,27 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
   private var updates = 0L
   private var dataSent = 0L
   private var flows = 0L
-  private var spare = Http2.Burst
+  private var limits = Http2Limits()
+  private var spare = limits.idleFrames
   private var spared = System.nanoTime()
+
+  /** Has the peer held to `limits`, from here on: said before anything is read. */
+  def limiting(limits: Http2Limits): Unit =
+    this.limits = limits
+    spare = limits.idleFrames
 
   /** Counts a frame that asks something of this end and nothing of the peer: a ping, settings, a reset, a priority, or
     * data with nothing in it. A peer has use for some, and for a great many at once none but to wear this end out,
     * which is what a connection is ended for (`ENHANCE_YOUR_CALM`).
     */
   private def idle(what: String): Unit =
-    val now = System.nanoTime()
-    val back = (now - spared) / (1000000000L / Http2.Refill)
-    if back > 0 then
-      spare = math.min(Http2.Burst.toLong, spare + back).toInt
-      spared += back * (1000000000L / Http2.Refill)
+    val each = limits.idleFramesPerSecond
+    if each > 0 then
+      val now = System.nanoTime()
+      val back = (now - spared) / (1000000000L / each)
+      if back > 0 then
+        spare = math.min(limits.idleFrames.toLong, spare + back).toInt
+        spared += back * (1000000000L / each)
     spare -= 1
     if spare < 0 then error(s"More $what than a peer has any use for", EnhanceYourCalm)
 
@@ -490,7 +517,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
         // Room is given back for data that was sent, and for streams begun: a peer with more of it to give than
         // those account for gives it to no purpose but to be read.
         updates += 1
-        if updates > Http2.Updates * (1 + flows + dataSent) then
+        if updates > limits.windowUpdatesPerFrame * (1 + flows + dataSent) then
           error("More window updates than there was anything sent to make room for", EnhanceYourCalm)
         if stream == 0 then
           sendWindow += more
@@ -1042,13 +1069,6 @@ private[http] object Http2:
   private inline val EndHeaders = 0x4
   private inline val Padded = 0x8
   private inline val Priority = 0x20
-
-  /** How many frames that ask for nothing a peer may send at once, and how many more each second after. */
-  private[http] inline val Burst = 1000
-  private[http] inline val Refill = 50
-
-  /** How many window updates a peer may send for each frame of data it was sent, and each stream there has been. */
-  private[http] inline val Updates = 10
 
   inline val NoError = 0
   private inline val Protocol = 1
