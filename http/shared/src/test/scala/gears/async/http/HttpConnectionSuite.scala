@@ -223,6 +223,24 @@ class HttpConnectionSuite extends IoSuite:
       case _: IOException      => (read, "reset")
       case _: TimeoutException => (read, "silent")
 
+  /** How `connection` ends, for one that reads it to its end, as `drained` has it: and, where nothing more came of it,
+    * for one that then sends something. A reset is sent once, and one that its peer does not take is not sent again:
+    * under many at once, as when the suites run beside each other, macOS has been seen to leave a client's socket as it
+    * was, the server's gone (it limits how many it answers in a time). A client so left is told when it next sends, as
+    * one is of any peer that went, and it is that reset that is then read.
+    */
+  private def ending(connection: gears.async.streams.net.Connection)(using
+      Async,
+      gears.async.AsyncOperations
+  ): (Long, String) =
+    val (read, how) = drained(connection)
+    if how != "silent" then (read, how)
+    else
+      summon[gears.async.AsyncOperations].sleep(500)
+      try connection.write(ByteChunk.wrap(Array[Byte]('x')))
+      catch case _: IOException => ()
+      (read, drained(connection)(1))
+
   test("a connection that takes nothing of a write in time fails the write, and is reset") {
     Io.run(using backend):
       Scope:
@@ -246,8 +264,8 @@ class HttpConnectionSuite extends IoSuite:
         assert(how.isInstanceOf[TimeoutException], s"after $written bytes: $how")
         assert(took >= 150.millis && took < 5.seconds, s"given up after $took")
         writing.awaitResult
-        val (read, ending) = drained(client)
-        assertEquals(ending, "reset", s"after $read bytes of $written")
+        val (read, last) = ending(client)
+        assertEquals(last, "reset", s"after $read bytes of $written")
   }
 
   test("a client that stops reading a response is given up on, and its connection reset") {
@@ -267,17 +285,8 @@ class HttpConnectionSuite extends IoSuite:
         val took = (System.nanoTime() - began).nanos
         assert(result.failed.toOption.exists(_.isInstanceOf[TimeoutException]), s"the response: $result")
         assert(took < 5.seconds, s"given up after $took")
-        // Read as it is being reset, where the test before waits until it has been. A reset is sent once, and one
-        // that its peer does not take is not sent again: under many at once, as when the suites run beside each
-        // other, macOS has been seen to leave the client's socket as it was, the server's gone (it limits how many it
-        // answers in a time). A client so left is told when it next sends, as one is of any peer that went.
-        val (read, ending) = drained(client)
-        assert(ending == "reset" || ending == "silent", s"$ending after $read bytes")
-        if ending == "silent" then
-          summon[gears.async.AsyncOperations].sleep(500)
-          try client.write(ByteChunk.wrap(Array[Byte]('x')))
-          catch case _: IOException => ()
-          assertEquals(drained(client)(1), "reset", "once it had sent something more")
+        val (read, how) = ending(client)
+        assertEquals(how, "reset", s"after $read bytes")
         serving.cancel()
   }
 
@@ -311,11 +320,7 @@ class HttpConnectionSuite extends IoSuite:
         def asked(target: String): String = Scope:
           val connection = tcp.connect(address)
           connection.write(ByteChunk.wrap(s"GET $target HTTP/1.0\r\n\r\n".getBytes("UTF-8")))
-          try
-            var chunk = connection.readOrNull()
-            while chunk != null do chunk = connection.readOrNull()
-            "end"
-          catch case _: IOException => "reset"
+          ending(connection)(1)
         assertEquals(asked("/whole"), "end")
         assertEquals(asked("/half"), "reset")
       }
