@@ -55,6 +55,7 @@ private object glue:
   def gears_tls_protocol(tls: Ptr[Byte], buf: Ptr[Byte], capacity: CInt): CInt = extern
   def gears_tls_version(tls: Ptr[Byte]): CString = extern
   def gears_tls_cipher(tls: Ptr[Byte]): CString = extern
+  def gears_tls_peer_certificate(tls: Ptr[Byte], buf: Ptr[Byte], capacity: CInt): CInt = extern
 
 /** TLS on Scala Native: OpenSSL, through `gears_tls.c`. */
 private[tls] object Platform:
@@ -248,5 +249,22 @@ private[tls] object Platform:
     def version: String = fromCString(gears_tls_version(tls))
 
     def cipher: String = fromCString(gears_tls_cipher(tls))
+
+    def peerCertificate: Option[Array[Byte]] =
+      // Asked twice: for how long it is, and then for it.
+      val size = gears_tls_peer_certificate(tls, null, 0)
+      if size <= 0 then None
+      else
+        Zone {
+          val buf = alloc[Byte](size)
+          if gears_tls_peer_certificate(tls, buf, size) != size then None
+          else
+            val bytes = new Array[Byte](size)
+            var i = 0
+            while i < size do
+              bytes(i) = buf(i)
+              i += 1
+            Some(bytes)
+        }
 
     def free(): Unit = gears_tls_free(tls)

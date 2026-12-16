@@ -395,3 +395,17 @@ int gears_tls_protocol(gears_tls *tls, char *buf, int capacity) {
 // The version of TLS the connection speaks, and the cipher suite it uses, as the library names them.
 const char *gears_tls_version(gears_tls *tls) { return SSL_get_version(tls->ssl); }
 const char *gears_tls_cipher(gears_tls *tls) { return SSL_get_cipher_name(tls->ssl); }
+
+// The peer's own certificate, encoded (DER), into `buf`: how long it is, which is all that is done where `capacity`
+// is less, and 0 where the peer gave none.
+int gears_tls_peer_certificate(gears_tls *tls, unsigned char *buf, int capacity) {
+    X509 *certificate = SSL_get1_peer_certificate(tls->ssl);
+    if (certificate == NULL) return 0;
+    int size = i2d_X509(certificate, NULL);
+    if (size > 0 && buf != NULL && size <= capacity) {
+        unsigned char *at = buf;
+        size = i2d_X509(certificate, &at);
+    }
+    X509_free(certificate);
+    return size < 0 ? 0 : size;
+}

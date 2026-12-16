@@ -45,6 +45,12 @@ trait SecureConnection extends Connection:
   /** The cipher suite it uses, as the library names it. */
   def cipher: String
 
+  /** The peer's own certificate, as it is encoded (DER), if it gave one: a server's, to a client, and to a server a
+    * client's, which gives one only where the server asks (`TlsContext.requiringClientCertificate`). It has been
+    * checked, as the connection was secured, against what this end trusts.
+    */
+  def peerCertificate: Option[Array[Byte]]
+
 /** What an application secures its outgoing connections with: its settings, read once and shared by them all. */
 trait TlsClient:
 
