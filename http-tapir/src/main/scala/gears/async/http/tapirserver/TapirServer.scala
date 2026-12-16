@@ -31,7 +31,6 @@ import gears.async.streams.Scope
 import gears.async.streams.Shutdown
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
-import gears.async.streams.StreamApp.Signal
 import gears.async.streams.net.Connection
 import gears.async.streams.net.tcp
 import gears.async.tls.Tls
@@ -150,9 +149,8 @@ final case class TapirServer private (
     }
     new TapirServer.Binding(bound.asFuture.awaitResult.get, shutdown, serving)
 
-  /** Starts it, and serves until the program is told to end (`Interrupt`, which Ctrl-C sends, or `Terminate`), when it
-    * stops in good order (`Binding.stop`) and returns. Where the program's support has no signals, it serves until what
-    * called it is cancelled. `started` is told where it listens, once it does.
+  /** Starts it, and serves until what called it is cancelled, as a program that is told to end is: it does not return
+    * otherwise, unless the server fails. `started` is told where it listens, once it does.
     */
   def startAndWait(started: TapirServer.Binding => Unit = _ => ())(using
       io: Io[IpStreams & Resolving & RegularFiles],
@@ -160,14 +158,7 @@ final case class TapirServer private (
   )(using Async.Spawn): Unit = Scope:
     val binding = start()
     started(binding)
-    val signals =
-      try Some(support.signals(Signal.Interrupt, Signal.Terminate))
-      catch case _: UnsupportedOperationException => None
-    signals match
-      case Some(signals) =>
-        signals.take(1).runToList: Unit
-        binding.stop()
-      case None => binding.join()
+    binding.join()
 
 /** Tapir's endpoints as what an `HttpServer` serves: their logic is of the effect `Direct`, and a body that is streamed
   * is one of gears' streams (`GearsStreams`).

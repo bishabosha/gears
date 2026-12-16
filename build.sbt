@@ -449,6 +449,23 @@ lazy val httpTapir =
     .nativeSettings(adapterFiles("scala-jvm-native"))
     .dependsOn(http % "compile->compile;test->test", httpDirect)
 
+// Tapir's example of a web socket beside a plain endpoint (`WebSocketNettySyncServer`), over gears, for each platform:
+// `httpTapirDemoJVM/run`.
+lazy val httpTapirDemo =
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+    .crossType(CrossType.Full)
+    .in(file("http-tapir/demo"))
+    .settings(
+      publish / skip := true,
+      Compile / mainClass := Some("gears.async.http.tapirserver.demo.WebSocketServerMain")
+    )
+    .jsSettings(jsWasmSettings)
+    .jsSettings(jsFixedStacks)
+    .jsSettings(scalaJSUseMainModuleInitializer := true)
+    .jvmSettings(scalacOptions += "-release:21", Compile / run / fork := true)
+    .nativeSettings(scalacOptions += "-release:21", tlsNativeLinking)
+    .dependsOn(httpTapir, ioPoller, ioTestkit)
+
 lazy val httpSttp =
   crossProject(JSPlatform, JVMPlatform, NativePlatform)
     .crossType(CrossType.Pure)

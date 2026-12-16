@@ -594,7 +594,7 @@ class TapirServerSuite extends IoSuite:
         (plain, secured)
       // And the other with its scope.
       secured.join()
-      // Served until what called it is cancelled, where there are no signals: and told where it listens.
+      // Served until what called it is cancelled, and told where it listens.
       val told = gears.async.Future.Promise[Int]()
       val serving = Future(described.startAndWait(binding => told.complete(scala.util.Success(binding.port))))
       val port = told.asFuture.awaitResult.get
