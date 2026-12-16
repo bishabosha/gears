@@ -114,7 +114,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       else if reading.compareAndSet(false, true) then
         try
           if !synchronized(ready) then
-            if client then bound()
+            if client || pingEvery != null then bound()
             step()
         finally
           reading.set(false)
@@ -137,15 +137,17 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     headWithin = head
     bodyWithin = body
 
-  // A client's: how long the server may say nothing, while something is waited for, before it is asked whether it is
-  // there, and how long it has to say so. Under the lock: when it was last heard from, and when it was asked.
+  // How long the peer may say nothing, while something is under way, before it is asked whether it is there, and how
+  // long it has to say so. Under the lock: when it was last heard from, and when it was asked.
   @volatile private var pingEvery: FiniteDuration | Null = null
   private var heard = System.nanoTime()
   private var asked = 0L // or 0, where it has not been since it was heard from
 
-  /** Has a server that says nothing for `every`, while a response is waited for, asked whether it is there (a ping),
-    * and the connection given up, for all who wait on it, if nothing has come from it `every` after that: which is how
-    * a server that went without a word is found out, where nothing else limits the wait. With `null`, it is not asked.
+  /** Has a peer that says nothing for `every`, while a request of the connection is under way, asked whether it is
+    * there (a ping), and the connection given up, for all who wait on it, if nothing has come from it `every` after
+    * that: which is how a peer that went without a word is found out, where nothing else limits the wait. A client asks
+    * while it waits for a response, and a server while it answers: a connection with nothing under way is not asked
+    * after, by either. With `null`, it is not asked.
     */
   def pinging(every: FiniteDuration | Null): Unit = pingEvery = every
 
@@ -164,11 +166,13 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       val (due, next) = synchronized {
         var due = Long.MaxValue
         streams.values().forEach(flow => if flow.due < due then due = flow.due)
-        (due, if ping == null then Long.MaxValue else (if asked != 0L then asked else heard) + ping.toNanos - now)
+        val asking = ping != null && (client || !streams.isEmpty)
+        (due, if !asking then Long.MaxValue else (if asked != 0L then asked else heard) + ping.nn.toNanos - now)
       }
       val remaining = if due == Long.MaxValue then Long.MaxValue else due - now
       val quarter = if shortest == Long.MaxValue then Long.MaxValue else shortest / 4
-      connection.readWithin(math.max(math.min(math.min(remaining, quarter), next), 1000000L).nanos)
+      val least = math.min(math.min(remaining, quarter), next)
+      connection.readWithin(if least == Long.MaxValue then null else math.max(least, 1000000L).nanos)
 
   // After a read that had nothing in time: the server is asked whether it is there, if it has been quiet long enough,
   // and given up if it was asked that long ago.
@@ -177,13 +181,18 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     if ping != null then
       val now = System.nanoTime()
       val (ask, gone) = synchronized {
-        if asked != 0L then (false, now - asked >= ping.toNanos)
+        if !client && streams.isEmpty then
+          // Nothing under way: it is not asked after, and is as if just heard from when something next is.
+          heard = now
+          asked = 0L
+          (false, false)
+        else if asked != 0L then (false, now - asked >= ping.toNanos)
         else if now - heard >= ping.toNanos then
           asked = now
           (true, false)
         else (false, false)
       }
-      if gone then fail(new IOException(s"The server said nothing for $ping, and nothing to a ping for as long"))
+      if gone then fail(new IOException(s"The peer said nothing for $ping, and nothing to a ping for as long"))
       else if ask then
         try write(Ping, 0, 0, new Array[Byte](8))
         catch case e: IOException => fail(e)
