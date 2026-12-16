@@ -63,6 +63,19 @@ ended, by code that is not checked, throws.
 
 **Trusted.** Three `unsafeAssumePure` in `Scope.scala`: the value of `Scope.extend`, and `bracket`'s value and close.
 
+**TLS on the scope** (`streams-scoped-tls`). A client and a server are opened in a scope (`Tls.client()`,
+`Tls.server(context)`), and `secure` takes a connection that is open and gives one that is:
+`secure(connection: Connection^, serverName)(using s: Scope^, a: Async^): SecureConnection^{s, connection, this}`. Its
+type says the three things it must not outlive: the scope that ends it, the connection underneath, and the client or
+server whose buffers it encrypts in. There is no form that takes something not yet opened: `client.connect(host, port)`
+opens and secures as one (`Scope.extend`), and a server's session is
+`listener.sessions(c => Stream.scoped(serve(server.secure(c))))`. `Tls.scala`, `Context.scala`, `Engine.scala` and
+`Secured.scala` are capture checked; each platform's `Platform.scala` is not, and is behind them. For this
+`StreamServer.sessions` takes a function that captures (`sessions[B, C^]`), as a session that secures captures the
+server it secures with. Its cases (`tls/shared/src/test/rejected`): one control, six rejected, a secured connection
+kept, returned, emitted by its own stream, kept beyond the connection underneath or beyond its client, and an opener
+that leaves the connection underneath out of its type.
+
 **What it costs.**
 
 - A thing to be opened later, handed to another method, is a context function,
@@ -138,7 +151,9 @@ here. There is no callback type of the scoped model's kind.
 
 **Checked by.** `StreamBehavior` and the testkit's `StreamServerContract` on what happens, and `shared/src/test/rejected` on what does not
 compile: two controls, seventeen cases rejected, three that leak and compile (`uncaught*`), each given to code that is
-not capture checked: a gears channel, a Java collection, a future of an outer group.
+not capture checked: a gears channel, a Java collection, a future of an outer group. Where there is a TLS
+module the same script checks its cases too (`tls/shared/src/test/rejected`): one control, and three rejected, a
+secured connection kept, returned, or emitted by its own stream.
 
 **What it costs.**
 
