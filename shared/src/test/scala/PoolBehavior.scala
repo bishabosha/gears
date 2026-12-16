@@ -23,6 +23,33 @@ class PoolBehavior extends munit.FunSuite {
     if keep then lease.keep()
     (lease.value, lease.reused)
 
+  test("what is shared is lent to all who ask while anyone has it, and closed if one of them would not keep it") {
+    Async.fromSync:
+      val log = Log()
+      Scope:
+        val pool = Pool[String, String](idle = 1.minute, kept = 2, shared = _.startsWith("s"))(log.open)
+        Scope:
+          val one = pool.lease("s")
+          val two = pool.lease("s")
+          assertEquals((one.value, two.value, one.reused, two.reused), ("s1", "s1", false, true))
+          // A fresh one is another, and what is not shared is each borrower's own.
+          val fresh = pool.lease("s", fresh = true)
+          assertEquals(fresh.value, "s2")
+          assertEquals((pool.lease("a").value, pool.lease("a").value), ("a3", "a4"))
+          one.keep()
+          two.keep()
+          fresh.keep()
+        // Given back by the last who had it, and kept: lent again, to as many as ask.
+        assertEquals(log.entries.filter(_.startsWith("close")).toSet, Set("close a3", "close a4"))
+        Scope:
+          val one = pool.lease("s")
+          val two = pool.lease("s")
+          assertEquals((one.value, two.value), ("s1", "s1"))
+          one.keep() // and the other does not: it is closed when both have done with it
+        assertEquals(log.entries.last, "close s1")
+        assertEquals(use(pool, "s"), ("s2", true))
+  }
+
   test("what was given back to be kept is lent again, the last given back first, and what was not is closed") {
     Async.fromSync:
       val log = Log()
