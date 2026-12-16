@@ -28,6 +28,7 @@ object ServerMain:
       def charset: Charset = StandardInput.charset
     def buffers()(using Scope, Async): Int => ByteBuffer =
       Scope.bracket(BufferArena.open())(_.close()).allocate
+    override def temporaryFile()(using Scope, Async): String = gears.async.io.testkit.TemporaryFiles.make()
     override def signals(of: Signal*)(using Scope, Async): Stream[Signal] = ProcessSignals.listen(of)
 
   def main(args: Array[String]): Unit =

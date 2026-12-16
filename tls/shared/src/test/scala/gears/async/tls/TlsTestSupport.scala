@@ -19,6 +19,7 @@ trait TlsTestSupport:
       def charset: java.nio.charset.Charset = java.nio.charset.StandardCharsets.UTF_8
     def buffers()(using Scope, Async): Int => ByteBuffer =
       Scope.bracket(BufferArena.open())(_.close()).allocate
+    override def temporaryFile()(using Scope, Async): String = gears.async.io.testkit.TemporaryFiles.make()
 
   /** One end of a connection in memory: what it writes the other reads, in order, and an empty chunk is the end. */
   protected final class MemoryConnection(in: UnboundedChannel[Chunk[Byte]], out: UnboundedChannel[Chunk[Byte]])

@@ -35,6 +35,15 @@ object StreamApp:
       */
     def buffers()(using s: Scope^, a: Async^): Int ->{s} ByteBuffer
 
+    /** A file of the program's own, new and empty, and where it is: a path to open it by (`files.file.open`), as often
+      * as is wanted. It is there for as long as the scope, and is removed when the scope ends, with whatever was
+      * written to it. Where it is made is the platform's to say, and no two that are asked for are the same file.
+      * Support that has no files to give, as a program without a file system has none, fails whoever asks with an
+      * `UnsupportedOperationException`.
+      */
+    def temporaryFile()(using s: Scope^, a: Async^): String =
+      throw new UnsupportedOperationException("A file of the program's own is not to be had from this support")
+
     trait Console:
       self: console.type =>
       def printLine(msg: String)(using Async^): Unit
