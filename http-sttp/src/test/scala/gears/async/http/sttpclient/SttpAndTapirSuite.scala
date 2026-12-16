@@ -208,8 +208,8 @@ class SttpAndTapirSuite extends IoSuite:
           assertEquals(refused.body, Left("nothing to echo"))
 
           val missing = basicRequest.get(uri"$base/nowhere").send(backend)
-          // Tapir's own interceptor answers what no endpoint takes, and with this where they differ by method too.
-          assertEquals(missing.code, StatusCode.MethodNotAllowed)
+          // What no endpoint has a path for is not there.
+          assertEquals(missing.code, StatusCode.NotFound)
 
           // A body of several parts: text, and bytes that were a file.
           val told = basicRequest

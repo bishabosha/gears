@@ -15,6 +15,8 @@ import gears.async.http.Multipart
 import gears.async.http.MultipartPart
 import gears.async.http.ReceivedBody
 import gears.async.http.WebSocket
+import gears.async.http.WebSocketControl
+import gears.async.http.WebSocketException
 import gears.async.http.WebSocketMessage
 import gears.async.http.direct.Direct
 import gears.async.http.direct.DirectMonad
@@ -45,6 +47,7 @@ import java.util.concurrent.CancellationException
 import scala.util.Failure
 import scala.util.Try
 
+import sttp.capabilities.StreamMaxLengthExceededException
 import sttp.capabilities.Streams
 import sttp.capabilities.WebSockets
 import sttp.model.HasHeaders
@@ -70,10 +73,12 @@ import sttp.tapir.server.interceptor.CustomiseInterceptors
 import sttp.tapir.server.interceptor.Interceptor
 import sttp.tapir.server.interceptor.RequestResult
 import sttp.tapir.server.interpreter.BodyListener
+import sttp.tapir.server.interpreter.PrepareServerEndpoints
 import sttp.tapir.server.interpreter.RawValue
 import sttp.tapir.server.interpreter.RequestBody
 import sttp.tapir.server.interpreter.ServerInterpreter
 import sttp.tapir.server.interpreter.ToResponseBody
+import sttp.tapir.server.model.IncompleteRequestBodyException
 import sttp.ws.WebSocketFrame
 
 /** A server of tapir's endpoints, said a thing at a time and then started: where it listens, what it serves, and how.
@@ -124,7 +129,7 @@ final case class TapirServer private (
       support: StreamApp.IoSupport
   )(using Scope, Async.Spawn): TapirServer.Binding =
     val shutdown = Shutdown()
-    val handler = TapirServer.handler(endpoints.toList, interceptors)
+    val handler = TapirServer.handler(endpoints.toList, interceptors, shutdown)
     // What it listens with is its own, and is closed when it stops serving, however it does: so it is made where it
     // serves, which says here where it listens, or that it could not.
     val bound = Future.Promise[IpSocketAddress]()
@@ -178,9 +183,10 @@ final case class TapirServer private (
   * received to the stream of what is sent, over HTTP/1.1 or as a stream of a connection that speaks HTTP/2. The socket
   * is read whether or not the function reads what it is given, so pings are answered and its closing is seen, and it is
   * pinged as the endpoint says (`autoPing`). When the other end closes it, the function's stream is stopped; a message
-  * that the endpoint cannot read closes it (1007). Messages come whole, and pings and pongs are the socket's own
-  * business: an endpoint that asks to be given them (`autoPongOnPing(false)`, `ignorePong(false)`) is one this server
-  * fails.
+  * that the endpoint cannot read closes it (1007). Messages come whole, whether or not the endpoint asks for their
+  * pieces to be joined. Pings are answered and pongs passed over, unless the endpoint asks to be given them
+  * (`autoPongOnPing(false)`, `ignorePong(false)`). When the server is asked to stop, a socket is closed as one that is
+  * going away (1001) and served until the other end has closed it too.
   *
   * What tapir has no word for is asked of the request, by inputs of this server's own: `connection`, `requestTrailers`
   * and `responseTrailers`. Tapir's own `connectionInfo` says whether the connection is secured and no more, its
@@ -268,20 +274,24 @@ object TapirServer:
   def interceptors: List[Interceptor[Direct]] = new CustomiseInterceptors[Direct, Any](_ => ()).interceptors
 
   /** A handler that answers each request with what `endpoints` make of it, and one that none of them takes with 404.
+    * Endpoints that cannot be served, as one that reads a request's body twice, fail here. `shutdown` is the request to
+    * stop of the server it is given to, if that has one: a web socket that is open then is closed for it (1001).
     */
   def handler(
       endpoints: List[ServerEndpoint[GearsStreams & WebSockets, Direct]],
-      interceptors: List[Interceptor[Direct]] = interceptors
+      interceptors: List[Interceptor[Direct]] = interceptors,
+      shutdown: Shutdown = Shutdown()
   )(using AsyncOperations, Io[RegularFiles], StreamApp.IoSupport): HttpHandler =
     given MonadError[Direct] = DirectMonad
     given BodyListener[Direct, HttpBody] = Listener
     val requests = new RequestBodies
+    val prepared = PrepareServerEndpoints(endpoints)
     HttpHandler: incoming =>
       val request = incoming.request
       // What makes the bodies of responses is this request's own: a file it sends is open until it has been answered.
-      val responses = new ResponseBodies(incoming.scope, summon[Async])
+      val responses = new ResponseBodies(incoming.scope, summon[Async], shutdown)
       val interpreter = new ServerInterpreter[GearsStreams & WebSockets, Direct, HttpBody, GearsStreams](
-        _ => endpoints,
+        prepared,
         requests,
         responses,
         interceptors,
@@ -292,7 +302,9 @@ object TapirServer:
         .put(Connected, incoming.connection)
         .put(Received, new RequestTrailers(request.body))
         .put(Trailing, trailed)
-      interpreter(Request(request, uri(request), attributes, incoming.connection.version, incoming.scope)) match
+      val asked =
+        Request(request, uri(request), attributes, incoming.connection.version, incoming.scope, incoming.length)
+      interpreter(asked) match
         case RequestResult.Response(response, _) =>
           val body = response.body.getOrElse(HttpBody.Empty)
           // A body of several parts says in its head what is between them, which only the body knows.
@@ -306,10 +318,11 @@ object TapirServer:
           socket(body, Nil) match
             case Some((socket, after)) =>
               // The endpoint's answer is a web socket: whether the request asked for one is the socket's to say.
+              // What listens for the answer is told as the socket opens: that is the answer, and it has no end to wait
+              // for that is the request's.
               val agreed = WebSocket.accept(request) { opened =>
-                val served = Try(socket.serve(opened))
-                after.foreach(_(served.map(_ => ())))
-                served.get
+                after.foreach(_(scala.util.Success(())))
+                socket.serve(opened)
               }
               if agreed.status != 101 then agreed
               else
@@ -343,12 +356,16 @@ object TapirServer:
       throw new IllegalStateException("A web socket of an endpoint is agreed to by `TapirServer`'s handler")
 
   /** Serves `opened` with `pipe`: what is received, as `o` reads it, to what is sent, as `o` writes it. The socket is
-    * read by a future of its own, a message ahead of the pipe at most, and pinged by another.
+    * read by a future of its own, a message ahead of the pipe at most, and pinged by another. Pings are given to the
+    * pipe where the endpoint answers them itself, and pongs where it does not pass them over. When `shutdown` is asked
+    * for the socket is closed as one that is going away (1001), nothing more is sent, and it is served until the other
+    * end has closed it too.
     */
   private def piped[REQ, RESP](
       pipe: Stream[REQ] => Stream[RESP],
       o: WebSocketBodyOutput[?, REQ, RESP, ?, GearsStreams],
-      opened: WebSocket
+      opened: WebSocket,
+      shutdown: Shutdown
   )(using Async, AsyncOperations): Unit =
     val received = BufferedChannel[REQ | Stream.End.type](1)
     def read(frame: WebSocketFrame): REQ =
@@ -362,7 +379,7 @@ object TapirServer:
       val reading = Future:
         var open = true
         while open do
-          opened.receive() match
+          opened.receiveAny(answerPings = o.autoPongOnPing) match
             case null =>
               open = false
               // An endpoint that reads the closing too is given it, as the last of what is received.
@@ -371,26 +388,38 @@ object TapirServer:
                 received.send(read(WebSocketFrame.Close(code, reason)))
             case WebSocketMessage.Text(text)    => received.send(read(WebSocketFrame.Text(text, true, None)))
             case WebSocketMessage.Binary(bytes) => received.send(read(WebSocketFrame.Binary(bytes, true, None)))
+            case WebSocketControl.Ping(payload) =>
+              if !o.autoPongOnPing then received.send(read(WebSocketFrame.Ping(payload)))
+            case WebSocketControl.Pong(payload) =>
+              if !o.ignorePong then received.send(read(WebSocketFrame.Pong(payload)))
         received.send(Stream.End)
       val sending = Future:
         pipe(Stream.fromChannel[REQ](received)).evalSink { sent =>
-          o.responses.encode(sent) match
-            case WebSocketFrame.Text(text, _, _)    => opened.sendText(text)
-            case WebSocketFrame.Binary(bytes, _, _) => opened.sendBinary(bytes)
-            case WebSocketFrame.Close(code, reason) => opened.close(code, reason)
-            case WebSocketFrame.Ping(payload)       => opened.ping(payload)
-            case _: WebSocketFrame.Pong             => ()
+          // What is to be sent after the socket was closed for a server that is stopping is dropped.
+          if !shutdown.requested then
+            try
+              o.responses.encode(sent) match
+                case WebSocketFrame.Text(text, _, _)    => opened.sendText(text)
+                case WebSocketFrame.Binary(bytes, _, _) => opened.sendBinary(bytes)
+                case WebSocketFrame.Close(code, reason) => opened.close(code, reason)
+                case WebSocketFrame.Ping(payload)       => opened.ping(payload)
+                case WebSocketFrame.Pong(payload)       => opened.pong(payload)
+            catch case _: WebSocketException if shutdown.requested => ()
         }.foreachDrop
       o.autoPing.foreach: (every, ping) =>
         Future:
           while true do
             AsyncOperations.sleep(every.toMillis)
             opened.ping(ping.payload)
+      Future:
+        shutdown.join()
+        opened.close(1001, "Endpoint unavailable")
       // Whichever is done first: the pipe, having sent all it had to, or the reading, the other end having closed the
-      // socket. The rest is stopped as the group is left.
+      // socket. The rest is stopped as the group is left. A socket closed for a server that is stopping is read until
+      // the other end has closed it.
       Async.either(reading, sending).awaitResult match
         case Left(read)  => read.get
-        case Right(sent) => sent.get
+        case Right(sent) => if shutdown.requested then reading.awaitResult.get else sent.get
 
   /** Where `request` was sent, as its scheme, its authority and its target say. */
   private def uri(request: HttpRequest[ByteSource]): Uri =
@@ -407,7 +436,8 @@ object TapirServer:
       uri: Uri,
       attributes: AttributeMap,
       protocol: String,
-      scope: Scope
+      scope: Scope,
+      length: Option[Long]
   ) extends ServerRequest:
     def connectionInfo: ConnectionInfo = ConnectionInfo(None, None, Some(request.scheme == "https"))
     def underlying: Any = request
@@ -415,9 +445,11 @@ object TapirServer:
     def queryParameters: QueryParams = uri.params
     // A web socket is asked for with CONNECT over HTTP/2, and is an endpoint of GET whichever way it was asked for.
     def method: Method = Method(if WebSocket.asked(request) then "GET" else request.method)
-    // The host is the request's authority, and tapir is told it as the header it came as.
+    // The host is the request's authority, and the length of its body what the request said it is: tapir is told
+    // each as the header it came as.
     val headers: Seq[Header] =
       (if request.authority.isEmpty then Nil else Seq(Header("Host", request.authority))) ++
+        length.map(length => Header("Content-Length", length.toString)) ++
         request.headers.map(header => Header(header.name, header.value))
     def attribute[T](k: AttributeKey[T]): Option[T] = attributes.get(k)
     def attribute[T](k: AttributeKey[T], v: T): ServerRequest = copy(attributes = attributes.put(k, v))
@@ -436,10 +468,28 @@ object TapirServer:
     // The scope the request is answered in: a file that is made of it lasts that long.
     private def scope(request: ServerRequest) = request.asInstanceOf[Request].scope
 
+    // The whole of the body. One that ended before the length it said is told to tapir as that, which answers it as
+    // a body it could not read, and gives no part of it to an endpoint.
+    private def all(request: ServerRequest, most: Long)(using Async): Array[Byte] =
+      val source = body(request)
+      val declared = request.asInstanceOf[Request].length
+      var came = 0L
+      val counted = new ByteSource:
+        def readOrNull()(using Async): Chunk[Byte] | Null =
+          val chunk = source.readOrNull()
+          if chunk != null then came += chunk.size
+          chunk
+      try Http1.all(counted, most)
+      catch
+        case e: HttpException if e.status == 400 && declared.exists(came < _) =>
+          throw IncompleteRequestBodyException(came, declared.get)
+
     def toRaw[R](request: ServerRequest, bodyType: RawBodyType[R], maxBytes: Option[Long]): Direct[RawValue[R]] =
-      def bytes = Http1.all(body(request), maxBytes.getOrElse(Long.MaxValue))
+      def bytes = all(request, maxBytes.getOrElse(Long.MaxValue))
       bodyType match
-        case RawBodyType.StringBody(charset)  => RawValue(new String(bytes, charset))
+        // In the charset the request says its body is in, where it says, and else the endpoint's.
+        case RawBodyType.StringBody(charset) =>
+          RawValue(new String(bytes, RequestBody.requestCharset(request).getOrElse(charset)))
         case RawBodyType.ByteArrayBody        => RawValue(bytes)
         case RawBodyType.ByteBufferBody       => RawValue(ByteBuffer.wrap(bytes))
         case RawBodyType.InputStreamBody      => RawValue(new ByteArrayInputStream(bytes))
@@ -490,11 +540,11 @@ object TapirServer:
             val bytes = source.readOrNull()
             if bytes != null then
               read += bytes.size
-              if read > most then throw new HttpException(s"A body of more than $most bytes", 413)
+              if read > most then throw StreamMaxLengthExceededException(most)
             bytes
       stream.asInstanceOf[streams.BinaryStream]
 
-  private final class ResponseBodies(scope: Scope, async: Async)(using
+  private final class ResponseBodies(scope: Scope, async: Async, shutdown: Shutdown)(using
       AsyncOperations,
       Io[RegularFiles],
       StreamApp.IoSupport
@@ -510,6 +560,15 @@ object TapirServer:
       try stream.readAllBytes()
       finally stream.close()
 
+    // The part of a stream that is asked for: from where it starts, and as much as it is long.
+    private def ranged(range: InputStreamRange): Array[Byte] =
+      val stream = range.inputStreamFromRangeStart()
+      range.range.map(_.contentLength) match
+        case None         => all(stream)
+        case Some(length) =>
+          try stream.readNBytes(math.min(length, Int.MaxValue.toLong).toInt)
+          finally stream.close()
+
     def fromRawValue[R](v: R, headers: HasHeaders, format: CodecFormat, bodyType: RawBodyType[R]): HttpBody =
       bodyType match
         case RawBodyType.StringBody(charset) => HttpBody.Bytes(v.getBytes(charset))
@@ -519,7 +578,7 @@ object TapirServer:
           v.duplicate().get(bytes)
           HttpBody.Bytes(bytes)
         case RawBodyType.InputStreamBody        => HttpBody.Bytes(all(v))
-        case RawBodyType.InputStreamRangeBody   => HttpBody.Bytes(all(v.inputStreamFromRangeStart()))
+        case RawBodyType.InputStreamRangeBody   => HttpBody.Bytes(ranged(v))
         case RawBodyType.FileBody               => PlatformFiles.sent(v)(using scope, async)
         case several: RawBodyType.MultipartBody =>
           val parts = v.flatMap { part =>
@@ -544,7 +603,7 @@ object TapirServer:
         buffer.duplicate().get(bytes)
         bytes
       case (RawBodyType.InputStreamBody, stream: InputStream)          => all(stream)
-      case (RawBodyType.InputStreamRangeBody, range: InputStreamRange) => all(range.inputStreamFromRangeStart())
+      case (RawBodyType.InputStreamRangeBody, range: InputStreamRange) => ranged(range)
       case (RawBodyType.FileBody, range: FileRange)                    => PlatformFiles.all(range.file)(using async)
       case _ => notYet("A part that is of several parts itself")
 
@@ -560,10 +619,7 @@ object TapirServer:
         pipe: streams.Pipe[REQ, RESP],
         o: WebSocketBodyOutput[streams.Pipe[REQ, RESP], REQ, RESP, ?, GearsStreams]
     ): HttpBody =
-      // Pings are answered and pongs passed over by the socket itself, which gives neither to who reads it.
-      if !o.autoPongOnPing then notYet("A web socket whose pings are the endpoint's to answer")
-      if !o.ignorePong then notYet("A web socket whose pongs are given to the endpoint")
-      HttpBody.Upgrade(new Socket(opened => piped(pipe.asInstanceOf[Stream[REQ] => Stream[RESP]], o, opened)))
+      HttpBody.Upgrade(new Socket(opened => piped(pipe.asInstanceOf[Stream[REQ] => Stream[RESP]], o, opened, shutdown)))
 
   private object Listener extends BodyListener[Direct, HttpBody]:
     def onComplete(body: HttpBody)(cb: Try[Unit] => Direct[Unit]): Direct[HttpBody] =

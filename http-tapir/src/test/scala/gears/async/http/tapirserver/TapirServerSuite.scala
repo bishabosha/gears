@@ -140,14 +140,18 @@ class TapirServerSuite extends IoSuite:
           s"push $n"
       }
 
-  /** One that asks to answer pings itself, which the socket here does. */
+  /** One that asks to be given pings, and answers them itself: with text, that says what the ping carried. */
   private val ponging: Served =
     endpoint.get
       .in("ponging")
-      .out(
-        webSocketBody[String, CodecFormat.TextPlain, String, CodecFormat.TextPlain](GearsStreams).autoPongOnPing(false)
+      .out(webSocketBodyRaw(GearsStreams).autoPongOnPing(false))
+      .serverLogicSuccess[Direct](_ =>
+        (received: Stream[sttp.ws.WebSocketFrame]) =>
+          received.map[sttp.ws.WebSocketFrame] {
+            case sttp.ws.WebSocketFrame.Ping(payload) => sttp.ws.WebSocketFrame.text(s"ping ${new String(payload)}")
+            case other                                => other
+          }
       )
-      .serverLogicSuccess[Direct](_ => (received: Stream[String]) => received)
 
   /** The parts it is sent, as they come, sent back with their names in capitals and what they carry turned round. */
   private val turning: Served =
@@ -323,8 +327,8 @@ class TapirServerSuite extends IoSuite:
           // What an endpoint cannot read of a request is the request's fault.
           assertEquals(asked("/refusing?code=many")(0), 400)
           assertEquals(asked("/hello")(0), 400)
-          // Tapir's answer to what no endpoint takes is this, where there are endpoints of other methods.
-          assertEquals(asked("/nowhere")(0), 405)
+          // What no endpoint has a path for is not there, whatever the methods of those there are.
+          assertEquals(asked("/nowhere")(0), 404)
           // And the server goes on.
           assertEquals(asked("/hello?name=after"), (200, "hello, after"))
       }
@@ -440,13 +444,14 @@ class TapirServerSuite extends IoSuite:
         val after = pushed.get
         AsyncOperations.sleep(100)
         assertEquals(pushed.get, after)
-        // What the socket cannot do for an endpoint fails the request for it, and is not passed over.
-        val refused = Scope:
-          try
-            WebSocket.connect(client, s"ws://localhost:$port/ponging")
-            0
-          catch case e: HttpException => e.status
-        assertEquals(refused, 500)
+        // An endpoint that asks for the pings is given them, and they are not answered for it.
+        Scope:
+          val socket = WebSocket.connect(client, s"ws://localhost:$port/ponging")
+          socket.ping("yo".getBytes(UTF_8))
+          val told = socket.receive()
+          assertEquals(told, Text("ping yo"))
+          socket.close()
+          while socket.receive() != null do ()
         assertEquals(Scope(text(get(client, "http", port, "/hello?name=after").body)), "hello, after")
       }
   }
