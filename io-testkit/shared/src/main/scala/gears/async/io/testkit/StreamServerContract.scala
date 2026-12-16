@@ -723,6 +723,51 @@ trait StreamServerContract extends ContractSuite {
     }
   }
 
+  test("a connection that is reset is closed with a reset, which its peer reads as a failure and not an end") {
+    running { io ?=>
+      def cut(client: Connection): Stream[Nothing] = Stream.evalSink(client.reset())
+      serving(io)(cut) { (address, _) =>
+        // The server resets as soon as it accepts, which may be before the client knows it has connected: the reset
+        // is then the connecting's failure, and no less a reset.
+        val connecting =
+          try connect(io, address)
+          catch { case e: IOException => e }
+        connecting match {
+          case _: IOException => ()
+          case opened         =>
+            val client = opened.asInstanceOf[io.ops.Connection]
+            // The client has sent nothing, and nothing of its own is unread: only the reset tells it.
+            // A reset is sent once, and a system may not take it (macOS limits how many it answers in a time): a
+            // client that hears nothing is told when it next sends, as one is of any peer that went.
+            val seen = next(io, client) match {
+              case "open" =>
+                io.perform(io.ops.timer(500.millis))
+                attempt(io, io.ops.write(client, bytes("x")))
+                next(io, client)
+              case seen => seen
+            }
+            assertEquals(seen, "reset")
+            close(io, client)
+        }
+      }
+    }
+  }
+
+  test("a connection knows the address it is at, and its peer's") {
+    running { io ?=>
+      val seen = Future.Promise[(IpSocketAddress | UnixAddress, IpSocketAddress | UnixAddress)]()
+      def told(client: Connection): Stream[Nothing] =
+        Stream.evalSink(seen.complete(Success((client.localAddress, client.peerAddress))))
+      serving(io)(told) { (address, _) =>
+        val client = connect(io, address)
+        val (local, peer) = seen.asFuture.await
+        assertEquals(local, address)
+        assertEquals(peer, io.ops.localAddress(client))
+        close(io, client)
+      }
+    }
+  }
+
   test("a stream that has nothing for too long fails, and one that keeps having something does not") {
     running { io ?=>
       given Io[backend.Interface] = io
