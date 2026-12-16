@@ -2,6 +2,7 @@ package gears.async.http
 
 import gears.async.Async
 import gears.async.Future
+import gears.async.Semaphore
 import gears.async.io.Interface
 import gears.async.io.Io
 import gears.async.streams.Alarm
@@ -20,6 +21,7 @@ import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.*
 import scala.util.Failure
 import scala.util.Success
@@ -62,6 +64,13 @@ object HttpServer:
     *   request is then answered by a future of its own, beside one that reads, which took a third as long again for a
     *   request answered at once on the JVM, and more than twice as long on Scala Native. Over HTTP/2 a client says that
     *   it gives a request up, and that is always heeded
+    * @param pipelining
+    *   how many requests of one connection that speaks HTTP/1.1 are answered at once, where a client sends one after
+    *   another without waiting for the answers: they are written in the order the requests came in, whichever is ready
+    *   first. With 1, which is the default, they are answered in turn, and a request is not read before the one before
+    *   it is answered. A request is never read past the body of the one before it, which is read first; and one that
+    *   asks to be told before it sends its body, or for another protocol, is answered alone. Each request is then
+    *   answered by a future of its own, which is what it costs. Over HTTP/2 requests are always answered at once
     * @param http2Limits
     *   how much a client that speaks HTTP/2 may send of what asks for nothing, before its connection is ended
     * @param http2Protocols
@@ -79,8 +88,10 @@ object HttpServer:
       writeTimeout: FiniteDuration | Null = 60.seconds,
       http2Limits: Http2Limits = Http2Limits(),
       http2Protocols: Boolean = true,
-      stopWhenGone: Boolean = false
-  )
+      stopWhenGone: Boolean = false,
+      pipelining: Int = 1
+  ):
+    require(pipelining >= 1, "A connection's requests are answered one at a time at the least")
 
   /** A connection as the server keeps track of it: the one timer of its waits, and whether it waits for a request. */
   private final class Session(val alarm: Alarm):
@@ -107,6 +118,32 @@ object HttpServer:
       if tell != null && left.compareAndSet(false, true) then
         try tell(async)
         catch case _: IOException => ()
+
+  /** The requests of one connection that are being answered at once: which of them is the newest, and how many. */
+  private final class Pipeline(shutdown: Shutdown):
+    private var newest: Turn | Null = null
+    var flying = 0 // guarded by this, as is the next
+    var reading = false // the head of the next request is being waited for
+
+    /** Takes `turn` as the newest, unless the server is stopping, which then takes no more. */
+    def take(turn: Turn): Boolean = synchronized {
+      if shutdown.requested then false
+      else
+        newest = turn
+        flying += 1
+        true
+    }
+
+    /** Whether `turn` is the last that a server that is stopping answers over the connection. */
+    def last(turn: Turn): Boolean = synchronized(shutdown.requested && (newest eq turn))
+
+  /** A request's place among those answered at once: `before` is whether the connection goes on after the one before
+    * it, known once that is written; `read` is completed when its body has been read to its end, and `done` when it is
+    * written, with whether the connection goes on.
+    */
+  private final class Turn(val before: Future[Boolean], val of: Pipeline):
+    val read = Future.Promise[Unit]()
+    val done = Future.Promise[Boolean]()
 
   private val Days = Array("Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed") // from the first day there was
   private val Months = Array("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
@@ -299,6 +336,8 @@ object HttpServer:
       connection: Connection^
   )(using Async^): Unit =
     val info = ConnectionInfo.of(connection, "HTTP/1.1")
+    if settings.pipelining > 1 then
+      return pipelined(http, secure, handler, settings, shutdown, session, connection, info)
     var more = true
     var gone = false
     while more do
@@ -320,6 +359,142 @@ object HttpServer:
       if more && session != null then session.within(settings.idleTimeout)
     if !gone then connection.endOfOutput()
 
+  /** Serves the requests of a connection as many at once as the server is told (`Settings.pipelining`): this reads
+    * them, each as far as its body's end before the next, and each is answered by a future of its own, which writes its
+    * answer when the one before it has been written.
+    */
+  private def pipelined[C^](
+      http: Http1^,
+      secure: Boolean,
+      handler: HttpHandlerOf[C]^{C},
+      settings: Settings,
+      shutdown: Shutdown,
+      session: (Session | Null)^,
+      connection: Connection^,
+      info: ConnectionInfo
+  )(using Async^): Unit =
+    val pipeline = new Pipeline(shutdown)
+    val permits = Semaphore(settings.pipelining)
+    // Asked for when no more requests are to be read: the server is stopping, or an answer ended the connection.
+    val stop = Shutdown()
+    val failure = AtomicReference[Throwable | Null](null)
+    val flights = ConcurrentHashMap[Turn, Future[Unit]]()
+    var gone = false
+    Async.group:
+      Future:
+        shutdown.join()
+        stop.request()
+      var previous: Future[Boolean] = Future.resolved(true)
+      var newest: Turn | Null = null
+      var reading = true
+      while reading do
+        val permit = permits.acquire()
+        // Waiting for a request with none being answered is where a server that is stopping leaves a connection.
+        pipeline.synchronized {
+          pipeline.reading = true
+          if pipeline.flying == 0 && session != null then session.idle = true
+        }
+        var refused = false
+        val head: RequestHead | Null =
+          try stop.interrupts(http.readRequestHead()).getOrElse(null)
+          catch
+            case unread: HttpException =>
+              // What could not be read is answered, after what came before it, and nothing more is read.
+              refused = true
+              if session != null then session.unlimited()
+              if previous.awaitResult.getOrElse(false) then
+                val response = HttpResponse(unread.status, Nil, HttpBody.text(unread.getMessage))
+                try write(http, response, "GET", "HTTP/1.1", kept = false): Unit
+                catch case e: IOException => ()
+              null
+        val turn = if head == null then null else new Turn(previous, pipeline)
+        val taken = pipeline.synchronized {
+          pipeline.reading = false
+          if turn != null && pipeline.take(turn) then
+            if session != null then
+              session.idle = false
+              session.unlimited()
+            true
+          else false
+        }
+        if !taken || head == null || turn == null then
+          permit.release()
+          reading = false
+          // The client ended the connection: what is being answered is given up, where the server is told to.
+          if head == null && !refused && !stop.requested && http.connectionEnded && settings.stopWhenGone then
+            val flying = pipeline.synchronized(pipeline.flying)
+            if flying > 0 then
+              gone = true
+              flights.values().forEach(flight => flight.cancel())
+        else
+          // Answered alone: what may write before its answer, or take the connection for another protocol.
+          val alone = head.header("Expect").nonEmpty || head.header("Upgrade").nonEmpty || head.method == "CONNECT"
+          if alone then previous.awaitResult: Unit
+          val flight = Future {
+            var keep = false
+            try keep = answer(http, head, secure, handler, settings, shutdown, connection, info, turn)
+            catch
+              case e: CancellationException => throw e
+              case unread: HttpException    =>
+                // A request refused before it was answered, as one too long: said in its turn, and the last.
+                if turn.before.awaitResult.getOrElse(false) then
+                  val response = HttpResponse(unread.status, Nil, HttpBody.text(unread.getMessage))
+                  try write(http, response, "GET", "HTTP/1.1", kept = false): Unit
+                  catch case e: IOException => ()
+              case e: Throwable => failure.compareAndSet(null, e): Unit
+            finally
+              if !keep then stop.request()
+              pipeline.synchronized {
+                pipeline.flying -= 1
+                if pipeline.flying == 0 && pipeline.reading && session != null then
+                  session.idle = true
+                  // Nothing under way: the time a connection is kept for, or none of it if the server is stopping.
+                  if shutdown.requested then session.alarm.moveTo(System.nanoTime())
+                  else session.within(settings.idleTimeout)
+              }
+              flights.remove(turn)
+              turn.done.complete(Success(keep))
+              permit.release()
+          }
+          flights.put(turn, flight)
+          newest = turn
+          if flight.poll().isDefined then flights.remove(turn): Unit
+          previous = turn.done.asFuture
+          if !Http1.keptAlive(head.version, head.headers) then reading = false
+          else
+            // Not read past its body, which is read to its end first, or passed over once it is answered.
+            Async.either(turn.read.asFuture, turn.done.asFuture).awaitResult: Unit
+            if alone then reading = turn.done.asFuture.awaitResult.getOrElse(false)
+            else
+              turn.done.asFuture.poll() match
+                case Some(kept) => reading = kept.getOrElse(false)
+                case None       => ()
+      // All that are being answered are answered, or have been stopped, before the connection is ended.
+      val finishing = Future:
+        var held = 0
+        while held < settings.pipelining do
+          permits.acquire(): Unit
+          held += 1
+      // Requests are read no more, as by a server that is stopping: the client's going is still looked for, once
+      // the body of the last request has been read, where the server is told to.
+      if settings.stopWhenGone && !gone && !http.connectionEnded then
+        val body = newest
+        val watching = Future:
+          if body != null then Async.either(body.read.asFuture, body.done.asFuture).awaitResult: Unit
+          try http.gone()
+          catch case _: IOException => true
+        Async.either(finishing, watching).awaitResult match
+          case Right(Success(true)) =>
+            gone = true
+            flights.values().forEach(flight => flight.cancel())
+          case _ => ()
+        watching.cancel()
+        watching.awaitResult: Unit
+      finishing.await
+    val failed = failure.get()
+    if failed != null then throw failed
+    if gone then connection.abandon() else connection.endOfOutput()
+
   /** One request and its response: whether the connection is kept for another. */
   private def exchange[C^](
       http: Http1^,
@@ -339,114 +514,137 @@ object HttpServer:
       session.idle = false
       session.unlimited()
     if head == null then false
-    else
-      if Http1.framed(head.headers) match
-          case Http1.Framing.Length(length) => length > settings.maxBody
-          case _                            => false
-      then throw new HttpException(s"A body of more than ${settings.maxBody} bytes", 413)
-      val declared = Http1.framed(head.headers) match
-        case Http1.Framing.Length(length) => Some(length)
-        case _                            => None
-      var exceeded = false
-      val framed =
-        val whole = http.requestBody(head)
-        if settings.maxBody == Long.MaxValue then whole
-        else
+    else answer(http, head, secure, handler, settings, shutdown, connection, info, null)
+
+  /** Answers the request of `head`, which was just read: whether the connection is kept for another. With `turn`, it is
+    * one of those of its connection that are answered at once, and is written when the one before it has been.
+    */
+  private def answer[C^](
+      http: Http1^,
+      head: RequestHead,
+      secure: Boolean,
+      handler: HttpHandlerOf[C]^{C},
+      settings: Settings,
+      shutdown: Shutdown,
+      connection: Connection^,
+      info: ConnectionInfo,
+      turn: Turn | Null
+  )(using Async^): Boolean =
+    if Http1.framed(head.headers) match
+        case Http1.Framing.Length(length) => length > settings.maxBody
+        case _                            => false
+    then throw new HttpException(s"A body of more than ${settings.maxBody} bytes", 413)
+    val declared = Http1.framed(head.headers) match
+      case Http1.Framing.Length(length) => Some(length)
+      case _                            => None
+    var exceeded = false
+    val framed =
+      val whole = http.requestBody(head)
+      if settings.maxBody == Long.MaxValue then whole
+      else
+        new ByteSource:
+          private var read = 0L
+          def readOrNull()(using Async^): Chunk[Byte] | Null =
+            val chunk = whole.readOrNull()
+            if chunk != null then
+              read += chunk.size
+              if read > settings.maxBody then
+                exceeded = true
+                throw new HttpException(s"A body of more than ${settings.maxBody} bytes", 413)
+            chunk
+    // A client that waits to be told before it sends its body is told as the body is first read.
+    var waiting = head.header("Expect").exists(_.equalsIgnoreCase("100-continue"))
+    val body =
+      if !waiting then framed
+      else
+        new ByteSource:
+          def readOrNull()(using Async^): Chunk[Byte] | Null =
+            if waiting then
+              waiting = false
+              http.writeResponseHead(ResponseHead(100, Nil))
+            framed.readOrNull()
+    // Whether the client has gone is looked at while nothing of the request is being read: from when its body has
+    // been read to its end, or at once if it has none.
+    // Answered at once with others, the client's going is seen by what reads the requests after this one.
+    val watched = settings.stopWhenGone && turn == null
+    val read = if turn != null then turn.read else Future.Promise[Unit]()
+    var told = !watched && turn == null
+    def bodyRead(): Unit = if !told then
+      told = true
+      read.complete(Success(()))
+    if !http.bodyUnread then bodyRead()
+    val lent =
+      if !watched && turn == null then body
+      else
+        // With what trailed the body, which is the body's to say.
+        ReceivedBody(
           new ByteSource:
-            private var read = 0L
             def readOrNull()(using Async^): Chunk[Byte] | Null =
-              val chunk = whole.readOrNull()
-              if chunk != null then
-                read += chunk.size
-                if read > settings.maxBody then
-                  exceeded = true
-                  throw new HttpException(s"A body of more than ${settings.maxBody} bytes", 413)
+              val chunk = body.readOrNull()
+              if chunk == null then bodyRead()
               chunk
-      // A client that waits to be told before it sends its body is told as the body is first read.
-      var waiting = head.header("Expect").exists(_.equalsIgnoreCase("100-continue"))
-      val body =
-        if !waiting then framed
-        else
-          new ByteSource:
-            def readOrNull()(using Async^): Chunk[Byte] | Null =
-              if waiting then
-                waiting = false
-                http.writeResponseHead(ResponseHead(100, Nil))
-              framed.readOrNull()
-      // Whether the client has gone is looked at while nothing of the request is being read: from when its body has
-      // been read to its end, or at once if it has none.
-      val watched = settings.stopWhenGone
-      val read = Future.Promise[Unit]()
-      var told = !watched
-      def bodyRead(): Unit = if !told then
-        told = true
-        read.complete(Success(()))
-      if !http.bodyUnread then bodyRead()
-      val lent =
-        if !watched then body
-        else
-          // With what trailed the body, which is the body's to say.
-          ReceivedBody(
-            new ByteSource:
-              def readOrNull()(using Async^): Chunk[Byte] | Null =
-                val chunk = body.readOrNull()
-                if chunk == null then bodyRead()
-                chunk
-            ,
-            body
-          )
-      // The request's own scope: its body is of it, and so may its answer be, which is written before it ends.
-      Scope:
-        val incoming = Incoming(
-          HttpRequest(
-            head.method,
-            if secure then "https" else "http",
-            head.header("Host").getOrElse(""),
-            head.target,
-            head.headers.filterNot(header => Own.exists(header.name.equalsIgnoreCase)),
-            NoBody
-          ),
-          Lent(lent),
-          info,
-          declared
+          ,
+          body
         )
-        def handled()(using Async^) =
-          try handler(incoming)
-          catch
-            case e: CancellationException => throw e
-            case e: HttpException         => HttpResponse(e.status, Nil, HttpBody.text(e.getMessage))
-            case NonFatal(e)              => HttpResponse(500)
-        val response =
-          if !watched then handled()
-          else
-            // Answered by a future of its own, so that it can be stopped, beside one that waits for the client to end
-            // the connection or to send more, which is then the next request's and tells nothing more of the client.
-            Async.group:
-              val handling = Future(handled())
-              val watching = Future:
-                read.asFuture.await
-                try http.gone()
-                catch case _: IOException => true
-              Async.either(handling, watching).awaitResult match
-                case Left(answer) =>
-                  // No read is left under way for the head of the next request to meet.
-                  watching.cancel()
-                  watching.awaitResult: Unit
-                  answer.get
-                case Right(Success(true)) =>
-                  handling.cancel()
-                  handling.awaitResult: Unit
-                  throw new Gone
-                case Right(_) => handling.awaitResult.get
+    // The request's own scope: its body is of it, and so may its answer be, which is written before it ends.
+    Scope:
+      val incoming = Incoming(
+        HttpRequest(
+          head.method,
+          if secure then "https" else "http",
+          head.header("Host").getOrElse(""),
+          head.target,
+          head.headers.filterNot(header => Own.exists(header.name.equalsIgnoreCase)),
+          NoBody
+        ),
+        Lent(lent),
+        info,
+        declared
+      )
+      def handled()(using Async^) =
+        try handler(incoming)
+        catch
+          case e: CancellationException => throw e
+          case e: HttpException         => HttpResponse(e.status, Nil, HttpBody.text(e.getMessage))
+          case NonFatal(e)              => HttpResponse(500)
+      val response =
+        if !watched then handled()
+        else
+          // Answered by a future of its own, so that it can be stopped, beside one that waits for the client to end
+          // the connection or to send more, which is then the next request's and tells nothing more of the client.
+          Async.group:
+            val handling = Future(handled())
+            val watching = Future:
+              read.asFuture.await
+              try http.gone()
+              catch case _: IOException => true
+            Async.either(handling, watching).awaitResult match
+              case Left(answer) =>
+                // No read is left under way for the head of the next request to meet.
+                watching.cancel()
+                watching.awaitResult: Unit
+                answer.get
+              case Right(Success(true)) =>
+                handling.cancel()
+                handling.awaitResult: Unit
+                throw new Gone
+              case Right(_) => handling.awaitResult.get
+      // One of those answered at once is written when the one before it has been, if the connection goes on then.
+      if turn != null && !turn.before.awaitResult.getOrElse(false) then
+        response.body.written(Failure(new IOException("The connection ended before this was written")))
+        false
+      else
         // A client that waits to be told, answered that all is well with a body that is made as it is written: the
         // body may be made of the request's, as one that is sent back is, and it is too late to tell the client once
         // the answer's head is written. So it is told now.
         if waiting && response.status / 100 == 2 && made(response.body) then
           waiting = false
           http.writeResponseHead(ResponseHead(100, Nil))
+        // A server that is stopping answers, and keeps nothing: which is said with the last it answers.
+        val stopping = if turn == null then shutdown.requested else turn.of.last(turn)
         // A body that was never asked for is not on its way: the connection is not read further.
-        // And neither is one cut off for its length. A server that is stopping answers, and keeps nothing.
-        val kept = !waiting && !exceeded && !shutdown.requested && Http1.keptAlive(head.version, head.headers)
+        // And neither is one cut off for its length.
+        val kept = !waiting && !exceeded && !stopping && Http1.keptAlive(head.version, head.headers)
         try write(http, response, head.method, head.version, kept)
         catch
           case e: Throwable =>

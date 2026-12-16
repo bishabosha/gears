@@ -263,6 +263,55 @@ class HttpServerLimitsSuite extends IoSuite:
         }
   }
 
+  test("requests sent one after another are answered at once where the server is told to, and written in order") {
+    Io.run(using backend):
+      for most <- List(4, 1) do
+        Scope {
+          val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+          val asked = Future.Promise[Unit]()
+          val quick = Future.Promise[Unit]()
+          val release = Future.Promise[Unit]()
+          val handler: HttpHandler = HttpHandler: request =>
+            request.target match
+              case "/slow" =>
+                asked.complete(Success(()))
+                release.asFuture.await
+                HttpResponse(200, Nil, HttpBody.text("slow"))
+              case "/quick" =>
+                quick.complete(Success(()))
+                HttpResponse(200, Nil, HttpBody.text("quick"))
+              case "/echo" => HttpResponse(200, Nil, HttpBody.Source(request.body))
+              case other   => HttpResponse(200, Nil, HttpBody.text(other))
+          val settings = HttpServer.Settings(pipelining = most)
+          val serving = Future(HttpServer.serve(listener, handler, settings = settings))
+          val connection = tcp.connect(listener.address.asInstanceOf[IpSocketAddress])
+          val http = new Http1(connection)
+          def send(text: String): Unit = connection.write(ByteChunk.wrap(text.getBytes("UTF-8")))
+          def answer(): String =
+            val head = http.readResponseHead()
+            assert(Http1.keptAlive(head.version, head.headers), "the connection was not kept")
+            new String(Http1.all(http.responseBody("GET", head)), "UTF-8")
+          send("GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\nGET /quick HTTP/1.1\r\nHost: localhost\r\n\r\n")
+          asked.asFuture.await
+          if most > 1 then quick.asFuture.await // the second is answered while the first waits
+          else
+            summon[gears.async.AsyncOperations].sleep(150)
+            assert(quick.asFuture.poll().isEmpty, "a request was answered before the one before it")
+          release.complete(Success(()))
+          val first = answer()
+          val second = answer()
+          assertEquals((first, second), ("slow", "quick"))
+          // A request is not read past the body of the one before it, which is its answer here; and the connection
+          // goes on to what is asked after.
+          send("POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhelloGET /after HTTP/1.1\r\n")
+          send("Host: localhost\r\n\r\n")
+          val echoed = answer()
+          val after = answer()
+          assertEquals((echoed, after), ("hello", "/after"))
+          serving.cancel()
+        }
+  }
+
   test("a server asked to stop gives what it is answering a time, and stops it there") {
     Io.run(using backend):
       Scope {
