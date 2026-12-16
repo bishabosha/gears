@@ -1,7 +1,12 @@
 # A request's body is of its request's scope
 
-A design sketch, and, at its end, how it was built ("As built"). It closes the one misuse of the HTTP interface that capture checking does not catch
-today: a handler that keeps its request's body beyond the request (`http/shared/src/test/rejected/uncaught-request-body-kept.scala`).
+The shape a server's handler has: decided on 2026-12-16, over the handler that is a function of a request whose body is
+lent on trust, and since built into every branch from where a handler begins (plain on those that are not capture
+checked, where keeping a body fails only when it is read). What follows is the sketch it began as, and, at its end, how
+it was built ("As built"), first at the top of the branches: the commits it names are of the branches as they were
+then, kept as `before-fold/*`. It closes the one misuse of the HTTP interface that capture checking
+did not catch: a handler that keeps its request's body beyond the request
+(`http/shared/src/test/rejected/uncaught-request-body-kept.scala`, as it was).
 
 Everything below was compiled with Scala 3.10.1 against a cut-down request type (`Req`, `Res`), each case in a file of
 its own, the accepted ones with no errors at all. It was not tried against the real `HttpBody`, `ContentEncoding`,
