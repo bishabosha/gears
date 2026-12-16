@@ -226,6 +226,29 @@ class HttpConnectionSuite extends IoSuite:
         serving.cancel()
   }
 
+  test("a server that stops reading a request is given up on by its client, whichever version of HTTP it is sent by") {
+    Io.run(using backend):
+      Scope:
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        // One that takes each connection and reads nothing of it.
+        val silent = Future:
+          Scope:
+            val first = listener.accept()
+            val second = listener.accept()
+            summon[gears.async.AsyncOperations].sleep(30000)
+        val port = listener.address.asInstanceOf[IpSocketAddress].port
+        for known <- Seq(false, true) do
+          val settings = HttpClient.Settings(priorKnowledge = known, writeTimeout = 200.millis)
+          val client = HttpClient(settings = settings)
+          val body = HttpBody.Streamed(Stream((1 to 16 * 1024)*).map(_ => piece))
+          val began = System.nanoTime()
+          val asked = scala.util.Try(text(client, HttpRequest("POST", "http", s"localhost:$port", "/", Nil, body)))
+          val took = (System.nanoTime() - began).nanos
+          assert(asked.failed.toOption.exists(_.isInstanceOf[TimeoutException]), s"HTTP/2 $known: $asked")
+          assert(took >= 150.millis && took < 5.seconds, s"HTTP/2 $known: given up after $took")
+        silent.cancel()
+  }
+
   test("a response that fails when part of it is sent has its connection reset, and is not read as one that ended") {
     Io.run(using backend):
       serving() { address =>

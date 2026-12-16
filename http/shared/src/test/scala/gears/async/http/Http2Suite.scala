@@ -37,6 +37,9 @@ class Http2Suite extends IoSuite:
       case "/slower" =>
         summon[AsyncOperations].sleep(250)
         HttpResponse(200, Nil, HttpBody.text("at last"))
+      case "/large" =>
+        val piece = ByteChunk.wrap(Array.fill[Byte](64 * 1024)('a'))
+        HttpResponse(200, Nil, HttpBody.Streamed(Stream((1 to 64)*).map(_ => piece)))
       case "/nothing" => HttpResponse(204)
       case _          => HttpResponse(404)
 
@@ -402,6 +405,25 @@ class Http2Suite extends IoSuite:
         assertEquals(all.resets.map(_(0)), Seq(1), s"$all")
         assertEquals(all.left, None)
         assert(took >= 150.millis && took < 5.seconds, s"given up after $took")
+      }
+  }
+
+  test("a response its client stops reading is given up, and the connection answers the requests after it") {
+    Io.run(using backend):
+      serving(settings = HttpServer.Settings(writeTimeout = 200.millis)) { (authority, _) =>
+        val client = HttpClient(settings = direct)
+        def get(target: String) = HttpRequest("GET", "http", authority, target, Nil, HttpBody.Empty)
+        Scope:
+          // Its head is taken, and none of its body: more of that than a stream has room for unread.
+          val large = client.send(get("/large"))
+          assertEquals(large.status, 200)
+          // Others are asked and read meanwhile, over the same connection, which is how it is read at all.
+          assertEquals(text(client, get("/slow")), "at last")
+          assertEquals(text(client, get("/slow")), "at last")
+          val rest = scala.util.Try(Http1.all(large.body))
+          assert(rest.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"what was left unread: $rest")
+        assertEquals(text(client, get("/hello")), "hello")
+        assertEquals(client.opened, 1)
       }
   }
 
