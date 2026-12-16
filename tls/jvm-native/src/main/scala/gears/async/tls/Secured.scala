@@ -132,6 +132,10 @@ private[tls] final class Secured(engine: Engine^, under: Connection^) extends Se
   def write(bytes: Chunk[Byte])(using Async^): Unit =
     if bytes.nonEmpty then writeBuffer(ByteBuffer.wrap(bytes.toArray))
 
+  def abandon(): Unit = under.abandon()
+
+  def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = under.readWithin(limit)
+
   def endOfOutput()(using Async^): Unit =
     val turn = writing.acquire()
     try
