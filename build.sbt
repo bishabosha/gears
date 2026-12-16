@@ -141,9 +141,10 @@ def nodeWith(stacks: String): NodeJSEnv =
 // asked is. With stacks that do not grow it passes or ends with "SuspendError" by their size and by what the suite is:
 // as it was first written it passed at 16 MB, and with a test more it does not at 16 MB and does at 4 MB and at 64 MB.
 // With a test more again it does not at 32 MB, 64 MB or 128 MB, and does at 4 MB and at 8 MB.
+// At 4 MB it then ended that way in two runs of ten with nothing of the suite changed; at 8 MB in none of ten.
 // `tlsJS` in turn does not pass at 16 MB, so the size is this project's only, and is one to change when the suite
 // starts to end that way again.
-lazy val jsFixedStacks = Seq(jsEnv := Def.uncached(nodeWith("--wasm-stack-switching-stack-size=4096")))
+lazy val jsFixedStacks = Seq(jsEnv := Def.uncached(nodeWith("--wasm-stack-switching-stack-size=8192")))
 
 // gears' I/O interface lives in the core project, in `gears.async.io` (shared, so every platform has it), with what a
 // backend shares in `gears.async.io.internal` and the runner, `Io.run`, per platform. Backends live in projects of
@@ -422,9 +423,12 @@ lazy val httpDirect =
     .jvmSettings(scalacOptions += "-release:21")
     .dependsOn(root)
 
-// What a file is to tapir is not one thing: the system's on the JVM and Scala Native, JavaScript's on Scala.js.
-def tapirFiles(dir: String) =
-  Compile / unmanagedSourceDirectories += baseDirectory.value / ".." / "src" / "main" / dir
+// What a file is to tapir and to sttp is not one thing: the system's on the JVM and Scala Native, JavaScript's on
+// Scala.js. What the adapters do with one is in a directory for each, of what they are and of their tests.
+def adapterFiles(dir: String) = Seq(
+  Compile / unmanagedSourceDirectories += baseDirectory.value / ".." / "src" / "main" / dir,
+  Test / unmanagedSourceDirectories += baseDirectory.value / ".." / "src" / "test" / dir
+)
 
 lazy val httpTapir =
   crossProject(JSPlatform, JVMPlatform, NativePlatform)
@@ -437,10 +441,12 @@ lazy val httpTapir =
     )
     .jsSettings(jsWasmSettings)
     .jsSettings(jsFixedStacks)
-    .jsSettings(Test / parallelExecution := false, tapirFiles("scala-js"))
-    .jvmSettings(scalacOptions += "-release:21", Test / fork := true, tapirFiles("scala-jvm-native"))
+    .jsSettings(Test / parallelExecution := false)
+    .jsSettings(adapterFiles("scala-js"))
+    .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
+    .jvmSettings(adapterFiles("scala-jvm-native"))
     .nativeSettings(tlsNativeLinking)
-    .nativeSettings(tapirFiles("scala-jvm-native"))
+    .nativeSettings(adapterFiles("scala-jvm-native"))
     .dependsOn(http % "compile->compile;test->test", httpDirect)
 
 lazy val httpSttp =
@@ -455,8 +461,11 @@ lazy val httpSttp =
     .jsSettings(jsWasmSettings)
     .jsSettings(jsFixedStacks) // its suite is served by tapir's server, and ends as that one's does
     .jsSettings(Test / parallelExecution := false)
+    .jsSettings(adapterFiles("scala-js"))
     .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
+    .jvmSettings(adapterFiles("scala-jvm-native"))
     .nativeSettings(tlsNativeLinking)
+    .nativeSettings(adapterFiles("scala-jvm-native"))
     // Tested against tapir's server: a request sent with one is answered by the other.
     .dependsOn(http % "compile->compile;test->test", httpDirect, httpTapir % Test)
 

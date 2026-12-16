@@ -17,6 +17,7 @@ import gears.async.http.direct.DirectMonad
 import gears.async.http.direct.GearsStreams
 import gears.async.io.Io
 import gears.async.io.IpStreams
+import gears.async.io.RegularFiles
 import gears.async.io.Resolving
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
@@ -53,9 +54,10 @@ import sttp.ws.WebSocketFrame
   * }}}
   * It makes requests and responses of `gears.async.http` out of sttp's, and nothing else. What a request says it
   * accepts compressed is left out, and left to the client under it, which asks for the response compressed and gives
-  * its body as it was before (`HttpClient.send`). A body of several parts is sent whole, its parts being text or bytes
-  * that are at hand. Bodies and parts that are files are not sent yet, nor is a response's stream handed out to be read
-  * after `send` has returned (`asStreamUnsafe`).
+  * its body as it was before (`HttpClient.send`). A body that is a file is read as it is sent, where a file is one of
+  * the system's, and whole where it is one of JavaScript's; a body of several parts is sent whole, its parts being
+  * text, bytes that are at hand, or files. A response is not kept in a file yet (`asFile`), nor is its stream handed
+  * out to be read after `send` has returned (`asStreamUnsafe`).
   *
   * A request for a web socket (`asWebSocket`, `asWebSocketStream`) is opened with `WebSocket.connect`, and is the
   * socket's for as long as what was given to use it runs: over HTTP/1.1, or as a stream of a connection that speaks
@@ -63,7 +65,8 @@ import sttp.ws.WebSocketFrame
   * not handed out to be used after `send` has returned (`asWebSocketUnsafe`). Of an answer that is not a socket there
   * is its status, and nothing of its headers or its body.
   */
-final class GearsBackend private (client: HttpClient) extends WebSocketStreamBackend[Direct, GearsStreams]:
+final class GearsBackend private (client: HttpClient)(using Io[RegularFiles], StreamApp.IoSupport)
+    extends WebSocketStreamBackend[Direct, GearsStreams]:
 
   def monad: MonadError[Direct] = DirectMonad
 
@@ -117,34 +120,40 @@ final class GearsBackend private (client: HttpClient) extends WebSocketStreamBac
     val headers = request.headers
       .filterNot(_.name.equalsIgnoreCase("Accept-Encoding"))
       .map(header => gears.async.http.Header(header.name, header.value))
-    val sent = request.body match
-      case several: MultipartBody[?] =>
-        // Of several parts: made whole, and its kind said with what is between them, which only the body knows.
-        val kind = headers.find(_.name.equalsIgnoreCase("Content-Type")).map(_.value.takeWhile(_ != ';').trim)
-        val (said, body) =
-          Multipart.body(several.parts.map(part => GearsBackend.part(part)), kind.getOrElse("multipart/form-data"))
-        val others = headers.filterNot(_.name.equalsIgnoreCase("Content-Type"))
-        HttpRequest(request.method.method, scheme, authority, target, others :+ said, body)
-      case plain => HttpRequest(request.method.method, scheme, authority, target, headers, GearsBackend.body(plain))
+    def asked(headers: Seq[gears.async.http.Header], body: HttpBody) =
+      HttpRequest(request.method.method, scheme, authority, target, headers, body)
     Scope {
+      val sent = request.body match
+        // A file is read as it is sent, and is open until the response has been read.
+        case FileBody(file, _)         => asked(headers, PlatformFiles.sent(file))
+        case several: MultipartBody[?] =>
+          // Of several parts: made whole, and its kind said with what is between them, which only the body knows.
+          val kind = headers.find(_.name.equalsIgnoreCase("Content-Type")).map(_.value.takeWhile(_ != ';').trim)
+          val (said, body) =
+            Multipart.body(several.parts.map(part => GearsBackend.part(part)), kind.getOrElse("multipart/form-data"))
+          asked(headers.filterNot(_.name.equalsIgnoreCase("Content-Type")) :+ said, body)
+        case plain => asked(headers, GearsBackend.body(plain))
       val response = client.send(sent)
       val status = StatusCode(response.status)
-      val headers = response.headers.map(header => Header(header.name, header.value))
-      val read = GearsBackend.Bodies(request.response, ResponseMetadata(status, "", headers), Left(response.body))
-      Response(read, status, "", headers, Nil, request.onlyMetadata)
+      val answered = response.headers.map(header => Header(header.name, header.value))
+      val read = GearsBackend.Bodies(request.response, ResponseMetadata(status, "", answered), Left(response.body))
+      Response(read, status, "", answered, Nil, request.onlyMetadata)
     }
 
 object GearsBackend:
 
   /** A backend over `client`, which follows redirects as sttp's backends do. */
-  def apply(client: HttpClient): WebSocketStreamBackend[Direct, GearsStreams] =
+  def apply(client: HttpClient)(using
+      Io[RegularFiles],
+      StreamApp.IoSupport
+  ): WebSocketStreamBackend[Direct, GearsStreams] =
     FollowRedirectsBackend(new GearsBackend(client))
 
   /** A backend over a client of its own, whose secured connections are set up with `context`, by default the platform's
     * own: for as long as the scope it is made in.
     */
   def apply(context: TlsContext = TlsContext.system)(using
-      io: Io[IpStreams & Resolving],
+      io: Io[IpStreams & Resolving & RegularFiles],
       support: StreamApp.IoSupport
   )(using Scope, Async): WebSocketStreamBackend[Direct, GearsStreams] =
     apply(HttpClient(context))
@@ -178,12 +187,13 @@ object GearsBackend:
       try HttpBody.Bytes(stream.readAllBytes())
       finally stream.close()
     case StreamBody(stream)  => HttpBody.Streamed(stream.asInstanceOf[Stream[Chunk[Byte]]])
-    case _: FileBody         => notYet("A body that is a file")
+    case _: FileBody         => notYet("A body that is a file, where it is not the whole of a request or a part of one")
     case _: MultipartBody[?] => notYet("A body of several parts within another")
 
-  /** A part as it is sent: what it carries is at hand, and is not a file or a stream. */
-  private def part(part: Part[? <: BodyPart[?]]): MultipartPart =
+  /** A part as it is sent: what it carries is at hand or in a file, which is read whole, and is not a stream. */
+  private def part(part: Part[? <: BodyPart[?]])(using Async, Io[RegularFiles], StreamApp.IoSupport): MultipartPart =
     val bytes = part.body match
+      case FileBody(file, _)    => PlatformFiles.all(file)
       case basic: BasicBodyPart =>
         body(basic) match
           case HttpBody.Bytes(bytes) => bytes

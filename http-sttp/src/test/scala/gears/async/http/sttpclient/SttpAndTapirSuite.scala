@@ -61,6 +61,12 @@ class SttpAndTapirSuite extends IoSuite:
       if text.isEmpty then Left("nothing to echo") else Right(text.reverse)
     }
 
+  /** How much it is sent, and the sum of it. */
+  private val sized: ServerEndpoint[GearsStreams, Direct] =
+    endpoint.post.in("sized").in(byteArrayBody).out(stringBody).serverLogicSuccess[Direct] { bytes =>
+      s"${bytes.length} ${bytes.map(_ & 0xff).sum}"
+    }
+
   private val streamed: ServerEndpoint[GearsStreams, Direct] =
     endpoint.post
       .in("stream")
@@ -180,7 +186,7 @@ class SttpAndTapirSuite extends IoSuite:
       val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
       Scope {
         val tls = Tls.server(TlsFixtures.localhost)
-        val handler = TapirServer.handler(List(hello, moved, echo, streamed, parted))
+        val handler = TapirServer.handler(List(hello, moved, echo, streamed, parted, sized))
         val serving = Future(HttpServer.serve(listener, handler, if secure then tls else null))
         val port = listener.address.asInstanceOf[IpSocketAddress].port
         val base = uri"${if secure then "https" else "http"}://localhost:$port"
@@ -215,6 +221,23 @@ class SttpAndTapirSuite extends IoSuite:
             )
             .send(backend)
           assertEquals(told.body, Right("data:a.bin:5000 empty:-:0 title:-:6"))
+
+          // A body that is a file, of more than a read's worth, and a file that is a part of a form.
+          val content = Array.tabulate[Byte](70000)(i => (i * 31 + i / 256).toByte)
+          val file = TestFiles.make(content)
+          val whole = basicRequest
+            .post(uri"$base/sized")
+            .body(FileBody(file, sttp.model.MediaType.ApplicationOctetStream))
+            .send(backend)
+          assertEquals(whole.body, Right(s"70000 ${content.map(_ & 0xff).sum}"))
+          val formed = basicRequest
+            .post(uri"$base/parted")
+            .multipartBody(
+              multipart("title", "a file"),
+              multipart("data", FileBody(file, sttp.model.MediaType.ApplicationOctetStream)).fileName("a.bin")
+            )
+            .send(backend)
+          assertEquals(formed.body, Right("data:a.bin:70000 title:-:6"))
 
           // A body that is a stream, each way: neither end has it whole.
           val large = Array.tabulate[Byte](200_000)(i => (i * 13 + i / 512).toByte)
