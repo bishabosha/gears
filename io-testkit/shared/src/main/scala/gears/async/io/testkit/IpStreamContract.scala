@@ -104,7 +104,19 @@ trait IpStreamContract extends IpStreamFixture {
           io.ops.resetOnClose(server)
           close(io, server)
           // Nothing was sent either way: a close would be read as the end, and this is not.
-          val read = attempt(io, io.ops.read(client, allocate(16)))
+          // A reset is sent once, and a system may not take it (macOS limits how many it answers in a time): a
+          // client that hears nothing is told when it next sends, as one is of any peer that went.
+          def reading(): Throwable | Null =
+            try {
+              io.perform(io.ops.read(client, allocate(16)), scala.concurrent.duration.FiniteDuration(5, "s"))
+              null
+            } catch { case e: Exception => e }
+          var read = reading()
+          if read.isInstanceOf[java.util.concurrent.TimeoutException] then {
+            io.perform(io.ops.timer(scala.concurrent.duration.FiniteDuration(500, "ms")))
+            attempt(io, io.ops.write(client, bytes("x")))
+            read = reading()
+          }
           assert(read.isInstanceOf[IOException], s"a read of a connection that was reset: $read")
           // And asked of a handle that is closed, it fails as anything asked of one does.
           intercept[IOException](io.ops.resetOnClose(server))
