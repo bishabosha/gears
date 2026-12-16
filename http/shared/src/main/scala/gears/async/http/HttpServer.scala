@@ -21,6 +21,9 @@ import scala.concurrent.duration.*
 import scala.util.Success
 import scala.util.control.NonFatal
 
+import language.experimental.captureChecking
+import caps.unsafe.unsafeAssumePure
+
 /** A server of HTTP over the streams' connections. */
 object HttpServer:
 
@@ -81,13 +84,13 @@ object HttpServer:
     * the last of them is done, or when their time is out (`settings.grace`), where those left are stopped. A handler
     * that answers for as long as it is let, as one that sends events does, may look at `shutdown` itself.
     */
-  def serve(
-      listener: StreamServer,
-      handler: HttpHandler,
-      tls: TlsServer | Null = null,
+  def serve[C^](
+      listener: StreamServer^,
+      handler: HttpHandlerOf[C],
+      tls: (TlsServer | Null)^ = null,
       settings: Settings = Settings(),
       shutdown: Shutdown = Shutdown()
-  )(using io: Io[Interface], async: Async): Unit =
+  )(using io: Io[Interface], async: Async^): Unit =
     val sessions = ConcurrentHashMap[Session, Session]()
     listener
       .sessions(
@@ -141,17 +144,17 @@ object HttpServer:
     * connection or one of them says it is the last, and then ends its output. `secure` says whether the connection is a
     * secured one, which a request's scheme is by.
     */
-  def serve(connection: Connection, secure: Boolean, handler: HttpHandler)(using Async): Unit =
+  def serve[C^](connection: Connection^, secure: Boolean, handler: HttpHandlerOf[C])(using Async^): Unit =
     serve(connection, secure, handler, Settings(), Shutdown(), null)
 
-  private def serve(
-      connection: Connection,
+  private def serve[C^](
+      connection: Connection^,
       secure: Boolean,
-      handler: HttpHandler,
+      handler: HttpHandlerOf[C],
       settings: Settings,
       shutdown: Shutdown,
-      session: Session | Null
-  )(using Async): Unit =
+      session: (Session | Null)^
+  )(using Async^): Unit =
     val http = new Http1(connection, settings.maxHead)
     var more = true
     while more do
@@ -169,14 +172,14 @@ object HttpServer:
     connection.endOfOutput()
 
   /** One request and its response: whether the connection is kept for another. */
-  private def exchange(
-      http: Http1,
+  private def exchange[C^](
+      http: Http1^,
       secure: Boolean,
-      handler: HttpHandler,
+      handler: HttpHandlerOf[C],
       settings: Settings,
       shutdown: Shutdown,
-      session: Session | Null
-  )(using Async): Boolean =
+      session: (Session | Null)^
+  )(using Async^): Boolean =
     // Waiting for a request is where a server that is stopping leaves a connection: said first, and looked at after,
     // so that either this or the session's watch finds the other.
     if session != null then session.idle = true
@@ -197,7 +200,7 @@ object HttpServer:
         else
           new ByteSource:
             private var read = 0L
-            def readOrNull()(using Async): Chunk[Byte] | Null =
+            def readOrNull()(using Async^): Chunk[Byte] | Null =
               val chunk = whole.readOrNull()
               if chunk != null then
                 read += chunk.size
@@ -211,7 +214,7 @@ object HttpServer:
         if !waiting then framed
         else
           new ByteSource:
-            def readOrNull()(using Async): Chunk[Byte] | Null =
+            def readOrNull()(using Async^): Chunk[Byte] | Null =
               if waiting then
                 waiting = false
                 http.writeResponseHead(ResponseHead(100, Nil))
@@ -222,7 +225,8 @@ object HttpServer:
         head.header("Host").getOrElse(""),
         head.target,
         head.headers.filterNot(header => Own.exists(header.name.equalsIgnoreCase)),
-        body
+        // Trusted: lent to the handler, for as long as its response is being written.
+        unsafeAssumePure(body)
       )
       val response =
         try handler(request)
@@ -236,8 +240,14 @@ object HttpServer:
       write(http, response, head.method, head.version, kept)
 
   /** Writes `response`, to a request of `method` and `version`: whether the connection is kept after it. */
-  private def write(http: Http1, response: HttpResponse[HttpBody], method: String, version: String, kept: Boolean)(using
-      Async
+  private def write[C^](
+      http: Http1^,
+      response: HttpResponse[HttpBody^{C}],
+      method: String,
+      version: String,
+      kept: Boolean
+  )(using
+      Async^
   ): Boolean =
     val code = response.status
     response.body match
@@ -246,7 +256,7 @@ object HttpServer:
         val headers = response.headers.filterNot(header => Own.exists(header.name.equalsIgnoreCase)) :+
           Header("Connection", "Upgrade")
         http.writeResponseHead(ResponseHead(101, headers))
-        run(http.upgraded())
+        run(http.upgraded(), summon[Async])
         return false
       case HttpBody.Upgrade(_) =>
         throw new IllegalStateException(s"A change of protocol is agreed to with 101, and not $code")

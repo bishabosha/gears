@@ -7,6 +7,8 @@ import gears.async.streams.Text
 
 import java.nio.charset.StandardCharsets.UTF_8
 
+import language.experimental.captureChecking
+
 /** One of the events a server sends over a response that stays open (`text/event-stream`): its data, which may be of
   * several lines, the kind of event it is, where the server names one, and the id the server gives it, which a client
   * that connects again says it saw last (`Last-Event-ID`). `retry` is how long, in milliseconds, the server asks a
@@ -37,7 +39,7 @@ object ServerSentEvents:
   /** A response whose body is `events`, for as long as the stream goes on: it ends when the stream does, or when the
     * client goes away. Its length is not known, so over HTTP/1.1 it is sent in chunks, an event to a chunk.
     */
-  def response(events: Stream[ServerSentEvent], headers: Seq[Header] = Nil): HttpResponse[HttpBody] =
+  def response(events: Stream[ServerSentEvent]^, headers: Seq[Header] = Nil): HttpResponse[HttpBody^{events}] =
     HttpResponse(
       200,
       Seq(Header("Content-Type", ContentType), Header("Cache-Control", "no-cache")) ++ headers,
@@ -47,7 +49,7 @@ object ServerSentEvents:
   /** The events of `response`'s body, as they arrive, until the server ends it. A response that is not one of events,
     * by its status or by what it says its body is, is an `HttpException`.
     */
-  def events(response: HttpResponse[ByteSource]): Stream[ServerSentEvent] =
+  def events[C^](response: HttpResponse[ByteSource^{C}]): Stream[ServerSentEvent]^{C} =
     val kind = response.header("Content-Type").map(_.takeWhile(_ != ';').trim.toLowerCase)
     if response.status != 200 then
       throw new HttpException(s"Events were asked for, and the answer was ${response.status}", response.status)
@@ -74,7 +76,7 @@ object ServerSentEvents:
     * that is not known; an empty line ends an event, which is emitted if it has data. What the stream ends within is
     * not an event.
     */
-  def decode(bytes: Stream[Chunk[Byte]]): Stream[ServerSentEvent] =
+  def decode(bytes: Stream[Chunk[Byte]]^): Stream[ServerSentEvent]^{bytes} =
     Stream.withEmitter[ServerSentEvent] { emit =>
       val data = new StringBuilder
       var hasData = false

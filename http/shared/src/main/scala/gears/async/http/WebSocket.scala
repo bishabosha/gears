@@ -14,6 +14,9 @@ import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets.UTF_8
 
+import language.experimental.captureChecking
+import caps.unsafe.unsafeAssumePure
+
 /** What is sent over a web socket, whole: text, or bytes. */
 enum WebSocketMessage:
   case Text(text: String)
@@ -44,12 +47,15 @@ final class WebSocketException(message: String, val code: Int) extends IOExcepti
   * `maxMessage` bytes; one longer than that ends the socket.
   */
 final class WebSocket private[http] (
-    connection: Connection,
+    lent: Connection^,
     client: Boolean,
     val protocol: Option[String],
     maxMessage: Int
 ):
   import WebSocket.*
+
+  // Trusted: the socket is the connection's (`WebSocket^{lent}`), and uses it as its own within.
+  private val connection: Connection = unsafeAssumePure(lent)
 
   // What was read from the connection and not yet taken: between `from` and `until`.
   private var held = new Array[Byte](4096)
@@ -65,7 +71,7 @@ final class WebSocket private[http] (
   def closedWith: Option[(Int, String)] = peerClose
 
   /** Makes `count` bytes be held, reading more: whether there were that many before the connection ended. */
-  private def fill(count: Int)(using Async): Boolean =
+  private def fill(count: Int)(using Async^): Boolean =
     if held.length - from < count then
       val room = new Array[Byte](math.max(count, held.length))
       System.arraycopy(held, from, room, 0, until - from)
@@ -88,14 +94,14 @@ final class WebSocket private[http] (
         until += size
     until - from >= count
 
-  private def take(count: Int)(using Async): Array[Byte] =
+  private def take(count: Int)(using Async^): Array[Byte] =
     if !fill(count) then throw new WebSocketException("The connection ended within a frame", 1006)
     val bytes = java.util.Arrays.copyOfRange(held, from, from + count)
     from += count
     bytes
 
   /** Ends the socket for what the other end did, telling it why, and fails. */
-  private def refuse(code: Int, why: String)(using Async): Nothing =
+  private def refuse(code: Int, why: String)(using Async^): Nothing =
     try close(code, why.take(120)) // what is said here is plain, a byte a letter
     catch case _: IOException => ()
     throw new WebSocketException(why, code)
@@ -103,7 +109,7 @@ final class WebSocket private[http] (
   /** One frame: whether it is the last of its message, what kind it is, and what it carries, unmasked. `null` if the
     * connection ended where a frame would begin.
     */
-  private def frame()(using Async): (Boolean, Int, Array[Byte]) | Null =
+  private def frame()(using Async^): (Boolean, Int, Array[Byte]) | Null =
     if !fill(2) then
       if until > from then throw new WebSocketException("The connection ended within a frame", 1006)
       null
@@ -138,7 +144,7 @@ final class WebSocket private[http] (
       (last, kind, payload)
 
   /** Writes one frame, whole. */
-  private def write(kind: Int, payload: Array[Byte])(using Async): Unit =
+  private def write(kind: Int, payload: Array[Byte])(using Async^): Unit =
     val length = payload.length
     val extended = if length < 126 then 0 else if length < 65536 then 2 else 8
     val bytes = new Array[Byte](2 + extended + (if client then 4 else 0) + length)
@@ -173,7 +179,7 @@ final class WebSocket private[http] (
       connection.write(ByteChunk.wrap(bytes))
     finally guard.release()
 
-  private def text(bytes: Array[Byte])(using Async): String =
+  private def text(bytes: Array[Byte])(using Async^): String =
     val decoder =
       UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
     try decoder.decode(ByteBuffer.wrap(bytes)).toString
@@ -183,7 +189,7 @@ final class WebSocket private[http] (
     * too. A connection that ends without the socket having been closed, and what is not the protocol, fail it with a
     * `WebSocketException`.
     */
-  def receive()(using Async): WebSocketMessage | Null =
+  def receive()(using Async^): WebSocketMessage | Null =
     var message: WebSocketMessage | Null = null
     var pieces: java.io.ByteArrayOutputStream | Null = null
     var kind = 0 // of the message whose pieces are being put together
@@ -219,34 +225,34 @@ final class WebSocket private[http] (
         case other => refuse(1002, s"A frame of a kind that is not known: $other")
     message
 
-  private def whole(kind: Int, payload: Array[Byte])(using Async): WebSocketMessage =
+  private def whole(kind: Int, payload: Array[Byte])(using Async^): WebSocketMessage =
     if kind == Text then WebSocketMessage.Text(text(payload)) else WebSocketMessage.Binary(payload)
 
   /** The messages received, until the other end closes the socket. */
-  def messages: Stream[WebSocketMessage] = Stream.untilNull(receive())
+  def messages: Stream[WebSocketMessage]^{this} = Stream.untilNull(receive())
 
   /** Sends `message`, whole. After the socket was closed from this end, it fails. */
-  def send(message: WebSocketMessage)(using Async): Unit =
+  def send(message: WebSocketMessage)(using Async^): Unit =
     if closeSent then throw new WebSocketException("The socket was closed", 1000)
     message match
       case WebSocketMessage.Text(text)    => write(Text, text.getBytes(UTF_8))
       case WebSocketMessage.Binary(bytes) => write(Binary, bytes)
 
-  def sendText(text: String)(using Async): Unit = send(WebSocketMessage.Text(text))
+  def sendText(text: String)(using Async^): Unit = send(WebSocketMessage.Text(text))
 
-  def sendBinary(bytes: Array[Byte])(using Async): Unit = send(WebSocketMessage.Binary(bytes))
+  def sendBinary(bytes: Array[Byte])(using Async^): Unit = send(WebSocketMessage.Binary(bytes))
 
   /** Asks the other end whether it is there, with up to 125 bytes that it sends back. The answer is read, and passed
     * over, by whoever receives.
     */
-  def ping(payload: Array[Byte] = Array.emptyByteArray)(using Async): Unit =
+  def ping(payload: Array[Byte] = Array.emptyByteArray)(using Async^): Unit =
     require(payload.length <= 125, "A ping carries 125 bytes at most")
     if !closeSent then write(Ping, payload)
 
   /** Closes the socket from this end, with `code` and a `reason` of up to 123 bytes: once, however often it is asked.
     * The other end answers with its own close, which `receive` reads; nothing more is sent after this.
     */
-  def close(code: Int = 1000, reason: String = "")(using Async): Unit =
+  def close(code: Int = 1000, reason: String = "")(using Async^): Unit =
     val said = reason.getBytes(UTF_8)
     require(said.length <= 123, "The reason for a close is 123 bytes at most")
     val first = synchronized {
@@ -292,11 +298,11 @@ object WebSocket:
     * names too is the socket's, and none where it names none of them. A request that is not for a web socket, or for a
     * version of it other than 13, is answered that it is not (400, 426), and `serve` is not run.
     */
-  def accept(
+  def accept[C^](
       request: HttpRequest[?],
       protocols: Seq[String] = Nil,
       maxMessage: Int = MaxMessage
-  )(serve: WebSocket => Async ?=> Unit): HttpResponse[HttpBody] =
+  )(serve: (a: Async^) ?->{C} WebSocket^ ->{a, C} Unit): HttpResponse[HttpBody^{C}] =
     val key = request.header("Sec-WebSocket-Key").map(_.trim).filter(_.nonEmpty)
     if !asked(request) || key.isEmpty then HttpResponse(400, Nil, HttpBody.text("Not a request for a web socket"))
     else if !request.header("Sec-WebSocket-Version").exists(_.trim == "13") then
@@ -311,11 +317,11 @@ object WebSocket:
       HttpResponse(
         101,
         headers,
-        HttpBody.Upgrade { connection =>
+        HttpBody.Upgrade { (connection, async) =>
           val socket = new WebSocket(connection, client = false, protocol, maxMessage)
-          try serve(socket)
+          try serve(using async)(socket)
           finally
-            try socket.close()
+            try socket.close()(using async)
             catch case _: IOException => ()
         }
       )
@@ -327,12 +333,12 @@ object WebSocket:
     * answered.
     */
   def connect(
-      client: HttpClient,
+      client: HttpClient^,
       url: String,
       protocols: Seq[String] = Nil,
       headers: Seq[Header] = Nil,
       maxMessage: Int = MaxMessage
-  )(using Scope, Async): WebSocket =
+  )(using s: Scope^, a: Async^): WebSocket^{s, client} =
     val colon = url.indexOf("://")
     val scheme = (if colon < 0 then "" else url.substring(0, colon).toLowerCase) match
       case "ws" | "http"   => "http"
@@ -349,8 +355,9 @@ object WebSocket:
     val key = java.util.Base64.getEncoder.encodeToString(nonce)
     val asking = headers ++ Seq(Header("Sec-WebSocket-Key", key), Header("Sec-WebSocket-Version", "13")) ++
       (if protocols.isEmpty then Nil else Seq(Header("Sec-WebSocket-Protocol", protocols.mkString(", "))))
-    val (head, connection) =
-      client.upgrade(HttpRequest("GET", scheme, authority, target, asking, HttpBody.Empty), "websocket")
+    val upgraded = client.upgrade(HttpRequest("GET", scheme, authority, target, asking, HttpBody.Empty), "websocket")
+    val head = upgraded.head
+    val connection = upgraded.connection
     if head.status != 101 then
       throw new HttpException(s"A web socket was asked for, and the answer was ${head.status}", head.status)
     if !head.header("Sec-WebSocket-Accept").exists(_.trim == acceptKey(key)) then

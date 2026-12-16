@@ -8,6 +8,8 @@ import gears.async.streams.net.Connection
 
 import scala.util.Try
 
+import language.experimental.captureChecking
+
 /** A request, whatever version of HTTP carries it: its method, the scheme and the authority it is sent to (`https`, and
   * `example.org:8443`), what it asks for there (a path, and a query if it has one), and its headers, which say nothing
   * of how the body is framed, nor of the connection, nor name the host again: those are for whoever speaks the version
@@ -34,8 +36,19 @@ object HttpResponse:
   /** A response of `status` with no body. */
   def apply(status: Int): HttpResponse[HttpBody] = HttpResponse(status, Nil, HttpBody.Empty)
 
-/** What a server makes of a request. It runs as gears code does, and may suspend. */
-type HttpHandler = HttpRequest[ByteSource] => Async ?=> HttpResponse[HttpBody]
+/** What a server makes of a request. It runs as gears code does, and may suspend.
+  *
+  * To code that is capture checked this is a handler made of nothing that is tracked, as are its responses: one that
+  * uses what the application has, or answers with it, as a body that is a stream of the application's, is an
+  * `HttpHandlerOf` what it uses. The request's body is lent on trust: it is the server's for as long as the response is
+  * being written, and nothing holds a handler to that, which the type of a function has no way to say here.
+  */
+type HttpHandler = HttpHandlerOf[{}]
+
+/** A handler that is made of `C`, as are the bodies of its responses: what a server's handler is to code that is
+  * capture checked.
+  */
+type HttpHandlerOf[C^] = HttpRequest[ByteSource] ->{C} Async^ ?->{C} HttpResponse[HttpBody^{C}]
 
 /** The body of a message that is to be written. */
 enum HttpBody:
@@ -45,20 +58,20 @@ enum HttpBody:
   case Bytes(bytes: Array[Byte])
 
   /** What is read from `source`, to its end: of `size` bytes, if that is known. */
-  case Source(source: ByteSource, size: Option[Long] = None)
+  case Source(source: ByteSource^, size: Option[Long] = None)
 
   /** What `stream` emits, to its end: of `size` bytes, if that is known. */
-  case Streamed(stream: Stream[Chunk[Byte]], size: Option[Long] = None)
+  case Streamed(stream: Stream[Chunk[Byte]]^, size: Option[Long] = None)
 
   /** `body`, with `after` told how writing it went, once it is written or has failed. */
-  case Listened(body: HttpBody, after: Try[Unit] => Async ?=> Unit)
+  case Listened(body: HttpBody^, after: Try[Unit] => Async^ ?=> Unit)
 
   /** No body, but the connection itself, for another protocol to be spoken over it: the body of a response that agrees
     * to a request to change protocol (101). Once the head of the response is written, `run` is given the connection,
     * with whatever the client had sent after its request, and the connection is ended when it returns. Only HTTP/1.1
     * has such a response.
     */
-  case Upgrade(run: Connection => Async ?=> Unit)
+  case Upgrade(run: (Connection^, Async^) => Unit)
 
   /** How many bytes it is of, where that is known before it is written. */
   def length: Option[Long] = this match
@@ -70,15 +83,15 @@ enum HttpBody:
     case Upgrade(_)        => None
 
   /** Tells those that listen for it how the writing went. */
-  private[http] def written(result: Try[Unit])(using Async): Unit = this match
+  private[http] def written(result: Try[Unit])(using Async^): Unit = this match
     case Listened(body, after) =>
       body.written(result)
       after(result)
     case _ => ()
 
   /** Writes it to `sink`, and ends that. */
-  private[http] def writeTo(sink: Http1#BodySink)(using Async): Unit =
-    def write(body: HttpBody): Unit = body match
+  private[http] def writeTo(sink: Http1.Framed^)(using Async^): Unit =
+    def write(body: HttpBody^): Unit = body match
       case Empty             => ()
       case Bytes(bytes)      => sink.write(gears.async.streams.ByteChunk.wrap(bytes))
       case Source(source, _) =>
