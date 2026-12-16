@@ -374,6 +374,12 @@ private final class NodeSecured(
 
   def abandon(): Unit = under.abandon()
 
+  def reset(): Unit = under.reset()
+
+  def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = under.localAddress
+
+  def peerAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = under.peerAddress
+
   def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = under.readWithin(limit)
 
   def endOfOutput()(using Async): Unit =
@@ -405,6 +411,7 @@ private final class NodeSecured(
   private var agreedProtocol: Option[String] = None
   private var agreedVersion = ""
   private var agreedCipher = ""
+  private var agreedCertificate: Option[Array[Byte]] = None
 
   private def settled(): Unit =
     val agreed = socket.alpnProtocol
@@ -413,6 +420,17 @@ private final class NodeSecured(
       else None
     agreedVersion = String.valueOf(socket.getProtocol())
     agreedCipher = String.valueOf(socket.getCipher().name)
+    val certificate = socket.getPeerCertificate()
+    agreedCertificate =
+      if certificate == null || js.isUndefined(certificate) || js.isUndefined(certificate.raw) then None
+      else
+        val raw = certificate.raw.asInstanceOf[js.typedarray.Uint8Array]
+        val bytes = new Array[Byte](raw.length)
+        var i = 0
+        while i < bytes.length do
+          bytes(i) = raw(i).toByte
+          i += 1
+        Some(bytes)
 
   /** For the tests: asks the peer to negotiate the connection again, as nothing of a connection's does, and waits for
     * what comes of it, which is a failure if the peer refuses.
@@ -440,6 +458,7 @@ private final class NodeSecured(
   def protocol: Option[String] = agreedProtocol
   def version: String = agreedVersion
   def cipher: String = agreedCipher
+  def peerCertificate: Option[Array[Byte]] = agreedCertificate.map(_.clone())
 
 private object NodeSecured:
 
