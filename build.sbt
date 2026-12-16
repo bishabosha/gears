@@ -385,7 +385,7 @@ lazy val http =
     .nativeSettings(tlsNativeLinking)
     .dependsOn(tls % "compile->compile;test->test", ioPoller % Test, ioTestkit % Test)
 
-// A server of HTTP that stops in good order when it is told to by a signal: `httpDemoJVM/run [port] [grace]`,
+// A server of HTTP that runs until the process is told to end: `httpDemoJVM/run [port]`,
 // `httpDemoNative/run`, and for Node.js `httpDemoJS/fastLinkJS` and `node <linked>/main.js`.
 lazy val httpDemo =
   crossProject(JSPlatform, JVMPlatform, NativePlatform)

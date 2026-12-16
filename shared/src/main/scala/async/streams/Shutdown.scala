@@ -9,14 +9,15 @@ import scala.util.Success
 import language.experimental.captureChecking
 
 /** A request to stop, made once and for all, of whatever was given it: a server that then accepts no more, a stream
-  * that ends there (`Stream.until`), a wait that is given up (`interrupts`). It is made by whoever decides that the
-  * program is to end, which is most often a signal sent to it (`StreamApp.IoSupport.signals`):
+  * that ends there (`Stream.until`), a wait that is given up (`interrupts`). It is made by whoever decides that what
+  * was given it is to stop while the program goes on, as a server is taken out of service:
   * {{{
   * val shutdown = Shutdown()
-  * Future { support.signals(Signal.Interrupt, Signal.Terminate).take(1).foreachDrop; shutdown.request() }
+  * Future { admin.stopAsked(); shutdown.request() }
   * server.sessions(serve, shutdown).parJoin(server.connections).until(shutdown, grace = 10.seconds).foreachDrop
   * }}}
-  * It may be asked for from any thread, and any number of times: the first is the request. There is no taking it back.
+  * A process that is told to end makes no such request: its programs are cancelled (`Io.run`), and unwind. It may be
+  * asked for from any thread, and any number of times: the first is the request. There is no taking it back.
   */
 final class Shutdown:
   private val made = Future.Promise[Unit]()
