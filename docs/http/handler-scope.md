@@ -118,8 +118,12 @@ Set aside on the way:
 - **A single-method trait for the function**, `trait Streamed[C^] { def apply(body: ByteSource^): Out[{body, C}] }`,
   so that `body => Res(200, Some(body))` is its lambda. The bare lambda compiles, and the first five leaks are
   rejected, but the last compiles: an answer of an earlier request's body, kept in `var last: Option[Out[C]]`, is
-  given for a later request (`echo/unsound-single-method-trait.scala`). The lambda of a single-method trait is not
-  checked as a function's is. Not to be used.
+  given for a later request (`echo/unsound-single-method-trait.scala`, and with nothing of gears' in
+  `echo/unsound-single-method-trait-alone.scala`). It is the parameter's type being inferred that lets it through:
+  with `(body: ByteSource^) =>` written, 3.10.1 rejects it at the assignment, as it does for a function. The nightly
+  3.11.0-RC1-bin-20261214-e658a87 rejects the bare lambda at its parameter and still compiles the bare echo, so it is
+  mended upstream; no issue reported for it was found (scala/scala3 #25430 and #24901 are of single-method traits and
+  capture checking, and both were closed before 3.10.1). Not to be used on 3.10.1 with the parameter bare.
 - The capture parameter of a route has to be written where it is not a function's: `Route.streamed[C](...)` in a
   body that is a block. Within `routes[C](...)` it is inferred for the function forms.
 - `(body: ByteSource^) ->{C} Async^ ?->{body, C} Out[{body, C}]`: "a curried dependent context function type. Such
