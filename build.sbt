@@ -449,6 +449,20 @@ lazy val httpTapir =
     .nativeSettings(adapterFiles("scala-jvm-native"))
     .dependsOn(http % "compile->compile;test->test", httpDirect)
 
+// Tapir's own suite for its servers (`tapir-server-tests`), run against this one on the JVM, which is where tapir
+// has it: `httpTapirServerTests/testFull`. It is scalatest's, and asks with sttp's client over cats-effect.
+lazy val httpTapirServerTests =
+  project
+    .in(file("http-tapir/server-tests"))
+    .settings(
+      publish / skip := true,
+      scalacOptions += "-release:21",
+      Test / fork := true,
+      Test / parallelExecution := false,
+      libraryDependencies += "com.softwaremill.sttp.tapir" %% "tapir-server-tests" % "1.14.2" % Test
+    )
+    .dependsOn(httpTapir.jvm % "test->test")
+
 // Tapir's example of a web socket beside a plain endpoint (`WebSocketNettySyncServer`), over gears, for each platform:
 // `httpTapirDemoJVM/run`.
 lazy val httpTapirDemo =
