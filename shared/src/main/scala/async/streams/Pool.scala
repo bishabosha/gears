@@ -1,6 +1,7 @@
 package gears.async.streams
 
 import gears.async.Async
+import gears.async.Future
 
 import java.util.ArrayDeque
 import java.util.HashMap
@@ -34,15 +35,45 @@ import caps.unsafe.unsafeAssumePure
   * borrower's scope's: neither can be kept beyond that scope. What is opened is of a scope of the pool's own, which no
   * type names: that it lasts as long as any lease of it is the pool's doing, and trusted here.
   */
-final class Pool[K, R] private (idle: FiniteDuration, kept: Int, open: K -> (Scope^, Async^) ?-> R):
+final class Pool[K, R] private (
+    idle: FiniteDuration,
+    kept: Int,
+    shared: R -> Boolean,
+    awaited: K -> Boolean,
+    open: K -> (Scope^, Async^) ?-> R
+):
   import Pool.*
 
   private final class Entry(val value: R, val scope: Scope):
     var since = 0L // when it was given back
+    var users = 0 // how many have it at once, of one that is shared
+    var sharing = false // it is among those that are lent to many
+    var broken = false // one of those who had it did not say to keep it: nobody more is lent it
 
-  // Under the pool's own lock: what waits, the last given back first, and whether the pool is closed.
+  // Under the pool's own lock: what waits, the last given back first, what is lent to many at once, and whether the
+  // pool is closed.
   private val waiting = HashMap[K, ArrayDeque[Entry]]()
+  private val lent = HashMap[K, ArrayDeque[Entry]]()
   private var closed = false
+  // Keys of which one is being opened, that others who ask wait for, and those whose last was not one to share.
+  private val opening = HashMap[K, Future.Promise[Unit]]()
+  private val alone = java.util.HashSet[K]()
+
+  private def lend(key: K, entry: Entry): Unit =
+    entry.sharing = true
+    entry.broken = false
+    entry.users = 1
+    var entries = lent.get(key)
+    if entries == null then
+      entries = ArrayDeque[Entry]()
+      lent.put(key, entries)
+    entries.addLast(entry)
+
+  private def unlend(key: K, entry: Entry): Unit =
+    val entries = lent.get(key)
+    if entries != null then
+      entries.remove(entry)
+      if entries.isEmpty then lent.remove(key)
 
   private def close(entry: Entry)(using Async^): Unit =
     try entry.scope.releases.close()
@@ -51,35 +82,97 @@ final class Pool[K, R] private (idle: FiniteDuration, kept: Int, open: K -> (Sco
   /** One of `key`'s for as long as the scope: one that waits, the last to have been given back, or with none, or with
     * `fresh`, a new one. When the scope ends it is given back to the pool, to be kept if the lease was told so
     * (`keep`), and closed otherwise.
+    *
+    * Something the pool was made to share is lent to everyone who asks for its key while anyone has it, and is given
+    * back when the last of them has given it back. If one of them did not say to keep it, nobody more is lent it, and
+    * it is closed when the last has done with it.
+    *
+    * Where the pool was told that a key's may be shared (`awaited`), whoever asks while the first of them is being
+    * opened waits for it, and is lent it if it is shared: so that many who ask at once, of a key nothing is open for,
+    * have the one between them. If it is not shared, or failed to open, each opens their own, and nobody waits for that
+    * key again until one of its own is shared.
     */
   def lease(key: K, fresh: Boolean = false)(using s: Scope^, a: Async^): Lease[R]^{s} =
     var found: Entry | Null = null
-    var stale = List.empty[Entry]
-    synchronized {
-      if closed then throw new IllegalStateException("The pool is closed")
-      val entries = waiting.get(key)
-      if entries != null then
-        val now = System.nanoTime()
-        // What has waited too long is at the far end.
-        while !entries.isEmpty && now - entries.peekLast().since > idle.toNanos do stale = entries.pollLast() :: stale
-        if !fresh then found = entries.pollFirst()
-        if entries.isEmpty then waiting.remove(key)
-    }
-    stale.foreach(close)
+    var joined = false
+    var mine: Future.Promise[Unit] | Null = null // what those who ask meanwhile wait for, if this one opens
+    var looking = true
+    while looking do
+      var stale = List.empty[Entry]
+      var first: Future.Promise[Unit] | Null = null
+      synchronized {
+        if closed then throw new IllegalStateException("The pool is closed")
+        val others = if fresh then null else lent.get(key)
+        if others != null then
+          found = others.peekFirst()
+          found.nn.users += 1
+          joined = true
+        val entries = if joined then null else waiting.get(key)
+        if entries != null then
+          val now = System.nanoTime()
+          // What has waited too long is at the far end.
+          while !entries.isEmpty && now - entries.peekLast().since > idle.toNanos do stale = entries.pollLast() :: stale
+          if !fresh then found = entries.pollFirst()
+          if entries.isEmpty then waiting.remove(key)
+        // Under the same lock as it was found: whoever asks next is lent it too.
+        val taken = found
+        if !joined && taken != null && shared(taken.value) then lend(key, taken)
+        if taken == null && !fresh && !alone.contains(key) && awaited(key) then
+          first = opening.get(key)
+          if first == null then
+            val promise = Future.Promise[Unit]()
+            opening.put(key, promise)
+            mine = promise
+      }
+      stale.foreach(close)
+      val before = first
+      if before == null then looking = false
+      else before.asFuture.awaitResult: Unit
     val reused = found != null
+    val told = mine
+    // Under the lock, when the one others wait for has opened, or has not: they are lent it from here on, or are not.
+    def opened(entry: Entry | Null): Unit =
+      synchronized {
+        if entry != null && shared(entry.value) then
+          lend(key, entry)
+          alone.remove(key)
+        else if entry != null then alone.add(key)
+        if told != null then opening.remove(key)
+      }
+      if told != null then told.complete(scala.util.Success(()))
     val entry =
       if found != null then found
       else
         val scope = new Scope()
-        try new Entry(open(key)(using scope), scope)
-        catch
-          case NonFatal(e) =>
-            try scope.releases.close()
-            catch case NonFatal(released) => if released ne e then e.addSuppressed(released)
-            throw e
+        val made =
+          try new Entry(open(key)(using scope), scope)
+          catch
+            case e: Throwable =>
+              opened(null)
+              if NonFatal(e) || e.isInstanceOf[java.util.concurrent.CancellationException] then
+                try scope.releases.close()
+                catch case NonFatal(released) => if released ne e then e.addSuppressed(released)
+              throw e
+        opened(made)
+        made
     Scope.bracket(new Leased(entry.value, reused)) { lease =>
       var extra: Entry | Null = entry
-      if lease.kept then
+      // Of something lent to many: whether this was the last of them, and whether it is still one to keep.
+      val last = synchronized {
+        if !entry.sharing then true
+        else
+          entry.users -= 1
+          if !lease.kept && !entry.broken then
+            entry.broken = true
+            unlend(key, entry)
+          if entry.users > 0 then false
+          else
+            if !entry.broken then unlend(key, entry)
+            entry.sharing = false
+            true
+      }
+      if !last then extra = null
+      else if lease.kept && !entry.broken then
         synchronized {
           if !closed then
             entry.since = System.nanoTime()
@@ -127,16 +220,26 @@ object Pool:
     * {{{
     * Pool[Address, Connection](idle = 30.seconds, kept = 4)(address => tcp.connect(address))
     * }}}
+    * What `shared` says of may be lent to many at once, as a connection that carries many requests at once is. A key
+    * that `awaited` says of is one whose things may be shared, which is known of each only once it is open: those who
+    * ask for one while its first is being opened wait to see.
     */
   def apply[K, R]: Opening[K, R] = new Opening[K, R]
 
   /** A pool about to be made: what `Pool[K, R]` is, so that what the opener is made of need not be said with them. */
   final class Opening[K, R] private[Pool] ():
-    def apply[C^](idle: FiniteDuration, kept: Int)(open: K ->{C} (s: Scope^, a: Async^) ?->{C} R^{s, a, C})(using
+    def apply[C^](
+        idle: FiniteDuration,
+        kept: Int,
+        shared: R -> Boolean = (_: R) => false,
+        awaited: K -> Boolean = (_: K) => false
+    )(
+        open: K ->{C} (s: Scope^, a: Async^) ?->{C} R^{s, a, C}
+    )(using
         s: Scope^,
         a: Async^
     ): Pool[K, R]^{s, C} =
       require(kept >= 0, "A pool keeps some, or none")
       // Trusted: what is opened is kept by the pool with its scope, and the opener for as long as the pool.
       val opening = unsafeAssumePure(open).asInstanceOf[K -> (Scope^, Async^) ?-> R]
-      Scope.bracket(new Pool[K, R](idle, kept, opening))(_.closeAll())
+      Scope.bracket(new Pool[K, R](idle, kept, shared, awaited, opening))(_.closeAll())

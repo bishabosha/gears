@@ -276,7 +276,14 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024):
     def write(bytes: Chunk[Byte])(using Async^): Unit = connection.write(bytes)
     def endOfOutput()(using Async^): Unit = connection.endOfOutput()
     def abandon(): Unit = connection.abandon()
+    def reset(): Unit = connection.reset()
+    def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = connection.localAddress
+    def peerAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = connection.peerAddress
     def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = connection.readWithin(limit)
+    def readUntil(nanoTime: Long): Unit = connection.readUntil(nanoTime)
+
+    def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit =
+      connection.writeWithin(limit)
 
   /** Writes the head of a request. */
   def writeRequestHead(head: RequestHead)(using Async^): Unit =

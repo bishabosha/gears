@@ -220,6 +220,15 @@ trait StreamSockets extends ByteStreams {
     * for a Unix client with none. Not an op, as `localAddress`. Fails with an `IOException` on a closed handle.
     */
   def peerAddress(handle: Connection): IpSocketAddress | UnixAddress
+
+  /** Has `close` end a TCP connection with a reset, and not with the end of its stream: the peer's reads and writes
+    * fail from then on, as those of a connection that was cut do, and what was written and has not reached the peer is
+    * dropped. It is how a peer is told that what it was sent is not all there is, where an end would say that it was.
+    * Not an op: every backend answers at once, and the reset goes as the connection is closed. Nothing changes for a
+    * Unix connection, which has no reset to send: its close is as it was. Fails with an `IOException` on a closed
+    * handle.
+    */
+  def resetOnClose(handle: Connection): Unit
 }
 
 /** The ops that open IP stream sockets, for a backend that has them, used once open as any stream socket is
