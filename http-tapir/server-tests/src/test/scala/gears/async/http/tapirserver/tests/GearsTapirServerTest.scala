@@ -90,7 +90,9 @@ class GearsTestServerInterpreter extends TestServerInterpreter[Direct, GearsStre
       route: TapirServer,
       gracefulShutdownTimeout: Option[FiniteDuration]
   ): Resource[IO, (Port, IO[Unit])] =
-    val server = gracefulShutdownTimeout.fold(route)(grace => route.settings(HttpServer.Settings(grace = grace)))
+    // A request whose client has gone is given up, as the suite asks: which this server does where it is told to.
+    val watching = HttpServer.Settings(stopWhenGone = true)
+    val server = route.settings(gracefulShutdownTimeout.fold(watching)(grace => watching.copy(grace = grace)))
     Resource
       .make(IO.blocking { val running = new Running(server); running.port; running })(running =>
         IO.blocking(running.close())
@@ -105,19 +107,14 @@ class GearsTestServerInterpreter extends TestServerInterpreter[Direct, GearsStre
   */
 object GearsTapirServerTest:
 
-  /** The tests that ask what this server does not do, by a part of their names: each is of how tapir's servers over
-    * Netty stop, which are the only ones of tapir's that these are run against.
-    *
-    * Two ask that requests sent one after another over a connection, before the first is answered, are all being
-    * answered at once: here they are answered in turn, and the next is not begun by a server that is stopping.
-    *
-    * One asks that a request is given up when its client is gone. Here a request that is being answered is not read
-    * past, so a client that went is found when it is written to; and what blocks a thread is not cancelled by it.
+  /** The tests that ask what this server does not do, by a part of their names: both are of how tapir's servers over
+    * Netty stop, which are the only ones of tapir's that these are run against. They ask that requests sent one after
+    * another over a connection, before the first is answered, are all being answered at once: here they are answered in
+    * turn, and the next is not begun by a server that is stopping.
     */
   val notServed: List[String] = List(
     "Server completes in-flight pipelined requests, but doesn't handle new ones, during shutdown",
-    "Server completes a failed pipelined request, and the next one, during shutdown",
-    "Server stops once the client of an in-flight request disconnects during shutdown"
+    "Server completes a failed pipelined request, and the next one, during shutdown"
   )
 
 class GearsTapirServerTest extends AsyncFunSuite with BeforeAndAfterAll:

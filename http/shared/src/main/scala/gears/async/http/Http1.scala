@@ -81,6 +81,11 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
       until += size
       true
 
+  /** Waits for the client to send more, or to end, while nothing of a request is being read: whether it ended. What it
+    * sent instead is held for the request it is of, and with something held already this does not wait.
+    */
+  private[http] def gone()(using Async^): Boolean = if from < until then false else !fill()
+
   /** The next line, without its end, or `null` if the connection ended before any of it. A line ends with CR LF, or
     * with LF alone, as some write them. `budget` is how many bytes of the head may still be read.
     */

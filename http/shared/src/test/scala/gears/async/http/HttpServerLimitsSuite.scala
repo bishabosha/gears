@@ -215,6 +215,54 @@ class HttpServerLimitsSuite extends IoSuite:
       }
   }
 
+  test("a request whose client goes while it is answered is given up, unless the server is told not to") {
+    Io.run(using backend):
+      for watched <- List(true, false) do
+        Scope {
+          val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+          val asked = Future.Promise[Unit]()
+          val stopped = Future.Promise[Boolean]()
+          val release = Future.Promise[Unit]()
+          val handler: HttpHandler = HttpHandler: request =>
+            if request.target == "/slow" then
+              asked.complete(Success(()))
+              try
+                release.asFuture.await
+                stopped.complete(Success(false))
+              catch
+                case e: java.util.concurrent.CancellationException =>
+                  stopped.complete(Success(true))
+                  throw e
+            HttpResponse(200, Nil, HttpBody.text(s"answered ${request.target}"))
+          val settings = HttpServer.Settings(stopWhenGone = watched)
+          val serving = Future(HttpServer.serve(listener, handler, settings = settings))
+          val address = listener.address.asInstanceOf[IpSocketAddress]
+          // What a client sends while it is answered is the next request, and not its going: both are answered.
+          Scope:
+            val connection = tcp.connect(address)
+            val http = new Http1(connection)
+            val two = "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\nGET /second HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            connection.write(ByteChunk.wrap(two.getBytes("UTF-8")))
+            val answers = List.fill(2) {
+              val head = http.readResponseHead()
+              new String(Http1.all(http.responseBody("GET", head)), "UTF-8")
+            }
+            assertEquals(answers, List("answered /first", "answered /second"))
+          // One that goes: what answers it is stopped where it waits, or goes on to its end.
+          Scope:
+            val connection = tcp.connect(address)
+            new Http1(connection).writeRequestHead(RequestHead("GET", "/slow", Seq(Header("Host", "localhost"))))
+            asked.asFuture.await
+          if !watched then
+            summon[gears.async.AsyncOperations].sleep(200)
+            assert(stopped.asFuture.poll().isEmpty, "a request was given up by a server told not to")
+            release.complete(Success(()))
+          val up = stopped.asFuture.await
+          assertEquals(up, watched)
+          serving.cancel()
+        }
+  }
+
   test("a server asked to stop gives what it is answering a time, and stops it there") {
     Io.run(using backend):
       Scope {

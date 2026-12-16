@@ -1,6 +1,7 @@
 package gears.async.http
 
 import gears.async.Async
+import gears.async.Future
 import gears.async.io.Interface
 import gears.async.io.Io
 import gears.async.streams.Alarm
@@ -53,6 +54,14 @@ object HttpServer:
     *   reset, and what was being answered over it stopped; over HTTP/2, a request whose client reads other requests'
     *   responses and not its own is given up alone (`RST_STREAM`). With `null`, a client that stops reading is waited
     *   on
+    * @param stopWhenGone
+    *   whether a request is given up when its client is found to have gone while it is being answered: what answers it
+    *   is cancelled, and nothing is sent. Over HTTP/1.1 a client is found out by its end of the connection, which is
+    *   looked for once the request's body has been read, or there is none: so a client that ends what it sends and
+    *   waits to read its answer is taken to have gone. It is not looked for unless asked, for what it costs: each
+    *   request is then answered by a future of its own, beside one that reads, which took a third as long again for a
+    *   request answered at once on the JVM, and more than twice as long on Scala Native. Over HTTP/2 a client says that
+    *   it gives a request up, and that is always heeded
     * @param http2Limits
     *   how much a client that speaks HTTP/2 may send of what asks for nothing, before its connection is ended
     * @param http2Protocols
@@ -69,7 +78,8 @@ object HttpServer:
       keepAlive: FiniteDuration | Null = null,
       writeTimeout: FiniteDuration | Null = 60.seconds,
       http2Limits: Http2Limits = Http2Limits(),
-      http2Protocols: Boolean = true
+      http2Protocols: Boolean = true,
+      stopWhenGone: Boolean = false
   )
 
   /** A connection as the server keeps track of it: the one timer of its waits, and whether it waits for a request. */
@@ -141,6 +151,9 @@ object HttpServer:
 
   /** A connection that waited for a request when the server was asked to stop: its end, and nobody's failure. */
   private final class Stopped extends RuntimeException(null, null, false, false)
+
+  /** A request whose client went while it was being answered: its end, and nobody's failure. */
+  private final class Gone extends RuntimeException(null, null, false, false)
 
   /** Serves the connections that `listener` accepts with `handler`, each beside the others, as many at once as the
     * listener has buffers for, until it is cancelled, the listener fails, or `shutdown` is asked for. With `tls`, each
@@ -287,10 +300,16 @@ object HttpServer:
   )(using Async^): Unit =
     val info = ConnectionInfo.of(connection, "HTTP/1.1")
     var more = true
+    var gone = false
     while more do
       more =
         try exchange(http, secure, handler, settings, shutdown, session, connection, info)
         catch
+          case _: Gone =>
+            // Nobody is there to be answered, or to be told the connection's end.
+            connection.abandon()
+            gone = true
+            false
           case refused: HttpException =>
             // What could not be read is answered, and nothing more is read after it.
             if session != null then session.unlimited()
@@ -299,7 +318,7 @@ object HttpServer:
             catch case e: IOException => ()
             false
       if more && session != null then session.within(settings.idleTimeout)
-    connection.endOfOutput()
+    if !gone then connection.endOfOutput()
 
   /** One request and its response: whether the connection is kept for another. */
   private def exchange[C^](
@@ -354,6 +373,28 @@ object HttpServer:
                 waiting = false
                 http.writeResponseHead(ResponseHead(100, Nil))
               framed.readOrNull()
+      // Whether the client has gone is looked at while nothing of the request is being read: from when its body has
+      // been read to its end, or at once if it has none.
+      val watched = settings.stopWhenGone
+      val read = Future.Promise[Unit]()
+      var told = !watched
+      def bodyRead(): Unit = if !told then
+        told = true
+        read.complete(Success(()))
+      if !http.bodyUnread then bodyRead()
+      val lent =
+        if !watched then body
+        else
+          // With what trailed the body, which is the body's to say.
+          ReceivedBody(
+            new ByteSource:
+              def readOrNull()(using Async^): Chunk[Byte] | Null =
+                val chunk = body.readOrNull()
+                if chunk == null then bodyRead()
+                chunk
+            ,
+            body
+          )
       // The request's own scope: its body is of it, and so may its answer be, which is written before it ends.
       Scope:
         val incoming = Incoming(
@@ -365,16 +406,38 @@ object HttpServer:
             head.headers.filterNot(header => Own.exists(header.name.equalsIgnoreCase)),
             NoBody
           ),
-          Lent(body),
+          Lent(lent),
           info,
           declared
         )
-        val response =
+        def handled()(using Async^) =
           try handler(incoming)
           catch
             case e: CancellationException => throw e
             case e: HttpException         => HttpResponse(e.status, Nil, HttpBody.text(e.getMessage))
             case NonFatal(e)              => HttpResponse(500)
+        val response =
+          if !watched then handled()
+          else
+            // Answered by a future of its own, so that it can be stopped, beside one that waits for the client to end
+            // the connection or to send more, which is then the next request's and tells nothing more of the client.
+            Async.group:
+              val handling = Future(handled())
+              val watching = Future:
+                read.asFuture.await
+                try http.gone()
+                catch case _: IOException => true
+              Async.either(handling, watching).awaitResult match
+                case Left(answer) =>
+                  // No read is left under way for the head of the next request to meet.
+                  watching.cancel()
+                  watching.awaitResult: Unit
+                  answer.get
+                case Right(Success(true)) =>
+                  handling.cancel()
+                  handling.awaitResult: Unit
+                  throw new Gone
+                case Right(_) => handling.awaitResult.get
         // A client that waits to be told, answered that all is well with a body that is made as it is written: the
         // body may be made of the request's, as one that is sent back is, and it is too late to tell the client once
         // the answer's head is written. So it is told now.
