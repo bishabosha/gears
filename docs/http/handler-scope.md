@@ -296,39 +296,68 @@ Not tried against it: web sockets and upgrades, `ContentEncoding.handler`, and t
 
 ## As built
 
-On the branch `streams-scoped-http-scope`, in `Messages.scala`:
+On the branch `streams-scoped-http-scope`, in `Messages.scala`. It was built twice: first as a request's body of the
+request's scope, the handler a trait of the scope and a function of the head and the body apart
+(`bb197871`), and then as the request that is the capability, which is what stands:
 
 ```scala
+sealed trait NoBody
+case object NoBody extends NoBody
+
+final class Incoming(val head: HttpRequest[NoBody], source: ByteSource^)(using within: Scope^):
+  def body: ByteSource^{this} = source
+  def scope: Scope^{this} = within
+  def read[A](make: ByteSource^{this} => A): HttpRequest[A] = head.copy(body = make(body))
+  def request: HttpRequest[ByteSource^{this}] = read(body => body)
+  // and the head's: method, scheme, authority, target, headers, header(name)
+
 trait HttpHandlerOf[C^]:
-  def apply(using s: Scope^, a: Async^)(request: HttpRequest[ByteSource^{s}]): HttpResponse[HttpBody^{s, C}]
+  def apply(incoming: Incoming^)(using a: Async^): HttpResponse[HttpBody^{incoming, C}]
 
 type HttpHandler = HttpHandlerOf[{}]
 
 object HttpHandler:
   def apply[C^](
-      answer: (a: Async^) ?->{C} (request: HttpRequest[Unit], body: ByteSource^) ->{a, C} HttpResponse[HttpBody^{body, C}]
+      answer: (a: Async^) ?->{C} (incoming: Incoming^) ->{a, C} HttpResponse[HttpBody^{incoming, C}]
   ): HttpHandlerOf[C]^{C}
+  def of[C^, A](make: (a: Async^) ?->{C} (body: ByteSource^) ->{a, C} A)(
+      answer: (a: Async^) ?->{C} HttpRequest[A] ->{a, C} HttpResponse[HttpBody^{C}]
+  ): HttpHandlerOf[C]^{C}
+
+HttpHandler: incoming =>
+  incoming.target match
+    case "/echo" => HttpResponse(200, Nil, HttpBody.Source(incoming.body))
+    case _       => HttpResponse(404)
 ```
 
-It differs from the sketch in one thing. A connection that a server accepts is of a scope already
-(`accept()(using s: Scope^): Connection^{s}`), one that the server opens for it and that no handler can name, so the
-body is not of "what lasts and the request's scope" but of the request's scope alone: `ByteSource^{s}`. The server
-opens a scope for each request, and lends the body into it with `Scope.bracket`, which is how anything becomes a
-scope's own here. `C` is left to mean what the handler and its answers are made of, as it did before.
+It differs from the spike in three things.
 
-What is lent is a body that reads through to the connection's until its scope ends, and fails after
-(`IllegalStateException`): code that is not capture checked can still keep a body, and is told so when it reads it.
+- **A handler is a trait, made from the function.** As the function's type itself (`type HttpHandlerOf[C^] = (a:
+  Async^) ?->{C} ...`) it compiled, and passed on the JVM, and the tapir suite died on Native ("the boundary does not
+  enclose the caller"). A value of a context function's type, named where there is an `Async` already
+  (`val handler = TapirServer.handler(...)`), is given that `Async` there and then, and is from then on a plain
+  function that runs with it: here the test's, in a future of the server's. Nothing rejects it, checked or not. A
+  trait's method is asked with the `Async` of whoever asks. The function is still what is written, as the argument
+  of `HttpHandler(...)`, where it is never a value on its own.
+- **A request with no body is `HttpRequest[NoBody]`**, and not `HttpRequest[Unit]`.
+- **The request has its scope**, `incoming.scope`. A server answers each request in a scope of its own, and what a
+  handler opens in it is closed when the request has been answered: `ContentEncoding.handler` frees what reads a
+  compressed body so. What is of the scope is of the request, and cannot be kept either.
 
-- `HttpServer` and `Http2` serve each request in a scope of its own; the cast that lent the body is gone.
-- `ContentEncoding.handler` is the trait written out. What reads a compressed request is the request's scope's, and
-  is freed with it: the listener it was freed by before is gone. Taking a body apart to compress it is trusted, as it
-  was.
-- A handler is `HttpHandler: (request, body) => ...`. In code that is capture checked the parameters' types are
-  written where the answer is made of the body.
-- The tapir adapter puts the head and the body together again, and is not capture checked.
+The body a server gives is one that reads through to the connection's until the request's scope ends, and fails
+after (`IllegalStateException`): code that is not capture checked can still keep a body, and is told so when it reads
+it.
 
-The misuse cases (`http/shared/src/test/rejected`): `accepted-http` has a handler that answers with the body it was
-sent, with a stream of the application's, and with a web socket, and one written out with the request whole.
-`request-body-kept`, `request-body-kept-whole` and `request-body-in-later-answer` are rejected, each at the line that
-leaks. `uncaught-request-body-kept` is gone: nothing of HTTP's is left that leaks and compiles.
+- `HttpServer.serve` has one form: serving one connection is `HttpServer.serveConnection`.
+- `ContentEncoding.handler` passes on an `Incoming` of its own making where the body was compressed. Taking a body
+  apart to compress it is trusted, as it was.
+- `WebSocket.accept` is given the request's head, `incoming.head`.
+- The tapir adapter asks for `incoming.request`, and is not capture checked.
 
+The misuse cases (`http/shared/src/test/rejected`). `accepted-http` has handlers that answer with the body they were
+sent, with a stream of the application's, and with a web socket; one that reads the body into a number; one of plain
+data (`HttpHandler.of`) that keeps the requests it was given; and one over another that passes on a request of its
+own making. Rejected: the body kept (the parameter's type written, and not), the request kept whole
+(`incoming.request`, and `incoming.read(body => body)`), the `Incoming` kept, the body put aside by what reads it,
+something opened in the request's scope kept, an answer made of an earlier request's body, and `HttpHandler.of` whose
+plain data is the body, kept or only answered with.
