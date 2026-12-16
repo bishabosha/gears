@@ -2,6 +2,7 @@ package gears.async.http
 
 import gears.async.io.Backend
 import gears.async.io.IpStreams
+import gears.async.io.RegularFiles
 import gears.async.io.Resolving
 import gears.async.io.node.NodeBackend
 import gears.async.tls.TlsTestSupport
@@ -12,7 +13,7 @@ import scala.scalajs.js
   * `js.async`, so that a run over the backend can suspend it.
   */
 abstract class IoSuite extends munit.FunSuite with TlsTestSupport:
-  protected val backend: Backend { type Interface <: IpStreams & Resolving } = NodeBackend
+  protected val backend: Backend { type Interface <: IpStreams & Resolving & RegularFiles } = NodeBackend
 
   override def test(options: munit.TestOptions)(body: => Any)(using loc: munit.Location): Unit =
     super.test(options) {

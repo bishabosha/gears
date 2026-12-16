@@ -422,6 +422,10 @@ lazy val httpDirect =
     .jvmSettings(scalacOptions += "-release:21")
     .dependsOn(root)
 
+// What a file is to tapir is not one thing: the system's on the JVM and Scala Native, JavaScript's on Scala.js.
+def tapirFiles(dir: String) =
+  Compile / unmanagedSourceDirectories += baseDirectory.value / ".." / "src" / "main" / dir
+
 lazy val httpTapir =
   crossProject(JSPlatform, JVMPlatform, NativePlatform)
     .crossType(CrossType.Pure)
@@ -433,9 +437,10 @@ lazy val httpTapir =
     )
     .jsSettings(jsWasmSettings)
     .jsSettings(jsFixedStacks)
-    .jsSettings(Test / parallelExecution := false)
-    .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
+    .jsSettings(Test / parallelExecution := false, tapirFiles("scala-js"))
+    .jvmSettings(scalacOptions += "-release:21", Test / fork := true, tapirFiles("scala-jvm-native"))
     .nativeSettings(tlsNativeLinking)
+    .nativeSettings(tapirFiles("scala-jvm-native"))
     .dependsOn(http % "compile->compile;test->test", httpDirect)
 
 lazy val httpSttp =
@@ -448,6 +453,7 @@ lazy val httpSttp =
       libraryDependencies += "com.softwaremill.sttp.client4" %% "core" % "4.1.5"
     )
     .jsSettings(jsWasmSettings)
+    .jsSettings(jsFixedStacks) // its suite is served by tapir's server, and ends as that one's does
     .jsSettings(Test / parallelExecution := false)
     .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
     .nativeSettings(tlsNativeLinking)

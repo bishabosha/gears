@@ -13,6 +13,7 @@ import gears.async.http.HttpResponse
 import gears.async.http.HttpServer
 import gears.async.http.IoSuite
 import gears.async.http.Multipart
+import gears.async.http.MultipartPart
 import gears.async.http.ReceivedBody
 import gears.async.http.ServerSentEvent
 import gears.async.http.ServerSentEvents
@@ -23,10 +24,13 @@ import gears.async.http.direct.GearsStreams
 import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
+import gears.async.io.RegularFiles
+import gears.async.io.testkit.HostFiles
 import gears.async.streams.ByteChunk
 import gears.async.streams.Chunk
 import gears.async.streams.Scope
 import gears.async.streams.Stream
+import gears.async.streams.StreamApp
 import gears.async.streams.net.tcp
 import gears.async.tls.Tls
 import gears.async.tls.TlsFixtures
@@ -196,8 +200,45 @@ class TapirServerSuite extends IoSuite:
         }
       }
 
-  private def endpoints(using AsyncOperations) =
+  /** A file the suite has made, for the endpoints that send one. */
+  @volatile private var kept: TapirFile | Null = null
+
+  /** What a file it is sent has in it: how much, and the sum of it. */
+  private def stored(using Io[RegularFiles], StreamApp.IoSupport): Served =
+    endpoint.post
+      .in("stored")
+      .in(fileBody)
+      .out(stringBody)
+      .serverLogicSuccess[Direct] { file =>
+        val bytes = PlatformFiles.all(file)
+        s"${bytes.length} ${bytes.map(_ & 0xff).sum}"
+      }
+
+  /** The file the suite keeps, whole. */
+  private val fetched: Served =
+    endpoint.get.in("fetched").out(fileBody).serverLogicSuccess[Direct](_ => kept.nn)
+
+  /** Four bytes of the file the suite keeps: the third to the sixth. */
+  private val ranged: Served =
+    endpoint.get
+      .in("ranged")
+      .out(fileRangeBody)
+      .serverLogicSuccess[Direct](_ => FileRange(kept.nn, Some(RangeValue(Some(2), Some(5), 70000))))
+
+  /** A form with a file in it, sent back with the file as it came and its title in capitals. */
+  private val uploaded: Served =
+    endpoint.post
+      .in("uploaded")
+      .in(multipartBody[TapirServerSuite.Upload])
+      .out(multipartBody[TapirServerSuite.Upload])
+      .serverLogicSuccess[Direct](upload => upload.copy(title = upload.title.toUpperCase))
+
+  private def endpoints(using AsyncOperations, Io[RegularFiles], StreamApp.IoSupport) =
     List(
+      stored,
+      fetched,
+      ranged,
+      uploaded,
       hello,
       version,
       failing,
@@ -472,6 +513,66 @@ class TapirServerSuite extends IoSuite:
       }
   }
 
+  test("a file of the program's own is there for as long as its scope, and no two are the same") {
+    Io.run(using backend):
+      val support = summon[StreamApp.IoSupport]
+      val (first, second) = Scope:
+        val first = support.temporaryFile()
+        val second = support.temporaryFile()
+        assert(HostFiles.exists(first) && HostFiles.exists(second))
+        (first, second)
+      assertNotEquals(first, second)
+      assert(!HostFiles.exists(first) && !HostFiles.exists(second), "removed with the scope")
+  }
+
+  test("a body that is a file is received as one and sent from one, whole or in part") {
+    Io.run(using backend):
+      Scope:
+        // More than a read's worth, and of every value.
+        val content = Array.tabulate[Byte](70000)(i => (i * 31 + i / 256).toByte)
+        kept = PlatformFiles.received(Http1.bytes(content), Long.MaxValue)
+        serving() { port =>
+          for settings <- Seq(HttpClient.Settings(), second) do
+            val client = HttpClient(settings = settings)
+            def ask(method: String, target: String, kind: String, body: Array[Byte]) = Scope:
+              val request = HttpRequest(
+                method,
+                "http",
+                s"localhost:$port",
+                target,
+                if kind.isEmpty then Nil else Seq(Header("Content-Type", kind)),
+                if body.isEmpty then HttpBody.Empty else HttpBody.Bytes(body)
+              )
+              val response = client.send(request)
+              (response.status, response.headers, Http1.all(response.body))
+            val (status, _, told) = ask("POST", "/stored", "application/octet-stream", content)
+            assertEquals((status, new String(told, UTF_8)), (200, s"70000 ${content.map(_ & 0xff).sum}"))
+            val (whole, headers, sent) = ask("GET", "/fetched", "", Array.emptyByteArray)
+            assertEquals(whole, 200)
+            assert(java.util.Arrays.equals(sent, content), s"the file whole: ${sent.length} bytes")
+            assertEquals(Http1.header(headers, "Content-Type"), Some("application/octet-stream"))
+            val (_, _, part) = ask("GET", "/ranged", "", Array.emptyByteArray)
+            assert(java.util.Arrays.equals(part, content.slice(2, 6)), s"a part of the file: ${part.toSeq}")
+            // A form with a file in it, each way.
+            val (said, form) = Multipart.body(
+              Seq(
+                MultipartPart.text("title", "a file"),
+                MultipartPart.form("data", content, Some("a.bin"), Some("application/octet-stream"))
+              )
+            )
+            val bytes = form match
+              case HttpBody.Bytes(bytes) => bytes
+              case other                 => fail(s"not bytes: $other")
+            val (formed, back, made) = ask("POST", "/uploaded", said.value, bytes)
+            assertEquals(formed, 200, new String(made.take(300), UTF_8))
+            val parts = Multipart.parse(made, Multipart.boundary(Http1.header(back, "Content-Type").get).get)
+            assertEquals(parts.find(_.name.contains("title")).map(_.text), Some("A FILE"))
+            val data = parts.find(_.name.contains("data")).get
+            assert(java.util.Arrays.equals(data.body, content), s"the file of a form: ${data.body.length} bytes")
+            assertEquals(Scope(text(get(client, "http", port, "/hello?name=after").body)), "hello, after")
+        }
+  }
+
   test("an endpoint is told of the connection its request came over, and how it is secured") {
     Io.run(using backend):
       serving() { port =>
@@ -513,3 +614,6 @@ class TapirServerSuite extends IoSuite:
 object TapirServerSuite:
   /** What an endpoint reads the parts of a body as. */
   final case class Filed(title: String, count: Int, data: Array[Byte])
+
+  /** A form with a file in it. */
+  final case class Upload(title: String, data: sttp.tapir.TapirFile)
