@@ -67,8 +67,21 @@ object tcp:
   def connect(host: String, port: Int, options: SocketOptions)(using
       io: Io[IpStreams & Resolving],
       support: StreamApp.IoSupport
+  )(using s: Scope^, a: Async^): Connection^{s} = connect(host, port, options, StreamClient.ConnectTimeout)
+
+  /** One connection to `port` at `host`, as `connect(host, port)` makes it, that opens with `options`, and has
+    * `timeout` to connect in, all its attempts together.
+    */
+  def connect(
+      host: String,
+      port: Int,
+      options: SocketOptions,
+      timeout: scala.concurrent.duration.FiniteDuration
+  )(using
+      io: Io[IpStreams & Resolving],
+      support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): Connection^{s} = Scope.extend:
-    client(connections = 1, options = options).connect(host, port)
+    client(connections = 1, options = options).connect(host, port, timeout = timeout)
 
   /** The addresses of `host`, a name or an address, at `port`, in the order they are to be tried (`candidates`). Fails
     * with an `IOException` if the name cannot be resolved.
