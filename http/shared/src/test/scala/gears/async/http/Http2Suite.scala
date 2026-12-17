@@ -327,6 +327,73 @@ class Http2Suite extends IoSuite:
       }
   }
 
+  test("a request whose headers are malformed is refused, and its connection goes on") {
+    Io.run(using backend):
+      serving() { (authority, _) =>
+        val port = authority.substring(authority.indexOf(':') + 1).toInt
+        val head =
+          Seq(
+            Header(":method", "GET"),
+            Header(":scheme", "http"),
+            Header(":authority", authority),
+            Header(":path", "/")
+          )
+        // The request of stream 1 with `headers`, a sound one after it on stream 3, and a ping: the streams refused.
+        // Encoded by hand, each header as it is given and none remembered: an encoder would put a name in lower case.
+        def block(headers: Seq[Header]): Array[Byte] =
+          def text(of: String): Array[Byte] =
+            val bytes = of.getBytes("ISO-8859-1")
+            assert(bytes.length < 127)
+            bytes.length.toByte +: bytes
+          headers.flatMap(header => (0: Byte) +: (text(header.name) ++ text(header.value))).toArray
+        def refused(headers: Seq[Header]): Seq[(Int, Int)] =
+          val frames = Seq(frame(1, 5, 1, block(headers)), frame(1, 5, 3, block(head)), ping)
+          heard(port, frames)(_.answered == 1).resets
+        val malformed = Seq(
+          "a line's end in a value" -> (head :+ Header("x-a", "b\r\nx-c: d")),
+          "a line feed in a value" -> (head :+ Header("x-a", "b\nc")),
+          "a zero in a value" -> (head :+ Header("x-a", "b\u0000c")),
+          "a value that begins with a space" -> (head :+ Header("x-a", " b")),
+          "a value that ends with a tab" -> (head :+ Header("x-a", "b\t")),
+          "a name in upper case" -> (head :+ Header("X-A", "b")),
+          "a name with a space in it" -> (head :+ Header("x a", "b")),
+          "a name that is empty" -> (head :+ Header("", "b")),
+          "a header of the connection's" -> (head :+ Header("connection", "close")),
+          "transfer-encoding" -> (head :+ Header("transfer-encoding", "chunked")),
+          "te that is not trailers" -> (head :+ Header("te", "gzip")),
+          "a pseudo-header after a header" -> (head.take(3) ++ Seq(Header("x-a", "b"), head(3))),
+          "a pseudo-header twice" -> (head :+ Header(":path", "/other")),
+          "a pseudo-header that is not one" -> (head :+ Header(":foo", "b")),
+          "a response's pseudo-header" -> (head :+ Header(":status", "200"))
+        )
+        for (what, headers) <- malformed do
+          assertEquals(refused(headers), Seq((1, 1)), s"$what: stream 1 given up as PROTOCOL_ERROR, and stream 3 not")
+        // And what is sound is not refused.
+        assertEquals(refused(head ++ Seq(Header("te", "trailers"), Header("x-a", "b c"))), Nil)
+      }
+  }
+
+  test("a header that cannot be sent over HTTP/2 is not sent") {
+    Io.run(using backend):
+      Scope:
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        val broken: HttpHandler = HttpHandler: request =>
+          HttpResponse(200, Seq(Header("x-a", "b\r\nx-c: d")), HttpBody.text("not sent"))
+        val serving = Future(HttpServer.serve(listener, broken))
+        val authority = s"localhost:${listener.address.asInstanceOf[IpSocketAddress].port}"
+        val client = HttpClient(settings = direct)
+        // A server's handler that answers with one: its failure, as over HTTP/1.1.
+        Scope:
+          val answer = client.send(HttpRequest("GET", "http", authority, "/", Nil, HttpBody.Empty))
+          assertEquals(answer.status, 500)
+          assert(answer.headers.forall(_.name != "x-c"), answer.headers)
+        // A client asked to send one: the caller's mistake, and nothing is sent.
+        intercept[IllegalArgumentException]:
+          Scope:
+            client.send(HttpRequest("GET", "http", authority, "/", Seq(Header("x-a", "b\nc")), HttpBody.Empty)): Unit
+        serving.cancel()
+  }
+
   test("a client that sends more resets, settings, priorities or empty data than it has any use for is ended as well") {
     Io.run(using backend):
       serving() { (authority, _) =>

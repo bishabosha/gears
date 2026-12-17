@@ -456,7 +456,7 @@ object Http1:
   /** Whether `text` from `start` to `end` is a token, as a method and a header's name are: letters, digits, and some
     * punctuation, and none of what separates.
     */
-  private def token(text: String, start: Int, end: Int): Boolean =
+  private[http] def token(text: String, start: Int, end: Int): Boolean =
     var index = start
     var all = end > start
     while all && index < end do

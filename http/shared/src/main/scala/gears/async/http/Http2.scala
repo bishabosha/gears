@@ -425,20 +425,35 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
         from += 9 + more
       val headers = decoder.decode(block.toByteArray)
       val last = (flags & EndStream) != 0
+      // Malformed headers end their stream and not the connection: they were decoded, so what follows still is.
+      var answering: Future[Unit] | Null = null
       val refused = synchronized {
         val flow = streams.get(stream)
         if flow != null then
-          if flow.head == null || flow.head.nn.exists(h => h.name == ":status" && h.value.startsWith("1")) then
-            flow.head = headers
-          else if !last then error("Headers in the middle of a stream that are not its last", Protocol)
-          else flow.trailers = plain(headers) // what follows a body
-          if last then flow.ended = true
-          false
-        else if client || ((stream & 1) == 1 && stream <= lastPeerStream) then false // of a stream done with here
+          val trailing =
+            !(flow.head == null || flow.head.nn.exists(h => h.name == ":status" && h.value.startsWith("1")))
+          if trailing && !last then error("Headers in the middle of a stream that are not its last", Protocol)
+          if !Http2.wellFormed(
+              headers,
+              if trailing then Http2.Trailers else if client then Http2.Response else Http2.Request
+            )
+          then
+            if flow.reset == null then
+              flow.reset = new Http2Exception("Headers that are malformed", Protocol)
+              answering = flow.answering
+              Protocol
+            else 0
+          else
+            if trailing then flow.trailers = plain(headers) // what follows a body
+            else flow.head = headers
+            if last then flow.ended = true
+            0
+        else if client || ((stream & 1) == 1 && stream <= lastPeerStream) then 0 // of a stream done with here
         else if (stream & 1) == 0 then error(s"A stream numbered $stream", Protocol)
         else
           lastPeerStream = stream
-          if refusing || streams.size >= Streams then true
+          if refusing || streams.size >= Streams then RefusedStream
+          else if !Http2.wellFormed(headers, Http2.Request) then Protocol
           else
             val flow = new Flow(stream, peerWindow.toLong)
             flows += 1
@@ -446,9 +461,10 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
             flow.ended = last
             streams.put(stream, flow)
             accepted.addLast(flow)
-            false
+            0
       }
-      if refused then write(ResetStream, 0, stream, intBytes(RefusedStream))
+      if refused != 0 then write(ResetStream, 0, stream, intBytes(refused))
+      if answering != null then answering.nn.cancel()
     case PriorityFrame =>
       if length != 5 then error("A priority that is not one", FrameSize)
       idle("priorities")
@@ -588,6 +604,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     * between them.
     */
   private def putHeaders(stream: Int, headers: Seq[Header], last: Boolean)(using Async^): Unit =
+    if !headers.forall(Http2.sendable) then throw new IllegalArgumentException("A header that cannot be written")
     val block = encoder.encode(headers)
     val most = synchronized(peerFrame)
     val out = new ByteArrayOutputStream(block.length + 18)
@@ -1045,6 +1062,10 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
             case _ if protocol.nonEmpty && response.status / 100 == 2 =>
               response.body.written(Success(()))
               HttpResponse(501, Nil, HttpBody.text(s"Not something that speaks `${protocol.get.take(40)}`"))
+            case _ if !Http1.writable(response.headers) =>
+              // What cannot be written as a head, as a header with a line's end in it: the handler's failure.
+              response.body.written(scala.util.Failure(new IllegalArgumentException("A header that cannot be written")))
+              HttpResponse(500)
             case _ => response
           if answer != null then
             val code = answer.status
@@ -1154,6 +1175,53 @@ private[http] object Http2:
       "content-length",
       "expect"
     )
+
+  // What a block of headers is of, which decides the pseudo-headers it may have.
+  private[http] inline val Request = 0
+  private[http] inline val Response = 1
+  private[http] inline val Trailers = 2
+
+  private val RequestPseudo = Set(":method", ":scheme", ":authority", ":path", ":protocol")
+  private val Forbidden = Set("connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade")
+
+  /** Whether a value can be a header's: no line's end and no zero in it, which would begin another header or end the
+    * value early where it is passed on, and no space or tab at either end.
+    */
+  private def value(text: String): Boolean =
+    def blank(c: Char) = c == ' ' || c == '\t'
+    !text.exists(c => c == '\r' || c == '\n' || c == 0) &&
+    (text.isEmpty || (!blank(text.charAt(0)) && !blank(text.charAt(text.length - 1))))
+
+  /** Whether headers a peer sent are well-formed (RFC 9113, 8.2 and 8.3): names in lower case and of nothing but what a
+    * name may be, values as `value` has them, no header of a connection's, and only the pseudo-headers that `of` may
+    * have, each once and before the others. Which of them must be there is for whoever reads the message.
+    */
+  private[http] def wellFormed(headers: Seq[Header], of: Int): Boolean =
+    var regular = false
+    var seen = Set.empty[String]
+    headers.forall { header =>
+      val name = header.name
+      value(header.value) && {
+        if name.startsWith(":") then
+          val allowed = of match
+            case Request  => RequestPseudo(name)
+            case Response => name == ":status"
+            case _        => false
+          val first = !seen(name)
+          seen += name
+          allowed && first && !regular
+        else
+          regular = true
+          Http1.token(name, 0, name.length) && !name.exists(c => c >= 'A' && c <= 'Z') && !Forbidden(name) &&
+          (name != "te" || header.value == "trailers")
+      }
+    }
+
+  /** Whether a header can be sent: a name that is one, or a pseudo-header's, and a value with no line's end in it. */
+  private def sendable(header: Header): Boolean =
+    val name = header.name
+    val from = if name.startsWith(":") then 1 else 0
+    Http1.token(name, from, name.length) && !header.value.exists(c => c == '\r' || c == '\n' || c == 0)
 
   /** A message's headers as HTTP/2 has them: in lower case, and none that are of a connection. */
   private def plain(headers: Seq[Header]): Seq[Header] =
