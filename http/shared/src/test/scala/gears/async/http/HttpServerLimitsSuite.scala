@@ -265,7 +265,9 @@ class HttpServerLimitsSuite extends IoSuite:
 
   test("requests sent one after another are answered at once where the server is told to, and written in order") {
     Io.run(using backend):
-      for most <- List(4, 1) do
+      // The last: one at a time, by a server that looks for a client that has gone, which reads the next request while
+      // it answers one, and is not to answer it early.
+      for (most, gone) <- List((4, false), (1, false), (1, true)) do
         Scope {
           val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
           val asked = Future.Promise[Unit]()
@@ -282,7 +284,7 @@ class HttpServerLimitsSuite extends IoSuite:
                 HttpResponse(200, Nil, HttpBody.text("quick"))
               case "/echo" => HttpResponse(200, Nil, HttpBody.Source(request.body))
               case other   => HttpResponse(200, Nil, HttpBody.text(other))
-          val settings = HttpServer.Settings(pipelining = most)
+          val settings = HttpServer.Settings(pipelining = most, stopWhenGone = gone)
           val serving = Future(HttpServer.serve(listener, handler, settings = settings))
           val connection = tcp.connect(listener.address.asInstanceOf[IpSocketAddress])
           val http = new Http1(connection)
