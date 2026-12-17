@@ -26,7 +26,8 @@ object FileStatuses {
     val at = Path.of(path)
     try {
       val told = Files.readAttributes(at, classOf[BasicFileAttributes])
-      Some(FileStatus(told.isRegularFile, told.isDirectory, told.size, told.lastModifiedTime.toMillis))
+      val real = at.toRealPath().toString
+      Some(FileStatus(told.isRegularFile, told.isDirectory, told.size, told.lastModifiedTime.toMillis, real))
     } catch {
       case _: NoSuchFileException => None
       // Through what is not a directory, as `file.txt/more` is: nothing is there either.

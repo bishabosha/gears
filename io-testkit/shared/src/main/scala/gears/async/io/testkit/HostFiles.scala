@@ -23,6 +23,9 @@ object HostFiles {
   /** A new, empty directory at `path`, in one that is there. */
   def createDirectory(path: HostPath): Unit = PlatformFiles.createDirectory(path.toString)
 
+  /** A link at `path` that leads to `to`. */
+  def createLink(path: HostPath, to: HostPath): Unit = PlatformFiles.createLink(path.toString, to.toString)
+
   /** Recursively deletes `dir` and its contents if it exists. */
   def deleteDirectory(dir: HostPath): Unit = PlatformFiles.deleteDirectory(dir.toString)
 

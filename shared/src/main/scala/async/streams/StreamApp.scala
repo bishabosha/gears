@@ -11,9 +11,11 @@ object StreamApp:
 
   /** What a path leads to, as the system says of it: whether it is a file of bytes, or a directory, or neither, as a
     * device is; how many bytes are in it; and when it was last changed, in milliseconds since 1970 began. A link is
-    * followed, and it is what it leads to that is told of.
+    * followed, and it is what it leads to that is told of: `real` is the path of that, from the root of the file
+    * system, through no link and with nothing in it that is not a name (`..`), so that what is in a directory, and not
+    * only reached through it, is what has a `real` that begins with the directory's.
     */
-  final case class FileStatus(regular: Boolean, directory: Boolean, size: Long, modified: Long)
+  final case class FileStatus(regular: Boolean, directory: Boolean, size: Long, modified: Long, real: String)
 
   trait IoSupport:
     val console: Console

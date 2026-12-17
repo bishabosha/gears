@@ -21,8 +21,10 @@ object StaticFiles:
     * A path that leads to a directory and ends in `/` is answered with the file named `index` in it, and with nothing
     * (404) where there is none: what is in a directory is not listed. One that leads to a directory and does not end in
     * `/` is sent to the one that does (301), so that what the page links to is found beside it. A path with `..` in it
-    * leads to nothing, as does one to what is neither a file nor a directory. Links in the directory are followed,
-    * wherever they lead: what is served is what whoever fills the directory put there.
+    * leads to nothing, as does one to what is neither a file nor a directory. A link in the directory is followed to
+    * what is itself in the directory, and one that leads out of it leads to nothing: what is served is in `root`, by
+    * where it really is (`FileStatus.real`). Where `root` really is is asked once, as the first request is answered,
+    * and it is not to be moved while it is served.
     *
     * Only `GET` and `HEAD` are answered. A file is said to be of the kind its name ends in, of the size and the time of
     * its last change that the system tells (`IoSupport.fileStatus`), with a tag made of the two: a client that has it
@@ -31,6 +33,7 @@ object StaticFiles:
     */
   def handler(root: String, index: String = "index.html")(using Io[RegularFiles], StreamApp.IoSupport): HttpHandler =
     val base = if root.length > 1 && root.endsWith("/") then root.dropRight(1) else root
+    val served = new java.util.concurrent.atomic.AtomicReference[String | Null](null)
     HttpHandler: incoming =>
       if incoming.method != "GET" && incoming.method != "HEAD" then
         HttpResponse(405, Seq(Header("Allow", "GET, HEAD")), HttpBody.Empty)
@@ -46,21 +49,33 @@ object StaticFiles:
         else
           val support = summon[StreamApp.IoSupport]
           val at = if parts.isEmpty then base else s"$base/${parts.mkString("/")}"
-          val found = support.fileStatus(at)
+          var within = served.get()
+          if within == null then
+            val whole = support.fileStatus(base)
+            if whole != null && whole.directory then
+              // What is in it begins as it does, and with what parts the names of a path.
+              within = if whole.real.endsWith("/") then whole.real else whole.real + "/"
+              served.set(within)
+          def inside(status: StreamApp.FileStatus | Null): StreamApp.FileStatus | Null =
+            if status == null || within == null then null
+            else if status.real.startsWith(within) || status.real + "/" == within then status
+            else null
+          val found = inside(support.fileStatus(at))
           if found == null then HttpResponse(404)
           else if found.directory then
             if !path.endsWith("/") then
               HttpResponse(301, Seq(Header("Location", asked + "/" + target.substring(asked.length))), HttpBody.Empty)
             else
-              val inside = s"$at/$index"
-              val file = support.fileStatus(inside)
+              val file = inside(support.fileStatus(s"$at/$index"))
               if file == null || !file.regular then HttpResponse(404)
-              else sent(incoming, inside, file)
+              else sent(incoming, index, file)
           else if !found.regular || path.endsWith("/") then HttpResponse(404)
-          else sent(incoming, at, found)
+          else sent(incoming, parts.last, found)
 
-  /** The answer that is the file at `path`, which is as `status` says: all of it, a part, or that the client has it. */
-  private def sent(incoming: Incoming^, path: String, status: StreamApp.FileStatus)(using
+  /** The answer that is the file asked for as `name`, which is as `status` says and is read from where it really is:
+    * all of it, a part, or that the client has it.
+    */
+  private def sent(incoming: Incoming^, name: String, status: StreamApp.FileStatus)(using
       Io[RegularFiles],
       StreamApp.IoSupport,
       Async^
@@ -81,7 +96,8 @@ object StaticFiles:
         incoming.header("If-Modified-Since").map(time).exists(since => since >= 0 && modified <= since)
     if has then HttpResponse(304, told, HttpBody.Empty)
     else
-      val kind = Header("Content-Type", contentType(path))
+      val kind = Header("Content-Type", contentType(name))
+      val path = status.real
       // A part is asked for of the file as the client knows it: of another, it is sent the whole.
       val same = incoming.header("If-Range").forall(known => known.trim == tag || known.trim == changed)
       val part = if same then incoming.header("Range").map(ranged(_, size)).getOrElse(Whole) else Whole

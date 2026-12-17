@@ -39,6 +39,13 @@ class StaticFilesSuite extends IoSuite:
         HostFiles.write(root.resolve("hello.txt"), "hello, world".getBytes("UTF-8"))
         HostFiles.write(root.resolve("a b.txt"), "spaced".getBytes("UTF-8"))
         HostFiles.write(root.resolve("nothing.bin"), Array.emptyByteArray)
+        // Links: to what is in the directory, and to a file and a directory that are not.
+        val outside = Scope.bracket(HostFiles.createTempDirectory("gears-outside-"))(HostFiles.deleteDirectory(_))
+        HostFiles.write(outside.resolve("secret.txt"), "not served".getBytes("UTF-8"))
+        HostFiles.write(outside.resolve("index.html"), "not served".getBytes("UTF-8"))
+        HostFiles.createLink(root.resolve("linked.html"), root.resolve("hello.txt"))
+        HostFiles.createLink(root.resolve("leaked.txt"), outside.resolve("secret.txt"))
+        HostFiles.createLink(root.resolve("leaking"), outside)
         HostFiles.write(root.resolve("large.bin"), Array.tabulate[Byte](100_000)(i => ('a' + i % 26).toByte))
 
         val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
@@ -84,6 +91,15 @@ class StaticFilesSuite extends IoSuite:
         val (queried, _) = ask(http, "/docs?page=2")
         assertEquals((queried.status, queried.header("Location")), (301, Some("/docs/?page=2")))
         assertEquals(ask(http, "/empty/")(0).status, 404)
+
+        // A link is followed to what is in the directory, as what it is named itself, and no further.
+        val (linked, through) = ask(http, "/linked.html")
+        assertEquals(
+          (linked.status, through, linked.header("Content-Type")),
+          (200, "hello, world", Some("text/html; charset=utf-8"))
+        )
+        for target <- List("/leaked.txt", "/leaking", "/leaking/", "/leaking/secret.txt", "/leaking/index.html") do
+          assertEquals(ask(http, target)(0).status, 404, target)
 
         // What leads to nothing, or out of the directory, or is no path.
         for target <- List("/absent", "/hello.txt/", "/hello.txt/more", "/../hello.txt", "/docs/%2e%2e/%2e%2e/x") do
