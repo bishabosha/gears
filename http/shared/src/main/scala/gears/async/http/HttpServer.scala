@@ -60,10 +60,11 @@ object HttpServer:
     *   whether a request is given up when its client is found to have gone while it is being answered: what answers it
     *   is cancelled, and nothing is sent. Over HTTP/1.1 a client is found out by its end of the connection, which is
     *   looked for once the request's body has been read, or there is none: so a client that ends what it sends and
-    *   waits to read its answer is taken to have gone. It is not looked for unless asked, for what it costs: each
-    *   request is then answered by a future of its own, beside one that reads, which took a third as long again for a
-    *   request answered at once on the JVM, and more than twice as long on Scala Native. Over HTTP/2 a client says that
-    *   it gives a request up, and that is always heeded
+    *   waits to read its answer is taken to have gone. If the client disconnects before the server has read the request
+    *   body, the server only notices on its next read or write: read the body before doing slow work. It is not looked
+    *   for unless asked, for what it costs: each request is then answered by a future of its own, beside one that
+    *   reads, which took a third as long again for a request answered at once on the JVM, and more than twice as long
+    *   on Scala Native. Over HTTP/2 a client says that it gives a request up, and that is always heeded
     * @param pipelining
     *   how many requests of one connection that speaks HTTP/1.1 are answered at once, where a client sends one after
     *   another without waiting for the answers: they are written in the order the requests came in, whichever is ready
