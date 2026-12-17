@@ -152,8 +152,12 @@ object ContentEncoding:
     * A request whose body is compressed is given to `handler` with the body as it was before, and one compressed in a
     * way that is not known is refused (415). What `handler` answers is compressed in the way the request likes best,
     * unless it is not worth it or not to be done: a body of less than `minimum` bytes, one that says it is compressed
-    * already, by its `Content-Encoding` or by its kind, an answer with no body, or a request that accepts none of the
-    * ways here.
+    * already, by its `Content-Encoding` or by its kind, an answer with no body, one that is a part of something (206),
+    * whose bytes are counted as they are, or a request that accepts none of the ways here.
+    *
+    * What is compressed is not the bytes that the answer said it was: a tag that says they are those very bytes
+    * (`ETag`) is made one that says only that they are as good (`W/`), and the answer no longer says that parts of it
+    * may be asked for (`Accept-Ranges`).
     */
   def handler[C^](handler: HttpHandlerOf[C]^{C}, minimum: Int = 1024): HttpHandlerOf[C]^{C} =
     HttpHandler[C]: (request: Incoming^) =>
@@ -178,15 +182,23 @@ object ContentEncoding:
           val response: HttpResponse[HttpBody] = answer.copy(body = trusted(answer.body))
           val status = response.status
           val coding = accepted(request.header("Accept-Encoding")).filter { _ =>
-            request.method != "HEAD" && status >= 200 && status != 204 && status != 304 &&
+            request.method != "HEAD" && status >= 200 && status != 204 && status != 206 && status != 304 &&
+            response.header("Content-Range").isEmpty &&
             response.body.length.forall(_ >= minimum) && response.header("Content-Encoding").isEmpty &&
             !response.header("Content-Type").exists(compressed)
           }
           coding.fold(response) { coding =>
             val vary = response.header("Vary").fold("Accept-Encoding")(_ + ", Accept-Encoding")
+            val kept = response.headers
+              .filterNot(header =>
+                header.name.equalsIgnoreCase("Vary") || header.name.equalsIgnoreCase("Accept-Ranges")
+              )
+              .map: header =>
+                if header.name.equalsIgnoreCase("ETag") && !header.value.trim.startsWith("W/") then
+                  Header(header.name, "W/" + header.value.trim)
+                else header
             response.copy(
-              headers = response.headers.filterNot(_.name.equalsIgnoreCase("Vary")) ++
-                Seq(Header("Content-Encoding", coding), Header("Vary", vary)),
+              headers = kept ++ Seq(Header("Content-Encoding", coding), Header("Vary", vary)),
               body = encoded(coding, response.body)
             )
           }

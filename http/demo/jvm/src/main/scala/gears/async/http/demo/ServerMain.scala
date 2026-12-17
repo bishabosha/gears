@@ -27,6 +27,8 @@ object ServerMain:
     def buffers()(using Scope, Async): Int => ByteBuffer =
       Scope.bracket(BufferArena.open())(_.close()).allocate
     override def temporaryFile()(using Scope, Async): String = gears.async.io.testkit.TemporaryFiles.make()
+    override def fileStatus(path: String)(using Async): StreamApp.FileStatus | Null =
+      gears.async.io.testkit.FileStatuses.of(path)
 
   def main(args: Array[String]): Unit =
     Io.run(using NioBackend)(Server.run(args.toSeq)(using summon, support))
