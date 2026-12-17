@@ -89,6 +89,9 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
   /** The next line, without its end, or `null` if the connection ended before any of it. A line ends with CR LF, or
     * with LF alone, as some write them. `budget` is how many bytes of the head may still be read.
     */
+  // Whether the line last read ended with LF alone: which a head may, and a chunk may not.
+  private var bare = false
+
   private def line(budget: Int)(using Async^): String | Null =
     var scanned = from
     var found = -1
@@ -103,6 +106,7 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
           else throw new HttpException("The connection ended within a head")
         scanned = from + offset
     val end = if found > from && held(found - 1) == '\r' then found - 1 else found
+    bare = end == found
     val text = new String(held, from, end - from, StandardCharsets.ISO_8859_1)
     from = found + 1
     text
@@ -259,9 +263,12 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
     private def size()(using Async^): Long =
       val text = line(maxHead)
       if text == null then throw new HttpException("The connection ended within a body")
-      // What follows a semicolon is an extension, and none is known here.
-      val digits = (if text.indexOf(';') < 0 then text else text.substring(0, text.indexOf(';'))).trim
-      if digits.isEmpty || digits.length > 15 || !digits.forall(c => Character.digit(c, 16) >= 0) then
+      // What follows a semicolon is an extension, and none is known here. Spaces and tabs may come before it, and
+      // nothing else may come before or after the digits: a length read two ways by two servers is a body that one of
+      // them ends early.
+      val before = if text.indexOf(';') < 0 then text else text.substring(0, text.indexOf(';'))
+      val digits = before.reverse.dropWhile(c => c == ' ' || c == '\t').reverse
+      if bare || digits.isEmpty || digits.length > 15 || !digits.forall(c => Character.digit(c, 16) >= 0) then
         throw new HttpException(s"Not the length of a chunk: `${shown(text)}`")
       java.lang.Long.parseLong(digits, 16)
 
@@ -272,7 +279,7 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
           // Each chunk's bytes are followed by the end of a line, before the next one's length.
           if begun then
             val after = line(2)
-            if after == null || after.nonEmpty then throw new HttpException("A chunk did not end where it said")
+            if after == null || after.nonEmpty || bare then throw new HttpException("A chunk did not end where it said")
           begun = true
           left = size()
         if left == 0 then

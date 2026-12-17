@@ -75,7 +75,7 @@ class Http1Suite extends munit.FunSuite:
 
   private val InChunks =
     "POST /upload HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n" +
-      "5\r\nhello\r\n" + "B;name=value\r\n, in chunks\r\n" + "0\r\nTrailing: dropped\r\n\r\n" +
+      "5\r\nhello\r\n" + "B ;name=value\r\n, in chunks\r\n" + "0\r\nTrailing: dropped\r\n\r\n" +
       "GET /after HTTP/1.1\r\nHost: h\r\n\r\n"
 
   test("a body in chunks is read as its bytes, to its last chunk and what trails it") {
@@ -136,6 +136,15 @@ class Http1Suite extends munit.FunSuite:
       val long = "GET / HTTP/1.1\r\nHost: h\r\n" + ("X-Fill: " + "x" * 1000 + "\r\n") * 100 + "\r\n"
       assertEquals(refused(long).status, 431)
       assertEquals(refused("GET /" + "x" * 100_000).status, 431)
+      // A chunk whose length, or whose end, is a line ended by LF alone, or whose length has a space before it: each
+      // is where one reader takes a chunk to end and another does not.
+      val chunked = "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n"
+      refused(chunked + "5\nhello\r\n0\r\n\r\n")
+      refused(chunked + "5;a=b\nhello\r\n0\r\n\r\n")
+      refused(chunked + "5\r\nhello\n0\r\n\r\n")
+      refused(chunked + "5\r\nhello\r\n0\n\r\n")
+      refused(chunked + " 5\r\nhello\r\n0\r\n\r\n")
+      refused(chunked + "5\u000b\r\nhello\r\n0\r\n\r\n")
       // A control character in a value, or in what is asked for: a CR that ends no line, a zero.
       refused("GET / HTTP/1.1\r\nHost: h\r\nX-A: b\rX-C: d\r\n\r\n")
       refused("GET / HTTP/1.1\r\nHost: h\r\nX-A: b\u0000c\r\n\r\n")
