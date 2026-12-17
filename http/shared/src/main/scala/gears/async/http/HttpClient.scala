@@ -85,7 +85,6 @@ final class HttpClient private (
             null
           else if http2 == null then
             // One that speaks HTTP/1.1, just opened: it is the other protocol's, and is not given back to be kept.
-            Scope.bracket(lease)(_ => ())
             upgradeOver(lease.value.http.nn, request, protocol, keyed)
           else
             Scope.bracket(lease)(lease => if lease.value.http2.nn.usable then lease.keep())
