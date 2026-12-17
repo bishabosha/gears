@@ -18,6 +18,7 @@ import gears.async.http.WebSocket
 import gears.async.http.WebSocketControl
 import gears.async.http.WebSocketException
 import gears.async.http.WebSocketMessage
+import gears.async.http.direct.BlockingOps
 import gears.async.http.direct.Direct
 import gears.async.http.direct.DirectMonad
 import gears.async.http.direct.GearsStreams
@@ -125,7 +126,7 @@ final case class TapirServer private (
     * listens no more. What it could not listen on fails here.
     */
   def start()(using
-      io: Io[IpStreams & Resolving & RegularFiles],
+      io: Io[IpStreams & Resolving & RegularFiles & BlockingOps],
       support: StreamApp.IoSupport
   )(using Scope, Async.Spawn): TapirServer.Binding =
     val shutdown = Shutdown()
@@ -158,7 +159,7 @@ final case class TapirServer private (
     * otherwise, unless the server fails. `started` is told where it listens, once it does.
     */
   def startAndWait(started: TapirServer.Binding => Unit = _ => ())(using
-      io: Io[IpStreams & Resolving & RegularFiles],
+      io: Io[IpStreams & Resolving & RegularFiles & BlockingOps],
       support: StreamApp.IoSupport
   )(using Async.Spawn): Unit = Scope:
     val binding = start()
@@ -281,8 +282,9 @@ object TapirServer:
       endpoints: List[ServerEndpoint[GearsStreams & WebSockets, Direct]],
       interceptors: List[Interceptor[Direct]] = interceptors,
       shutdown: Shutdown = Shutdown()
-  )(using AsyncOperations, Io[RegularFiles], StreamApp.IoSupport): HttpHandler =
-    given MonadError[Direct] = DirectMonad
+  )(using AsyncOperations, Io[RegularFiles & BlockingOps], StreamApp.IoSupport): HttpHandler =
+    // What tapir says blocks, as its own reading of files does, is run as the backend runs what blocks.
+    given MonadError[Direct] = DirectMonad.onBackend
     given BodyListener[Direct, HttpBody] = Listener
     val requests = new RequestBodies
     val prepared = PrepareServerEndpoints(endpoints)

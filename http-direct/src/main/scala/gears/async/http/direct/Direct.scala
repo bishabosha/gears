@@ -1,6 +1,7 @@
 package gears.async.http.direct
 
 import gears.async.Async
+import gears.async.io.Io
 import gears.async.streams.Chunk
 import gears.async.streams.Stream
 
@@ -14,8 +15,19 @@ import sttp.monad.MonadError
   */
 type Direct[X] = Async ?=> X
 
-/** `Direct` as the libraries ask to be told of an effect: one thing after another, and failures thrown. */
-object DirectMonad extends MonadError[Direct]:
+/** `Direct` as the libraries ask to be told of an effect: one thing after another, and failures thrown. What is said to
+  * block (`blocking`) is run where it is asked for, as the rest is, by this: `DirectMonad.onBackend` is the one that
+  * runs it as the backend runs what blocks, and is the one to give a library that says so of anything.
+  */
+object DirectMonad extends DirectMonad:
+
+  /** `Direct`, with what blocks run as a blocking op of the backend's, where it has them: off the threads that run the
+    * program's futures, and interrupted if it is no longer waited for.
+    */
+  def onBackend(using io: Io[BlockingOps]): MonadError[Direct] = new DirectMonad:
+    override def blocking[T](t: => T): Direct[T] = Blocking(t)
+
+open class DirectMonad extends MonadError[Direct]:
   def unit[T](t: T): Direct[T] = t
   def map[T, T2](fa: Direct[T])(f: T => T2): Direct[T2] = f(fa)
   def flatMap[T, T2](fa: Direct[T])(f: T => Direct[T2]): Direct[T2] = f(fa)
@@ -25,9 +37,10 @@ object DirectMonad extends MonadError[Direct]:
     catch
       // Not what was cancelled: that is no failure of its own to be made something of, and is left to unwind.
       case e: Throwable if !e.isInstanceOf[CancellationException] && h.isDefinedAt(e) => h(e)
-  // What blocks is run on a thread of its own where there are threads, and interrupted if it is no longer waited for.
-  override def blocking[T](t: => T): Direct[T] = Blocking(t)
-  def ensure[T](f: Direct[T], e: => Direct[Unit]): Direct[T] =
+  def ensure[T](f: Direct[T], e: => Direct[Unit]): Direct[T] = ensure2(f, e)
+  // Said outright, and not left to be `ensure`: what `f` is, is found out within the `try`, so that `e` is run also
+  // where finding it out fails, which is what this one is for.
+  override def ensure2[T](f: => Direct[T], e: => Direct[Unit]): Direct[T] =
     try f
     finally e
 

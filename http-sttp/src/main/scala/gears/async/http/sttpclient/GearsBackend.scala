@@ -12,6 +12,7 @@ import gears.async.http.Multipart
 import gears.async.http.MultipartPart
 import gears.async.http.WebSocket
 import gears.async.http.WebSocketMessage
+import gears.async.http.direct.BlockingOps
 import gears.async.http.direct.Direct
 import gears.async.http.direct.DirectMonad
 import gears.async.http.direct.GearsStreams
@@ -65,10 +66,11 @@ import sttp.ws.WebSocketFrame
   * not handed out to be used after `send` has returned (`asWebSocketUnsafe`). Of an answer that is not a socket there
   * is its status, and nothing of its headers or its body.
   */
-final class GearsBackend private (client: HttpClient)(using Io[RegularFiles], StreamApp.IoSupport)
+final class GearsBackend private (client: HttpClient)(using Io[RegularFiles & BlockingOps], StreamApp.IoSupport)
     extends WebSocketStreamBackend[Direct, GearsStreams]:
 
-  def monad: MonadError[Direct] = DirectMonad
+  // What sttp says blocks is run as the backend runs what blocks.
+  val monad: MonadError[Direct] = DirectMonad.onBackend
 
   def close(): Direct[Unit] = ()
 
@@ -144,7 +146,7 @@ object GearsBackend:
 
   /** A backend over `client`, which follows redirects as sttp's backends do. */
   def apply(client: HttpClient)(using
-      Io[RegularFiles],
+      Io[RegularFiles & BlockingOps],
       StreamApp.IoSupport
   ): WebSocketStreamBackend[Direct, GearsStreams] =
     FollowRedirectsBackend(new GearsBackend(client))
@@ -153,7 +155,7 @@ object GearsBackend:
     * own: for as long as the scope it is made in.
     */
   def apply(context: TlsContext = TlsContext.system)(using
-      io: Io[IpStreams & Resolving & RegularFiles],
+      io: Io[IpStreams & Resolving & RegularFiles & BlockingOps],
       support: StreamApp.IoSupport
   )(using Scope, Async): WebSocketStreamBackend[Direct, GearsStreams] =
     apply(HttpClient(context))

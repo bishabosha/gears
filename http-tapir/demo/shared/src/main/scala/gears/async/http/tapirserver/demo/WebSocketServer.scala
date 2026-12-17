@@ -1,6 +1,7 @@
 package gears.async.http.tapirserver.demo
 
 import gears.async.Async
+import gears.async.http.direct.BlockingOps
 import gears.async.http.direct.Direct
 import gears.async.http.direct.GearsStreams
 import gears.async.http.tapirserver.TapirServer
@@ -53,7 +54,7 @@ object WebSocketServer:
     helloWorldEndpoint.serverLogicSuccess[Direct](name => s"Hello, $name!")
 
   def run()(using
-      io: Io[IpStreams & Resolving & RegularFiles],
+      io: Io[IpStreams & Resolving & RegularFiles & BlockingOps],
       support: StreamApp.IoSupport,
       spawn: Async.Spawn
   ): Unit =

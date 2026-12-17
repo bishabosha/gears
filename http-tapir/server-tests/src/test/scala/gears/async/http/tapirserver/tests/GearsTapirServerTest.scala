@@ -51,6 +51,7 @@ final class Running(server: TapirServer) extends TlsTestSupport:
       Io.run(using NioBackend):
         Scope:
           Running.operations = summon[AsyncOperations]
+          Running.io = summon[Io[gears.async.io.Blocking]]
           val binding = server.start()
           bound.complete(binding.port)
           val stopping = Future:
@@ -86,6 +87,9 @@ object Running:
     */
   @volatile var operations: AsyncOperations | Null = null
 
+  /** That server's backend, for what an endpoint of the suite's says blocks. */
+  @volatile var io: Io[gears.async.io.Blocking] | Null = null
+
 class GearsTestServerInterpreter extends TestServerInterpreter[Direct, GearsStreams & WebSockets, Unit, TapirServer]:
   def route(es: List[ServerEndpoint[GearsStreams & WebSockets, Direct]], interceptors: Interceptors): TapirServer =
     TapirServer()
@@ -114,7 +118,10 @@ class GearsTestServerInterpreter extends TestServerInterpreter[Direct, GearsStre
   * `httpTapirServerTests/testOnly *GearsTapirServerTest -- -z "web socket"`.
   */
 class GearsTapirServerTest extends AsyncFunSuite with BeforeAndAfterAll:
-  given MonadError[Direct] = DirectMonad
+  // What the suite's own logic says blocks is run as the backend of the server under test runs what blocks: the
+  // suite is given its effect before any server is there, and so it is looked for as it is asked.
+  given MonadError[Direct] = new DirectMonad:
+    override def blocking[T](t: => T): Direct[T] = DirectMonad.onBackend(using Running.io.nn).blocking(t)
 
   val (backend, stopBackend) = backendResource.allocated.unsafeRunSync()
 
@@ -140,7 +147,7 @@ class GearsTapirServerTest extends AsyncFunSuite with BeforeAndAfterAll:
         endpoint.get
           .out(stringBody)
           .serverLogicSuccess[Direct]: _ =>
-            DirectMonad.blocking:
+            summon[MonadError[Direct]].blocking:
               started.countDown()
               try
                 Thread.sleep(15000)
