@@ -124,7 +124,7 @@ object ContentEncoding:
   private def compressed(kind: String): Boolean =
     val k = kind.toLowerCase
     k.startsWith("image/") && !k.startsWith("image/svg") || k.startsWith("video/") || k.startsWith("audio/") ||
-    k.contains("zip") || k.contains("compress") || k.startsWith("font/woff")
+    k.contains("zip") || k.contains("compress") || k.startsWith("font/woff") || k.startsWith("application/pdf")
 
   // Trusted, in these three: a body compressed is made of the body it was, and of nothing else, which taking a body
   // apart loses sight of. What `handler` gives back is of what it was given (`C`).
