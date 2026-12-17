@@ -53,13 +53,57 @@ final class Pool[K, R] private (
     /** Whether one more may have it, beside those who do. */
     def room: Boolean = !broken && users < capacity(value)
 
-  /** What the pool knows of a key. */
+  /** What the pool knows of a key. All of it is under the pool's lock. */
   private final class Slot:
-    val idle = ArrayDeque[Entry]() // what nobody has, the last given back first
-    val busy = ArrayDeque[Entry]() // what some have, of what has room for many, the first lent first
+    private val waiting = ArrayDeque[Entry]() // what nobody has, the last given back first
+    private val lent = ArrayDeque[Entry]() // what some have, of what has room for many, the first lent first
     var opening: Future.Promise[Unit] | Null = null // one is being opened, that others who ask wait for
     var alone = false // the last opened was for one borrower: nobody waits for the next
-    def spare: Boolean = idle.isEmpty && busy.isEmpty && opening == null && !alone
+
+    /** Whether there is nothing in it, and so no reason to keep it. */
+    def spare: Boolean = waiting.isEmpty && lent.isEmpty && opening == null && !alone
+
+    /** What has waited for longer than it may, taken out to be closed: it is at the far end. */
+    def stale(now: Long): List[Entry] =
+      var found = List.empty[Entry]
+      while !waiting.isEmpty && now - waiting.peekLast().since > idle.toNanos do found = waiting.pollLast() :: found
+      found
+
+    /** All that waits, taken out into `all` to be closed. */
+    def drain(all: Buffer[Entry]): Unit =
+      waiting.forEach(all += _)
+      waiting.clear()
+
+    /** One to have: one that others have and that has room, or else the last to have been given back. */
+    def lend(): Entry | Null =
+      var found: Entry | Null = null
+      val among = lent.iterator()
+      while found == null && among.hasNext do
+        val entry = among.next()
+        if entry.room then found = entry
+      if found == null then
+        found = waiting.pollFirst()
+        if found != null && capacity(found.value) > 1 then lent.addLast(found)
+      if found != null then found.users += 1
+      found
+
+    /** One that was opened, which whoever opened it has: others are lent it too, if it has room for them. */
+    def add(entry: Entry): Unit =
+      entry.users = 1
+      alone = capacity(entry.value) <= 1
+      if !alone then lent.addLast(entry)
+
+    /** One is given back by one who had it, who said to keep it or did not: nobody more is lent what is not kept. */
+    def unlend(entry: Entry, keep: Boolean): Unit =
+      entry.users -= 1
+      if !keep then entry.broken = true
+      if entry.broken || entry.users == 0 then lent.remove(entry): Unit
+
+    /** One that nobody has waits for whoever next asks. What is then one too many is taken out, to be closed. */
+    def rest(entry: Entry, now: Long): Entry | Null =
+      entry.since = now
+      waiting.addFirst(entry)
+      if waiting.size > kept then waiting.pollLast() else null
 
   // Under the pool's own lock.
   private val slots = HashMap[K, Slot]()
@@ -77,6 +121,82 @@ final class Pool[K, R] private (
     try entry.scope.releases.close()
     catch case NonFatal(_) => () // of something nobody uses any longer
 
+  /** What asking for one of `key`'s comes to: one to have, a wait for one that is being opened, or leave to open one.
+    * With it, what had waited too long, to be closed.
+    */
+  private def take(key: K, fresh: Boolean): (Entry | Wait | Open, List[Entry]) = synchronized {
+    if closed then throw new IllegalStateException("The pool is closed")
+    val slot = slots.get(key)
+    val stale = if slot == null then Nil else slot.stale(System.nanoTime())
+    val found = if slot == null || fresh then null else slot.lend()
+    val made: Entry | Wait | Open =
+      if found != null then found
+      else if fresh || !awaited(key) || (slot != null && slot.alone) then Open(null)
+      else if slot != null && slot.opening != null then Wait(slot.opening.nn)
+      else
+        // Those who ask from here wait for this one.
+        val promise = Future.Promise[Unit]()
+        slotOf(key).opening = promise
+        Open(promise)
+    if slot != null && slot.spare then slots.remove(key)
+    (made, stale)
+  }
+
+  /** One of `key`'s to have, or leave to open one: after any wait for one that was being opened. */
+  @scala.annotation.tailrec
+  private def find(key: K, fresh: Boolean)(using Async^): Entry | Open =
+    val (made, stale) = take(key, fresh)
+    stale.foreach(close)
+    made match
+      case wait: Wait =>
+        wait.on.asFuture.awaitResult: Unit
+        find(key, fresh)
+      case entry: Entry => entry
+      case open: Open   => open
+
+  /** One has opened (`entry`), or has not: those who waited for it (`told`) are lent it from here on, or are not. */
+  private def opened(key: K, entry: Entry | Null, told: Future.Promise[Unit] | Null): Unit =
+    synchronized {
+      if entry != null then slotOf(key).add(entry)
+      if told != null then
+        // The record was made for this to be waited on, and may have nothing else in it.
+        val slot = slots.get(key)
+        slot.opening = null
+        if slot.spare then slots.remove(key)
+    }
+    if told != null then told.complete(scala.util.Success(()))
+
+  /** A new one of `key`'s, in a scope of its own. */
+  private def make(key: K, told: Future.Promise[Unit] | Null)(using Async^): Entry =
+    val scope = new Scope()
+    val entry =
+      try new Entry(open(key)(using scope), scope)
+      catch
+        case e: Throwable =>
+          opened(key, null, told)
+          if NonFatal(e) || e.isInstanceOf[java.util.concurrent.CancellationException] then
+            try scope.releases.close()
+            catch case NonFatal(released) => if released ne e then e.addSuppressed(released)
+          throw e
+    opened(key, entry, told)
+    entry
+
+  /** `entry` is given back by one who had it. What is to be closed for it, if anything: itself, by the last to have it,
+    * if one of them would not keep it, or the one too many that waits.
+    */
+  private def giveBack(key: K, entry: Entry, keep: Boolean): Entry | Null = synchronized {
+    val slot = slots.get(key)
+    if slot != null then slot.unlend(entry, keep)
+    else
+      entry.users -= 1
+      if !keep then entry.broken = true
+    if entry.users == 0 && !entry.broken && !closed && kept > 0 then
+      (if slot != null then slot else slotOf(key)).rest(entry, System.nanoTime())
+    else
+      if slot != null && slot.spare then slots.remove(key)
+      if entry.users == 0 then entry else null
+  }
+
   /** One of `key`'s for as long as the scope: one that others have and that has room for one more, or one that waits,
     * the last to have been given back, or with neither, or with `fresh`, a new one. When the scope ends it is given
     * back to the pool, to be kept if the lease was told so (`keep`), and closed otherwise.
@@ -91,96 +211,11 @@ final class Pool[K, R] private (
     * key again until one of its own has room for many.
     */
   def lease(key: K, fresh: Boolean = false)(using s: Scope^, a: Async^): Lease[R]^{s} =
-    var found: Entry | Null = null
-    var mine: Future.Promise[Unit] | Null = null // what those who ask meanwhile wait for, if this one opens
-    var looking = true
-    while looking do
-      var stale = List.empty[Entry]
-      var first: Future.Promise[Unit] | Null = null
-      synchronized {
-        if closed then throw new IllegalStateException("The pool is closed")
-        val slot = slots.get(key)
-        if slot != null then
-          val now = System.nanoTime()
-          // What has waited too long is at the far end.
-          while !slot.idle.isEmpty && now - slot.idle.peekLast().since > idle.toNanos do
-            stale = slot.idle.pollLast() :: stale
-          if !fresh then
-            val lent = slot.busy.iterator()
-            while found == null && lent.hasNext do
-              val entry = lent.next()
-              if entry.room then found = entry
-            if found == null then
-              val waited = slot.idle.pollFirst()
-              found = waited
-              if waited != null && capacity(waited.value) > 1 then slot.busy.addLast(waited)
-        val taken = found
-        if taken != null then taken.users += 1
-        else if !fresh && awaited(key) && (slot == null || !slot.alone) then
-          first = if slot == null then null else slot.opening
-          if first == null then
-            val promise = Future.Promise[Unit]()
-            slotOf(key).opening = promise
-            mine = promise
-        if slot != null && slot.spare then slots.remove(key)
-      }
-      stale.foreach(close)
-      val before = first
-      if before == null then looking = false
-      else before.asFuture.awaitResult: Unit
-    val reused = found != null
-    val told = mine
-    // Under the lock, when one has opened, or has not: those who waited for it are lent it from here on, or are not.
-    def opened(entry: Entry | Null): Unit =
-      synchronized {
-        if entry != null then
-          // Kept in the record either way: as what has room for more, or as a key nobody waits for again.
-          val slot = slotOf(key)
-          entry.users = 1
-          slot.alone = capacity(entry.value) <= 1
-          if !slot.alone then slot.busy.addLast(entry)
-          if told != null then slot.opening = null
-        else if told != null then
-          // The record was made for this to be waited on, and may have nothing else in it.
-          val slot = slots.get(key)
-          slot.opening = null
-          if slot.spare then slots.remove(key)
-      }
-      if told != null then told.complete(scala.util.Success(()))
-    val entry =
-      if found != null then found
-      else
-        val scope = new Scope()
-        val made =
-          try new Entry(open(key)(using scope), scope)
-          catch
-            case e: Throwable =>
-              opened(null)
-              if NonFatal(e) || e.isInstanceOf[java.util.concurrent.CancellationException] then
-                try scope.releases.close()
-                catch case NonFatal(released) => if released ne e then e.addSuppressed(released)
-              throw e
-        opened(made)
-        made
+    val (entry, reused) = find(key, fresh) match
+      case found: Entry => (found, true)
+      case open: Open   => (make(key, open.told), false)
     Scope.bracket(new Leased(entry.value, reused)) { lease =>
-      // Whether it is closed here: by the last to have it, if one of them would not keep it, or it is one too many.
-      val extra: Entry | Null = synchronized {
-        entry.users -= 1
-        if !lease.kept then entry.broken = true
-        var closing: Entry | Null = null
-        // It is in a record only if it had room for more, and nobody more is lent it from here.
-        val slot = slots.get(key)
-        if slot != null && (entry.broken || entry.users == 0) then slot.busy.remove(entry): Unit
-        if entry.users == 0 && !entry.broken && !closed && kept > 0 then
-          val into = if slot != null then slot else slotOf(key)
-          entry.since = System.nanoTime()
-          into.idle.addFirst(entry)
-          if into.idle.size > kept then closing = into.idle.pollLast()
-        else
-          if entry.users == 0 then closing = entry
-          if slot != null && slot.spare then slots.remove(key): Unit
-        closing
-      }
+      val extra = giveBack(key, entry, lease.kept)
       if extra != null then close(extra)
     }
 
@@ -195,12 +230,17 @@ final class Pool[K, R] private (
       slots
         .values()
         .forEach: slot =>
-          slot.idle.forEach(buf += _)
-          slot.idle.clear()
+          slot.drain(buf)
     }
     buf.foreach(close)
 
 object Pool:
+
+  /** One is being opened, and whoever asked waits for it. */
+  private final class Wait(val on: Future.Promise[Unit])
+
+  /** Whoever asked opens one: and tells those who wait for it meanwhile (`told`), if any may. */
+  private final class Open(val told: Future.Promise[Unit] | Null)
 
   /** What a pool lends, for as long as the scope it was asked for in. */
   trait Lease[+R]:
