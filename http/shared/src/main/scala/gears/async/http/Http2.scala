@@ -81,7 +81,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
   private var sendWindow = DefaultWindow.toLong // how much the peer has room for, of all streams together
   private var peerWindow = DefaultWindow // how much it has room for of each stream, to begin with
   private var peerFrame = DefaultFrame // the largest frame it takes
-  private var peerStreams = Int.MaxValue // how many streams it takes at once
+  @volatile private var peerStreams = Int.MaxValue // how many streams it takes at once
   private var peerSettled = false // it has said what its settings are
   private var peerTunnels = false // a server's word that a stream may be asked for as another protocol's (RFC 8441)
   private var consumed = 0 // what was taken of all streams together and not yet said to be
@@ -796,6 +796,9 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
   private var begun = false
 
   /** Whether a request may be begun on it: it has not ended, nor has its peer said it is leaving. */
+  /** How many requests the server takes at once over this connection. */
+  def atOnce: Int = peerStreams
+
   def usable: Boolean = synchronized(failure == null && !finished && peerLeft == Int.MaxValue && nextStream > 0)
 
   /** How many requests are under way on it. */

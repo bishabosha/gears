@@ -17,6 +17,9 @@ class PoolBehavior extends munit.FunSuite {
       val name = s"$key${opened}"
       Scope.bracket { entries :+= s"open $name"; name }(_ => entries :+= s"close $name")
 
+  /** Room for any number, of what is named `s`, and for one of anything else. */
+  private val many: String => Int = name => if name.startsWith("s") then Int.MaxValue else 1
+
   /** Borrows one of `key`'s for a scope, and gives it back to be kept, or not. */
   private def use(pool: Pool[String, String], key: String, keep: Boolean = true, fresh: Boolean = false)(using
       Async
@@ -29,7 +32,7 @@ class PoolBehavior extends munit.FunSuite {
     Async.fromSync:
       val log = Log()
       Scope:
-        val pool = Pool[String, String](idle = 1.minute, kept = 2, shared = _.startsWith("s"))(log.open)
+        val pool = Pool[String, String](idle = 1.minute, kept = 2, capacity = many)(log.open)
         Scope:
           val one = pool.lease("s")
           val two = pool.lease("s")
@@ -118,10 +121,9 @@ class PoolBehavior extends munit.FunSuite {
       Scope:
         val opened = java.util.concurrent.atomic.AtomicInteger(0)
         val gate = Future.Promise[Unit]()
-        val pool = Pool[String, String](idle = 1.minute, kept = 8, shared = _.startsWith("s"), awaited = _ != "n") {
-          key =>
-            gate.asFuture.await
-            s"$key${opened.incrementAndGet()}"
+        val pool = Pool[String, String](idle = 1.minute, kept = 8, capacity = many, awaited = _ != "n") { key =>
+          gate.asFuture.await
+          s"$key${opened.incrementAndGet()}"
         }
         val done = Future.Promise[Unit]()
         def asking(key: String) = (1 to 4).map { _ =>
@@ -150,10 +152,11 @@ class PoolBehavior extends munit.FunSuite {
     Async.fromSync:
       Scope:
         val opened = java.util.concurrent.atomic.AtomicInteger(0)
-        val pool = Pool[String, String](idle = 1.minute, kept = 8, shared = _ => true, awaited = _ => true) { key =>
-          summon[AsyncOperations].sleep(50)
-          if opened.incrementAndGet() == 1 then throw new java.io.IOException("not this time")
-          s"$key${opened.get()}"
+        val pool = Pool[String, String](idle = 1.minute, kept = 8, capacity = _ => Int.MaxValue, awaited = _ => true) {
+          key =>
+            summon[AsyncOperations].sleep(50)
+            if opened.incrementAndGet() == 1 then throw new java.io.IOException("not this time")
+            s"$key${opened.get()}"
         }
         val all = (1 to 3).map { _ =>
           Future:
@@ -167,5 +170,52 @@ class PoolBehavior extends munit.FunSuite {
         assertEquals(results.count(_.isFailure), 1)
         // The first failed, the next opened one, and the third was lent that.
         assertEquals(results.collect { case scala.util.Success(value) => value }.toSet, Set("s2"))
+  }
+
+  test("what has room for some is lent to that many at once, and the next who asks has another") {
+    Async.fromSync:
+      val log = Log()
+      Scope:
+        val pool = Pool[String, String](idle = 1.minute, kept = 4, capacity = _ => 2)(log.open)
+        Scope:
+          val leases = List.fill(5)(pool.lease("a"))
+          assertEquals(leases.map(_.value), List("a1", "a1", "a2", "a2", "a3"))
+          assertEquals(leases.map(_.reused), List(false, true, false, true, false))
+          leases.foreach(_.keep())
+        assertEquals(log.entries.count(_.startsWith("close")), 0)
+        // One of two gives it back: there is room for one more, before any that waits is taken.
+        Scope:
+          val one = pool.lease("a")
+          val held = Scope { val two = pool.lease("a"); two.keep(); two.value }
+          val again = pool.lease("a")
+          assertEquals((one.value, held, again.value), (one.value, one.value, one.value))
+          one.keep()
+          again.keep()
+        assertEquals(log.entries.count(_.startsWith("close")), 0)
+  }
+
+  test("those who ask while one with room for some is opened have it between them, as many as it has room for") {
+    Async.fromSync:
+      Scope:
+        val opened = java.util.concurrent.atomic.AtomicInteger(0)
+        val pool = Pool[String, String](idle = 1.minute, kept = 8, capacity = _ => 2, awaited = _ => true) { key =>
+          summon[AsyncOperations].sleep(50)
+          s"$key${opened.incrementAndGet()}"
+        }
+        val done = Future.Promise[Unit]()
+        val all = (1 to 6).map { _ =>
+          Future:
+            Scope:
+              val lease = pool.lease("a")
+              lease.keep()
+              done.asFuture.await
+              lease.value
+        }
+        summon[AsyncOperations].sleep(400)
+        done.complete(scala.util.Success(()))
+        val values = all.map(_.await)
+        // Three were opened, one after another, and each was lent to two.
+        assertEquals(values.groupBy(identity).values.map(_.size).toList.sorted, List(2, 2, 2))
+        assertEquals(opened.get(), 3)
   }
 }

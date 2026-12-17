@@ -317,7 +317,8 @@ object HttpClient:
     val pool = Pool[Key, Kept](
       settings.idleTimeout,
       settings.kept,
-      shared = _.http2 != null,
+      // Over HTTP/2, as many requests at once as the server takes: beyond that another connection is opened.
+      capacity = kept => if kept.http2 == null then 1 else math.max(2, kept.http2.nn.atOnce),
       awaited = key => if key(0) then settings.http2 else settings.priorKnowledge
     ) { (secure, host, port) =>
       // Trusted, of each: the connection is of a scope of the pool's own, which lasts as long as any lease of it does.
