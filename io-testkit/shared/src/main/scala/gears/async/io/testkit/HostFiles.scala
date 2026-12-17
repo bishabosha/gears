@@ -20,6 +20,9 @@ object HostFiles {
   /** Creates and returns a new empty temporary directory with the given `prefix`. */
   def createTempDirectory(prefix: String): HostPath = new HostPath(PlatformFiles.createTempDirectory(prefix))
 
+  /** A new, empty directory at `path`, in one that is there. */
+  def createDirectory(path: HostPath): Unit = PlatformFiles.createDirectory(path.toString)
+
   /** Recursively deletes `dir` and its contents if it exists. */
   def deleteDirectory(dir: HostPath): Unit = PlatformFiles.deleteDirectory(dir.toString)
 

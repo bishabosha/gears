@@ -9,6 +9,12 @@ import language.experimental.captureChecking
 
 object StreamApp:
 
+  /** What a path leads to, as the system says of it: whether it is a file of bytes, or a directory, or neither, as a
+    * device is; how many bytes are in it; and when it was last changed, in milliseconds since 1970 began. A link is
+    * followed, and it is what it leads to that is told of.
+    */
+  final case class FileStatus(regular: Boolean, directory: Boolean, size: Long, modified: Long)
+
   trait IoSupport:
     val console: Console
 
@@ -26,6 +32,13 @@ object StreamApp:
       */
     def temporaryFile()(using s: Scope^, a: Async^): String =
       throw new UnsupportedOperationException("A file of the program's own is not to be had from this support")
+
+    /** What `path` leads to, or `null` where it leads to nothing: asked of the system without holding up what runs the
+      * program's futures. Support that has no files to tell of fails whoever asks with an
+      * `UnsupportedOperationException`.
+      */
+    def fileStatus(path: String)(using a: Async^): FileStatus | Null =
+      throw new UnsupportedOperationException("What a path leads to is not to be had from this support")
 
     trait Console:
       self: console.type =>

@@ -15,6 +15,7 @@ private[testkit] object PlatformFiles extends BlockingIO {
   private object fs extends js.Object {
     def mkdtempSync(prefix: String): String = js.native
     def rmSync(path: String, options: js.Object): Unit = js.native
+    def mkdirSync(path: String): Unit = js.native
     def writeFileSync(path: String, data: Int8Array): Unit = js.native
     def readFileSync(path: String, encoding: String): String = js.native
     def lstatSync(path: String, options: js.Object): js.UndefOr[js.Object] = js.native
@@ -40,6 +41,8 @@ private[testkit] object PlatformFiles extends BlockingIO {
   private val force = js.Dynamic.literal(recursive = true, force = true)
 
   def createTempDirectory(prefix: String): String = io(fs.mkdtempSync(s"${os.tmpdir()}/$prefix"))
+
+  def createDirectory(path: String): Unit = io(fs.mkdirSync(path))
 
   def deleteDirectory(dir: String): Unit = io(fs.rmSync(dir, force))
 
