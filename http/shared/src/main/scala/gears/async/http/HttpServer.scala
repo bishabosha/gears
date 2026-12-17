@@ -71,7 +71,9 @@ object HttpServer:
     *   first. With 1, which is the default, they are answered in turn, and a request is not read before the one before
     *   it is answered. A request is never read past the body of the one before it, which is read first; and one that
     *   asks to be told before it sends its body, or for another protocol, is answered alone. Each request is then
-    *   answered by a future of its own, which is what it costs. Over HTTP/2 requests are always answered at once
+    *   answered by a future of its own, which costs time: for a request answered at once, about 30% more on the JVM and
+    *   15% more on Scala Native when the client sends requests in turn, and about 25% and 30% more when it sends 16 at
+    *   once. With it on, `stopWhenGone` costs nothing more. Over HTTP/2 requests are always answered at once
     * @param http2Limits
     *   how much a client that speaks HTTP/2 may send of what asks for nothing, before its connection is ended
     * @param http2Protocols
