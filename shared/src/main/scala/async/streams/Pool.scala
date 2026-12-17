@@ -224,22 +224,18 @@ object Pool:
     * that `awaited` says of is one whose things may be shared, which is known of each only once it is open: those who
     * ask for one while its first is being opened wait to see.
     */
-  def apply[K, R]: Opening[K, R] = new Opening[K, R]
-
-  /** A pool about to be made: what `Pool[K, R]` is, so that what the opener is made of need not be said with them. */
-  final class Opening[K, R] private[Pool] ():
-    def apply[C^](
-        idle: FiniteDuration,
-        kept: Int,
-        shared: R -> Boolean = (_: R) => false,
-        awaited: K -> Boolean = (_: K) => false
-    )(
-        open: K ->{C} (s: Scope^, a: Async^) ?->{C} R^{s, a, C}
-    )(using
-        s: Scope^,
-        a: Async^
-    ): Pool[K, R]^{s, C} =
-      require(kept >= 0, "A pool keeps some, or none")
-      // Trusted: what is opened is kept by the pool with its scope, and the opener for as long as the pool.
-      val opening = unsafeAssumePure(open).asInstanceOf[K -> (Scope^, Async^) ?-> R]
-      Scope.bracket(new Pool[K, R](idle, kept, shared, awaited, opening))(_.closeAll())
+  def apply[K, R](
+      idle: FiniteDuration,
+      kept: Int,
+      shared: R -> Boolean = (_: R) => false,
+      awaited: K -> Boolean = (_: K) => false
+  )[C^](
+      open: K ->{C} (s: Scope^, a: Async^) ?->{C} R^{s, a, C}
+  )(using
+      s: Scope^,
+      a: Async^
+  ): Pool[K, R]^{s, C} =
+    require(kept >= 0, "negative pool size")
+    // Trusted: what is opened is kept by the pool with its scope, and the opener for as long as the pool.
+    val opening = unsafeAssumePure(open).asInstanceOf[K -> (Scope^, Async^) ?-> R]
+    Scope.bracket(new Pool[K, R](idle, kept, shared, awaited, opening))(_.closeAll())
