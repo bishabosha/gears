@@ -5,8 +5,11 @@ import gears.async.Future
 
 import java.util.ArrayDeque
 import java.util.HashMap
+import java.util.concurrent.CancellationException
+import scala.annotation.tailrec
 import scala.collection.mutable.Buffer
 import scala.concurrent.duration.FiniteDuration
+import scala.util.Success
 import scala.util.control.NonFatal
 
 import language.experimental.captureChecking
@@ -143,7 +146,7 @@ final class Pool[K, R] private (
   }
 
   /** One of `key`'s to have, or leave to open one: after any wait for one that was being opened. */
-  @scala.annotation.tailrec
+  @tailrec
   private def find(key: K, fresh: Boolean)(using Async^): Entry | Open =
     val (made, stale) = take(key, fresh)
     stale.foreach(close)
@@ -164,7 +167,7 @@ final class Pool[K, R] private (
         slot.opening = null
         if slot.spare then slots.remove(key)
     }
-    if told != null then told.complete(scala.util.Success(()))
+    if told != null then told.complete(Success(()))
 
   /** A new one of `key`'s, in a scope of its own. */
   private def make(key: K, told: Future.Promise[Unit] | Null)(using Async^): Entry =
@@ -174,7 +177,7 @@ final class Pool[K, R] private (
       catch
         case e: Throwable =>
           opened(key, null, told)
-          if NonFatal(e) || e.isInstanceOf[java.util.concurrent.CancellationException] then
+          if NonFatal(e) || e.isInstanceOf[CancellationException] then
             try scope.releases.close()
             catch case NonFatal(released) => if released ne e then e.addSuppressed(released)
           throw e
