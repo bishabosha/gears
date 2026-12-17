@@ -64,8 +64,8 @@ object HttpServer:
     *   body, the server only notices on its next read or write: read the body before doing slow work. To notice, the
     *   server reads the client's next request while it answers the current one, but does not answer it early. It is off
     *   by default because it costs time: each request is answered by a future of its own, which for a request answered
-    *   at once takes about 27% longer on the JVM and 12% longer on Scala Native. Over HTTP/2 a client says that it
-    *   gives a request up, and that is always heeded
+    *   at once takes about 15% longer on the JVM and 8% longer on Scala Native. Over HTTP/2 a client says that it gives
+    *   a request up, and that is always heeded
     * @param pipelining
     *   how many requests of one connection that speaks HTTP/1.1 are answered at once, where a client sends one after
     *   another without waiting for the answers: they are written in the order the requests came in, whichever is ready
@@ -73,8 +73,8 @@ object HttpServer:
     *   it is answered (unless `stopWhenGone` is on). A request is never read past the body of the one before it, which
     *   is read first; and one that asks to be told before it sends its body, or for another protocol, is answered
     *   alone. Each request is then answered by a future of its own, which costs time: for a request answered at once,
-    *   about 30% more on the JVM and 15% more on Scala Native when the client sends requests in turn, and about 25% and
-    *   30% more when it sends 16 at once. With it on, `stopWhenGone` costs nothing more. Over HTTP/2 requests are
+    *   about 15% more on the JVM and 10% more on Scala Native when the client sends requests in turn, and about 25%
+    *   more on both when it sends 16 at once. With it on, `stopWhenGone` costs nothing more. Over HTTP/2 requests are
     *   always answered at once
     * @param http2Limits
     *   how much a client that speaks HTTP/2 may send of what asks for nothing, before its connection is ended
