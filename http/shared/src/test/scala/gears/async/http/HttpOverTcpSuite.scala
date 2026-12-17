@@ -109,7 +109,11 @@ class HttpOverTcpSuite extends IoSuite:
             assert(Http1.keptAlive(head.version, head.headers))
           // A client that waits for leave to send its body is given it as the body is read.
           http.writeRequestHead(
-            RequestHead("POST", "/echo", Seq(Header("Content-Length", "2"), Header("Expect", "100-continue")))
+            RequestHead(
+              "POST",
+              "/echo",
+              Seq(Header("Host", "localhost"), Header("Content-Length", "2"), Header("Expect", "100-continue"))
+            )
           )
           assertEquals(http.readResponseHead().status, 100)
           connection.write(ByteChunk.wrap("ok".getBytes("UTF-8")))

@@ -74,9 +74,9 @@ class Http1Suite extends munit.FunSuite:
   }
 
   private val InChunks =
-    "POST /upload HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n" +
+    "POST /upload HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n" +
       "5\r\nhello\r\n" + "B;name=value\r\n, in chunks\r\n" + "0\r\nTrailing: dropped\r\n\r\n" +
-      "GET /after HTTP/1.1\r\n\r\n"
+      "GET /after HTTP/1.1\r\nHost: h\r\n\r\n"
 
   test("a body in chunks is read as its bytes, to its last chunk and what trails it") {
     Async.fromSync:
@@ -124,18 +124,48 @@ class Http1Suite extends munit.FunSuite:
     Async.fromSync:
       refused("GET / HTTP/1.1\r\nHost : example.org\r\n\r\n")
       refused("GET / HTTP/1.1\r\nHost: a\r\n continued\r\n\r\n")
-      refused("GET /a b HTTP/1.1\r\n\r\n")
-      refused("POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
-      refused("POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!")
-      refused("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n")
-      refused("POST / HTTP/1.1\r\nContent-Length: 10\r\n\r\nshort")
-      refused("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
-      refused("POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabc\r\n0\r\n\r\n")
+      refused("GET /a b HTTP/1.1\r\nHost: h\r\n\r\n")
+      refused("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+      refused("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello!")
+      refused("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: -1\r\n\r\n")
+      refused("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 10\r\n\r\nshort")
+      refused("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+      refused("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabc\r\n0\r\n\r\n")
       assertEquals(refused("GET / HTTP/2.0\r\n\r\n").status, 505)
-      assertEquals(refused("POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n").status, 501)
-      val long = "GET / HTTP/1.1\r\n" + ("X-Fill: " + "x" * 1000 + "\r\n") * 100 + "\r\n"
+      assertEquals(refused("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip\r\n\r\n").status, 501)
+      val long = "GET / HTTP/1.1\r\nHost: h\r\n" + ("X-Fill: " + "x" * 1000 + "\r\n") * 100 + "\r\n"
       assertEquals(refused(long).status, 431)
       assertEquals(refused("GET /" + "x" * 100_000).status, 431)
+      // A control character in a value, or in what is asked for: a CR that ends no line, a zero.
+      refused("GET / HTTP/1.1\r\nHost: h\r\nX-A: b\rX-C: d\r\n\r\n")
+      refused("GET / HTTP/1.1\r\nHost: h\r\nX-A: b\u0000c\r\n\r\n")
+      refused("GET /a\rb HTTP/1.1\r\nHost: h\r\n\r\n")
+      // No Host over HTTP/1.1, or more than one over either.
+      assertEquals(refused("GET / HTTP/1.1\r\n\r\n").status, 400)
+      refused("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")
+      refused("GET / HTTP/1.0\r\nHost: a\r\nhost: a\r\n\r\n")
+      // A target that is a URL with nowhere in it, or with a user in it.
+      refused("GET http:///a HTTP/1.1\r\nHost: h\r\n\r\n")
+      refused("GET http://user@h/a HTTP/1.1\r\nHost: h\r\n\r\n")
+  }
+
+  test("a target that is a whole URL is read as its host and what is asked of it, and HTTP/1.0 needs no Host") {
+    Async.fromSync:
+      def head(request: String): RequestHead = new Http1(byByte(request)).readRequestHead().nn
+      def host(of: RequestHead): Seq[String] = of.headers.filter(_.name.equalsIgnoreCase("Host")).map(_.value)
+      val whole = head("GET http://example.org:8080/a/b?c=d HTTP/1.1\r\nHost: other\r\nX-A: b\r\n\r\n")
+      assertEquals((whole.target, host(whole)), ("/a/b?c=d", Seq("example.org:8080")))
+      assertEquals(whole.headers.filter(_.name == "X-A").map(_.value), Seq("b"))
+      val bare = head("GET HTTPS://example.org HTTP/1.1\r\nHost: example.org\r\n\r\n")
+      assertEquals((bare.target, host(bare)), ("/", Seq("example.org")))
+      val asked = head("GET http://example.org?c=d HTTP/1.1\r\nHost: example.org\r\n\r\n")
+      assertEquals((asked.target, host(asked)), ("/?c=d", Seq("example.org")))
+      // What is not a URL is as it was: a path, all of a server, or where a tunnel is to go.
+      assertEquals(head("OPTIONS * HTTP/1.1\r\nHost: h\r\n\r\n").target, "*")
+      assertEquals(head("CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n").target, "example.org:443")
+      assertEquals(head("GET /a?next=http://b/c HTTP/1.1\r\nHost: h\r\n\r\n").target, "/a?next=http://b/c")
+      val old = head("GET /a HTTP/1.0\r\n\r\n")
+      assertEquals((old.target, host(old)), ("/a", Nil))
   }
 
   test("what is written is read back as it was: a request with its length, and a response in chunks") {

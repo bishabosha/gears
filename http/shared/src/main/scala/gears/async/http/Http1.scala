@@ -123,7 +123,11 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
         // No name, a space before the colon, or a line that goes on from the one before: each has been read two
         // ways by two servers, and is refused.
         if colon <= 0 || !token(text, 0, colon) then throw new HttpException(s"Not a header: `${shown(text)}`")
-        read += Header(text.substring(0, colon), text.substring(colon + 1).trim)
+        val value = text.substring(colon + 1).trim
+        // A value with a control character in it, as a CR that ends no line or a zero: refused, as over HTTP/2.
+        if value.exists(c => (c < ' ' && c != '\t') || c == 127) then
+          throw new HttpException(s"Not a header: `${shown(text)}`")
+        read += Header(text.substring(0, colon), value)
     read.result()
 
   /** The head of the next request, or `null` if the client ended the connection where one would begin. */
@@ -139,7 +143,28 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
         throw new HttpException(s"Not a request: `${shown(first)}`")
       if parts(2) != "HTTP/1.1" && parts(2) != "HTTP/1.0" then
         throw new HttpException(s"Not a version of HTTP that is spoken: `${shown(parts(2))}`", NotSpoken)
-      RequestHead(parts(0), parts(1), headers(first.length + 2), parts(2))
+      if parts(1).exists(c => c < '!' || c == 127) then throw new HttpException(s"Not a request: `${shown(first)}`")
+      val read = headers(first.length + 2)
+      // HTTP/1.1 requires exactly one Host; HTTP/1.0 had none, and more than one is refused of either.
+      val hosts = read.count(_.name.equalsIgnoreCase("Host"))
+      if hosts > 1 || (hosts == 0 && parts(2) == "HTTP/1.1") then
+        throw new HttpException(if hosts == 0 then "A request with no Host" else "A request with more than one Host")
+      // A target that is a whole URL (absolute-form, as sent to a proxy): its authority is the host, whatever the
+      // Host header said, and the rest of it is the target.
+      val scheme = parts(1).indexOf("://")
+      val start = parts(1).substring(0, math.max(scheme, 0)).toLowerCase
+      if scheme < 0 || (start != "http" && start != "https") then RequestHead(parts(0), parts(1), read, parts(2))
+      else
+        val rest = parts(1).substring(scheme + 3)
+        val end = rest.indexWhere(c => c == '/' || c == '?')
+        val authority = if end < 0 then rest else rest.substring(0, end)
+        if authority.isEmpty || authority.contains('@') then
+          throw new HttpException(s"Not a request: `${shown(first)}`")
+        val after = if end < 0 then "" else rest.substring(end)
+        val target = if after.startsWith("/") then after else "/" + after
+        val host = Header("Host", authority)
+        val others = read.filterNot(_.name.equalsIgnoreCase("Host"))
+        RequestHead(parts(0), target, host +: others, parts(2))
 
   /** The head of the next response. */
   def readResponseHead()(using Async^): ResponseHead =
