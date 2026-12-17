@@ -5,6 +5,7 @@ import gears.async.Future
 
 import java.util.ArrayDeque
 import java.util.HashMap
+import scala.collection.mutable.Buffer
 import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NonFatal
 
@@ -64,6 +65,14 @@ final class Pool[K, R] private (
   private val slots = HashMap[K, Slot]()
   private var closed = false
 
+  /** The record of `key`, made if there is none: for something to be put in it. Under the lock. */
+  private def slotOf(key: K): Slot =
+    var slot = slots.get(key)
+    if slot == null then
+      slot = Slot()
+      slots.put(key, slot)
+    slot
+
   private def close(entry: Entry)(using Async^): Unit =
     try entry.scope.releases.close()
     catch case NonFatal(_) => () // of something nobody uses any longer
@@ -108,11 +117,10 @@ final class Pool[K, R] private (
         val taken = found
         if taken != null then taken.users += 1
         else if !fresh && awaited(key) && (slot == null || !slot.alone) then
-          val mine0 = if slot != null then slot else { val made = Slot(); slots.put(key, made); made }
-          first = mine0.opening
+          first = if slot == null then null else slot.opening
           if first == null then
             val promise = Future.Promise[Unit]()
-            mine0.opening = promise
+            slotOf(key).opening = promise
             mine = promise
         if slot != null && slot.spare then slots.remove(key)
       }
@@ -125,16 +133,18 @@ final class Pool[K, R] private (
     // Under the lock, when one has opened, or has not: those who waited for it are lent it from here on, or are not.
     def opened(entry: Entry | Null): Unit =
       synchronized {
-        var slot = slots.get(key)
-        if slot == null then
-          slot = Slot()
-          slots.put(key, slot)
         if entry != null then
+          // Kept in the record either way: as what has room for more, or as a key nobody waits for again.
+          val slot = slotOf(key)
           entry.users = 1
           slot.alone = capacity(entry.value) <= 1
           if !slot.alone then slot.busy.addLast(entry)
-        if told != null then slot.opening = null
-        if slot.spare then slots.remove(key)
+          if told != null then slot.opening = null
+        else if told != null then
+          // The record was made for this to be waited on, and may have nothing else in it.
+          val slot = slots.get(key)
+          slot.opening = null
+          if slot.spare then slots.remove(key)
       }
       if told != null then told.complete(scala.util.Success(()))
     val entry =
@@ -155,21 +165,20 @@ final class Pool[K, R] private (
     Scope.bracket(new Leased(entry.value, reused)) { lease =>
       // Whether it is closed here: by the last to have it, if one of them would not keep it, or it is one too many.
       val extra: Entry | Null = synchronized {
-        var slot = slots.get(key)
-        if slot == null then
-          slot = Slot()
-          slots.put(key, slot)
         entry.users -= 1
         if !lease.kept then entry.broken = true
         var closing: Entry | Null = null
-        if entry.broken || entry.users == 0 then slot.busy.remove(entry): Unit
-        if entry.users == 0 then
-          if entry.broken || closed then closing = entry
-          else
-            entry.since = System.nanoTime()
-            slot.idle.addFirst(entry)
-            if slot.idle.size > kept then closing = slot.idle.pollLast()
-        if slot.spare then slots.remove(key)
+        // It is in a record only if it had room for more, and nobody more is lent it from here.
+        val slot = slots.get(key)
+        if slot != null && (entry.broken || entry.users == 0) then slot.busy.remove(entry): Unit
+        if entry.users == 0 && !entry.broken && !closed && kept > 0 then
+          val into = if slot != null then slot else slotOf(key)
+          entry.since = System.nanoTime()
+          into.idle.addFirst(entry)
+          if into.idle.size > kept then closing = into.idle.pollLast()
+        else
+          if entry.users == 0 then closing = entry
+          if slot != null && slot.spare then slots.remove(key): Unit
         closing
       }
       if extra != null then close(extra)
@@ -180,13 +189,16 @@ final class Pool[K, R] private (
     def keep(): Unit = kept = true
 
   private def closeAll()(using Async^): Unit =
-    var all = List.empty[Entry]
+    val buf = Buffer.empty[Entry]
     synchronized {
       closed = true
-      slots.values().forEach(slot => slot.idle.forEach(entry => all = entry :: all))
-      slots.values().forEach(slot => slot.idle.clear())
+      slots
+        .values()
+        .forEach: slot =>
+          slot.idle.forEach(buf += _)
+          slot.idle.clear()
     }
-    all.foreach(close)
+    buf.foreach(close)
 
 object Pool:
 
