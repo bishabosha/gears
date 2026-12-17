@@ -31,3 +31,7 @@ metals.sbt
 .idea
 .idea_modules
 /.worksheet/
+
+# A certificate and its key for the demo server (`--tls`), of whoever runs it
+/cert.pem
+/key.pem
