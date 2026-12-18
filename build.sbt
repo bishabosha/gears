@@ -69,6 +69,7 @@ lazy val root =
       )
     )
     .jsSettings(jsWasmSettings)
+    .jsSettings(jsGlueModules)
 
 // Tests that put threads where they want them, for the two platforms that have threads.
 lazy val threadedTests =
