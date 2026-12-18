@@ -10,7 +10,6 @@ import gears.async.streams.Stream
 import scala.util.Try
 
 import language.experimental.captureChecking
-import caps.unsafe.unsafeAssumePure
 
 /** Bodies that are compressed on their way (`Content-Encoding`): `gzip`, and `deflate`, with the platform's own zlib.
   *
@@ -120,27 +119,6 @@ object ContentEncoding:
     k.startsWith("image/") && !k.startsWith("image/svg") || k.startsWith("video/") || k.startsWith("audio/") ||
     k.contains("zip") || k.contains("compress") || k.startsWith("font/woff") || k.startsWith("application/pdf")
 
-  // Trusted, in these three: a body compressed is made of the body it was, and of nothing else, which taking a body
-  // apart loses sight of. What `handler` gives back is of what it was given (`C`).
-  private def trusted[C^](body: HttpBody^{C}): HttpBody = unsafeAssumePure(body)
-
-  private def stream(body: HttpBody): Stream[Chunk[Byte]] = body match
-    case HttpBody.Empty               => Stream()
-    case HttpBody.Bytes(bytes)        => Stream(ByteChunk.wrap(bytes))
-    case HttpBody.Source(source, _)   => unsafeAssumePure(source.reads)
-    case HttpBody.Streamed(stream, _) => unsafeAssumePure(stream)
-    case HttpBody.Listened(body, _)   => stream(unsafeAssumePure(body))
-    case HttpBody.Trailed(body, _)    => stream(unsafeAssumePure(body))
-    case HttpBody.Upgrade(_)          => Stream()
-
-  private def encoded(coding: String, body: HttpBody)(using Async^): HttpBody = body match
-    case HttpBody.Bytes(bytes)          => HttpBody.Bytes(encode(coding, bytes))
-    case HttpBody.Listened(body, after) =>
-      unsafeAssumePure(HttpBody.Listened(encoded(coding, unsafeAssumePure(body)), after))
-    case HttpBody.Trailed(body, trailers) =>
-      unsafeAssumePure(HttpBody.Trailed(encoded(coding, unsafeAssumePure(body)), trailers))
-    case other => unsafeAssumePure(HttpBody.Streamed(encode(coding)(stream(other))))
-
   /** `handler`, with bodies compressed on their way in and out.
     *
     * A request whose body is compressed is given to `handler` with the body as it was before, and one compressed in a
@@ -173,7 +151,7 @@ object ContentEncoding:
                 request.connection
               )(using scope)
           val answer = handler(asked)
-          val response: HttpResponse[HttpBody] = answer.copy(body = trusted(answer.body))
+          val response = answer
           val status = response.status
           val coding = accepted(request.header("Accept-Encoding")).filter { _ =>
             request.method != "HEAD" && status >= 200 && status != 204 && status != 206 && status != 304 &&
@@ -193,6 +171,6 @@ object ContentEncoding:
                 else header
             response.copy(
               headers = kept ++ Seq(Header("Content-Encoding", coding), Header("Vary", vary)),
-              body = encoded(coding, response.body)
+              body = response.body.through(encode(coding))
             )
           }

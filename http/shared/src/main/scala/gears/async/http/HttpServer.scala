@@ -622,7 +622,7 @@ object HttpServer:
         // A client that waits to be told, answered that all is well with a body that is made as it is written: the
         // body may be made of the request's, as one that is sent back is, and it is too late to tell the client once
         // the answer's head is written. So it is told now.
-        if waiting && response.status / 100 == 2 && made(response.body) then
+        if waiting && response.status / 100 == 2 && response.body.made then
           waiting = false
           http.writeResponseHead(ResponseHead(100, Nil))
         // A server that is stopping answers, and keeps nothing: which is said with the last it answers.
@@ -683,13 +683,6 @@ object HttpServer:
     if bodiless then response.body.written(Success(()))
     else response.body.writeTo(http.bodySink(length, framed = chunked))
     keeping
-
-  /** Whether `body` is made as it is written, and so may yet read the request it answers. */
-  private def made(body: HttpBody^): Boolean = body match
-    case HttpBody.Source(_, _) | HttpBody.Streamed(_, _) => true
-    case HttpBody.Listened(inner, _)                     => made(inner)
-    case HttpBody.Trailed(inner, _)                      => made(inner)
-    case _                                               => false
 
   /** The length the head of `response` says its body has. A request of HEAD is answered with no body, and with the
     * length the body would have had: which is the handler's to say (`Content-Length`), there being no body to say it.

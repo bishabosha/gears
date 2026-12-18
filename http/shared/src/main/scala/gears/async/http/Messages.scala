@@ -3,8 +3,10 @@ package gears.async.http
 import gears.async.Async
 import gears.async.io.IpSocketAddress
 import gears.async.io.UnixAddress
+import gears.async.streams.ByteChunk
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
+import gears.async.streams.Pipe
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
@@ -208,90 +210,47 @@ private[http] object Lent:
   def apply(body: ByteSource^)(using s: Scope^, a: Async^): ByteSource^{s} =
     Scope.bracket(new Lent(body))(_.end())
 
-/** The body of a message that is to be written. */
-enum HttpBody:
-  case Empty
-
-  /** These bytes. */
-  case Bytes(bytes: Array[Byte])
-
-  /** What is read from `source`, to its end: of `size` bytes, if that is known. */
-  case Source(source: ByteSource^, size: Option[Long] = None)
-
-  /** What `stream` emits, to its end: of `size` bytes, if that is known. */
-  case Streamed(stream: Stream[Chunk[Byte]]^, size: Option[Long] = None)
-
-  /** `body`, with `after` told how writing it went, once it is written or has failed. */
-  case Listened(body: HttpBody^, after: Try[Unit] => Async^ ?=> Unit)
-
-  /** `body`, and after it the headers that `trailers` gives once `body` has been written: what is known only then, as
-    * how it went is, or a sum of it. They are sent where the message is one that can end with headers: over HTTP/2, and
-    * over HTTP/1.1 in chunks, which a body with trailers is always sent in. Elsewhere (HTTP/1.0) they are dropped.
-    */
-  case Trailed(body: HttpBody^, trailers: () => Seq[Header])
-
-  /** No body, but the connection itself, for another protocol to be spoken over it: the body of a response that agrees
-    * to a request to change protocol (101). Once the head of the response is written, `run` is given the connection,
-    * with whatever the client had sent after its request, and the connection is ended when it returns. Only HTTP/1.1
-    * has such a response.
-    */
-  case Upgrade(run: (Connection^, Async^) => Unit)
-
+/** The body of a message that is to be written: bytes, as a stream of them (`chunks`), and what is known of them before
+  * they are written. Each kind of body says what it is itself, so that what one is made of stays what it is of.
+  */
+sealed trait HttpBody:
   /** How many bytes it is of, where that is known before it is written. */
-  def length: Option[Long] = this match
-    case Empty             => Some(0L)
-    case Bytes(bytes)      => Some(bytes.length.toLong)
-    case Source(_, size)   => size
-    case Streamed(_, size) => size
-    case Listened(body, _) => body.length
-    case Trailed(_, _)     => None // which is what has it sent in chunks
-    case Upgrade(_)        => None
+  def length: Option[Long]
+
+  /** The bytes it is, as they are written. */
+  def chunks: Stream[Chunk[Byte]]^{this}
+
+  /** It with its bytes through `pipe`, told and trailed as it was. Bytes that are at hand are put through at once, and
+    * are at hand still; what is made as it is written is put through as it is made, and is of no length that is known.
+    */
+  def through[C^](pipe: Pipe[Chunk[Byte], Chunk[Byte], C])(using Async^): HttpBody^{this, C}
 
   /** The bytes it is, where they are at hand before it is written: `null` where it is made as it is written. */
-  private[http] def atHand: Chunk[Byte] | Null = this match
-    case Empty             => Chunk.empty
-    case Bytes(bytes)      => gears.async.streams.ByteChunk.wrap(bytes)
-    case Listened(body, _) => body.atHand
-    case Trailed(body, _)  => body.atHand
-    case _                 => null
+  private[http] def atHand: Chunk[Byte] | Null = null
+
+  /** Whether it is made as it is written, and so may yet read the request it answers. */
+  private[http] def made: Boolean = false
 
   /** Tells those that listen for it how the writing went. */
-  private[http] def written(result: Try[Unit])(using Async^): Unit = this match
-    case Listened(body, after) =>
-      body.written(result)
-      after(result)
-    case Trailed(body, _) => body.written(result)
-    case _                => ()
+  private[http] def written(result: Try[Unit])(using Async^): Unit = ()
+
+  /** What trails it, asked for once it has been written. */
+  private[http] def trailing: Seq[Header] = Nil
 
   /** Writes it to `sink`, and ends that. */
-  private[http] def writeTo(sink: Http1.Framed^)(using Async^): Unit =
-    // What is made as it is written is made ahead of its writing: what is made while one write is under way goes out
-    // together in the next, so that events a little at a time, and pieces smaller than the connection takes at once,
-    // are not a write each.
-    def chunks(made: Stream[Chunk[Byte]]^): Unit =
-      sink.writes(made.conflate(HttpBody.AtOnce, _.size)(_ ++ _)).foreachDrop
-    def write(body: HttpBody^): Unit = body match
-      case Empty               => ()
-      case Bytes(bytes)        => sink.write(gears.async.streams.ByteChunk.wrap(bytes))
-      case Source(source, _)   => chunks(source.reads)
-      case Streamed(stream, _) => chunks(stream)
-      case Listened(body, _)   => write(body)
-      case Trailed(body, _)    => write(body)
-      case Upgrade(_)          => throw new IllegalStateException("A change of protocol is not a body to be written")
-    // What trails it, asked for once it has been written.
-    def trailing(body: HttpBody^): Seq[Header] = body match
-      case Trailed(body, trailers) => trailing(body) ++ trailers()
-      case Listened(body, _)       => trailing(body)
-      case _                       => Nil
+  private[http] final def writeTo(sink: Http1.Framed^)(using Async^): Unit =
     try
       // What is at hand is written with its end, as one: and with the head before it, where that was held for it.
       val whole = atHand
-      if whole != null then sink.endWith(whole, trailing(this))
+      if whole != null then sink.endWith(whole, trailing)
       else
-        write(this)
-        sink.end(trailing(this))
+        // What is made as it is written is made ahead of its writing: what is made while one write is under way goes
+        // out together in the next, so that events a little at a time, and pieces smaller than the connection takes
+        // at once, are not a write each.
+        sink.writes(chunks.conflate(HttpBody.AtOnce, _.size)(_ ++ _)).foreachDrop
+        sink.end(trailing)
     catch
-      case e: Throwable =>
+      case e: Exception =>
         written(scala.util.Failure(e))
         throw e
     written(scala.util.Success(()))
@@ -299,6 +258,80 @@ enum HttpBody:
 object HttpBody:
   /** How much of a body that is made as it is written may wait to be written at once. */
   private[http] inline val AtOnce = 64 * 1024
+
+  // What `pipe` makes of bytes that are at hand, at hand.
+  private def at[C^](bytes: Chunk[Byte], pipe: Pipe[Chunk[Byte], Chunk[Byte], C])(using Async^): HttpBody =
+    var whole = Chunk.empty[Byte]
+    pipe(Stream(bytes)).foreach(made => whole = whole ++ made)
+    Bytes(whole.toArray)
+
+  case object Empty extends HttpBody:
+    def length: Option[Long] = Some(0L)
+    def chunks: Stream[Chunk[Byte]] = Stream()
+    def through[C^](pipe: Pipe[Chunk[Byte], Chunk[Byte], C])(using Async^): HttpBody^{C} = at(Chunk.empty, pipe)
+    override private[http] def atHand: Chunk[Byte] | Null = Chunk.empty
+
+  /** These bytes. */
+  final case class Bytes(bytes: Array[Byte]) extends HttpBody:
+    def length: Option[Long] = Some(bytes.length.toLong)
+    def chunks: Stream[Chunk[Byte]] = Stream(ByteChunk.wrap(bytes))
+    def through[C^](pipe: Pipe[Chunk[Byte], Chunk[Byte], C])(using Async^): HttpBody^{C} =
+      at(ByteChunk.wrap(bytes), pipe)
+    override private[http] def atHand: Chunk[Byte] | Null = ByteChunk.wrap(bytes)
+
+  /** What is read from `source`, to its end: of `size` bytes, if that is known. */
+  final case class Source(source: ByteSource^, size: Option[Long] = None) extends HttpBody:
+    def length: Option[Long] = size
+    def chunks: Stream[Chunk[Byte]]^{this} = source.reads
+    def through[C^](pipe: Pipe[Chunk[Byte], Chunk[Byte], C])(using Async^): HttpBody^{this, C} =
+      Streamed(pipe(chunks))
+    override private[http] def made: Boolean = true
+
+  /** What `stream` emits, to its end: of `size` bytes, if that is known. */
+  final case class Streamed(stream: Stream[Chunk[Byte]]^, size: Option[Long] = None) extends HttpBody:
+    def length: Option[Long] = size
+    def chunks: Stream[Chunk[Byte]]^{this} = stream
+    def through[C^](pipe: Pipe[Chunk[Byte], Chunk[Byte], C])(using Async^): HttpBody^{this, C} =
+      Streamed(pipe(stream))
+    override private[http] def made: Boolean = true
+
+  /** `body`, with `after` told how writing it went, once it is written or has failed. */
+  final case class Listened(body: HttpBody^, after: Try[Unit] => Async^ ?=> Unit) extends HttpBody:
+    def length: Option[Long] = body.length
+    def chunks: Stream[Chunk[Byte]]^{this} = body.chunks
+    def through[C^](pipe: Pipe[Chunk[Byte], Chunk[Byte], C])(using Async^): HttpBody^{this, C} =
+      Listened(body.through(pipe), after)
+    override private[http] def atHand: Chunk[Byte] | Null = body.atHand
+    override private[http] def made: Boolean = body.made
+    override private[http] def written(result: Try[Unit])(using Async^): Unit =
+      body.written(result)
+      after(result)
+    override private[http] def trailing: Seq[Header] = body.trailing
+
+  /** `body`, and after it the headers that `trailers` gives once `body` has been written: what is known only then, as
+    * how it went is, or a sum of it. They are sent where the message is one that can end with headers: over HTTP/2, and
+    * over HTTP/1.1 in chunks, which a body with trailers is always sent in. Elsewhere (HTTP/1.0) they are dropped.
+    */
+  final case class Trailed(body: HttpBody^, trailers: () => Seq[Header]) extends HttpBody:
+    def length: Option[Long] = None // which is what has it sent in chunks
+    def chunks: Stream[Chunk[Byte]]^{this} = body.chunks
+    def through[C^](pipe: Pipe[Chunk[Byte], Chunk[Byte], C])(using Async^): HttpBody^{this, C} =
+      Trailed(body.through(pipe), trailers)
+    override private[http] def atHand: Chunk[Byte] | Null = body.atHand
+    override private[http] def made: Boolean = body.made
+    override private[http] def written(result: Try[Unit])(using Async^): Unit = body.written(result)
+    override private[http] def trailing: Seq[Header] = body.trailing ++ trailers()
+
+  /** No body, but the connection itself, for another protocol to be spoken over it: the body of a response that agrees
+    * to a request to change protocol (101). Once the head of the response is written, `run` is given the connection,
+    * with whatever the client had sent after its request, and the connection is ended when it returns. Only HTTP/1.1
+    * has such a response.
+    */
+  final case class Upgrade(run: (Connection^, Async^) => Unit) extends HttpBody:
+    def length: Option[Long] = None
+    def chunks: Stream[Chunk[Byte]]^{this} = Stream.eval[Chunk[Byte]]:
+      throw new IllegalStateException("A change of protocol is not a body to be written")
+    def through[C^](pipe: Pipe[Chunk[Byte], Chunk[Byte], C])(using Async^): HttpBody^{this, C} = this
 
   /** A body that is `text`, as UTF-8. */
   def text(text: String): HttpBody = Bytes(text.getBytes("UTF-8"))
