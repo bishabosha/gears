@@ -67,8 +67,9 @@ final class ByteReader(source: ByteSource^, already: Chunk[Byte] = Chunk.empty) 
     * end.
     */
   def readOrNull(most: Long)(using Async^): Chunk[Byte] | Null =
-    if held.isEmpty && !fill() then null
-    else if most >= held.size then
+    // A read that gave no bytes is not the end, and is nothing to give.
+    while held.isEmpty do if !fill() then return null
+    if most >= held.size then
       val all = held
       held = Chunk.empty
       all

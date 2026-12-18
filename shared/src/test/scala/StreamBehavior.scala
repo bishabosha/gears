@@ -919,4 +919,44 @@ class StreamBehavior extends munit.FunSuite {
       }.getOrElse(fail("a group was held back"))
       assertEquals(out.sorted, List(0, 1, 10, 11, 12))
   }
+
+  test("conflate joins what upstream emits while downstream is busy, in order, and no more than it is given room for") {
+    Async.fromSync:
+      val out = of((1 to 60)*)
+        .map(_.toString)
+        .conflate(40, _.length.toLong)(_ + "," + _)
+        .evalMap { joined => sleep(5); joined }
+        .runToList
+      // All of them, in the order they were emitted, in fewer elements than they were emitted in.
+      assertEquals(out.mkString(",").split(',').map(_.toInt).toList, (1 to 60).toList)
+      assert(out.size < 60, s"nothing was joined: $out")
+      // What waited weighed its digits, which were forty at most.
+      assert(out.forall(_.count(_ != ',') <= 40), s"more waited than there was room for: $out")
+      // One that alone weighs more than there is room for is emitted alone.
+      val heavy = of("a" * 100, "b" * 100).conflate(40, _.length.toLong)(_ + _).evalMap { x => sleep(5); x }.runToList
+      assertEquals(heavy, List("a" * 100, "b" * 100))
+      assertEquals(Stream.empty.conflate[Int](10, _ => 1L)(_ + _).runToList, Nil)
+  }
+
+  test("conflate fails as upstream fails, after what it had emitted, and stops upstream when downstream is done") {
+    Async.fromSync:
+      val failing = Stream.withEmitter[Int] { emit => emit(1); emit(2); throw new IllegalStateException("upstream") }
+      var seen = 0
+      val e = intercept[IllegalStateException]:
+        failing.conflate(10, _ => 1L)(_ + _).foreach(n => seen += n)
+      assertEquals(e.getMessage, "upstream")
+      assertEquals(seen, 3)
+      // Downstream wants no more, or fails: upstream, which would never end, is stopped.
+      val emitted = AtomicInteger(0)
+      val endless = Stream.withEmitter[Int] { emit => while true do { emitted.incrementAndGet(); emit(1) } }
+      val two = withTimeoutOption(5.seconds)(endless.conflate(4, _ => 1L)(_ + _).take(2).runToList)
+      assertEquals(two.map(_.size), Some(2))
+      val own = intercept[IllegalStateException]:
+        withTimeoutOption(5.seconds):
+          endless.conflate(4, _ => 1L)(_ + _).foreach(_ => throw new IllegalStateException("downstream"))
+      assertEquals(own.getMessage, "downstream")
+      val after = emitted.get()
+      sleep(50)
+      assertEquals(emitted.get(), after) // stopped with it
+  }
 }

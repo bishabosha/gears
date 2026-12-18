@@ -273,6 +273,11 @@ enum HttpBody:
         while bytes != null do
           sink.write(bytes)
           bytes = source.readOrNull()
+      // Of no length that is known, as what is made as things happen is, a little at a time: it is made ahead of its
+      // writing, and what is made while one write is under way goes out together in the next. What says its length
+      // is written as it is made, a piece to a write, which is quicker for pieces that are large.
+      case Streamed(stream, None) =>
+        stream.conflate(HttpBody.AtOnce, _.size)(_ ++ _).evalSink(sink.write).foreachDrop
       case Streamed(stream, _) => stream.evalSink(sink.write).foreachDrop
       case Listened(body, _)   => write(body)
       case Trailed(body, _)    => write(body)
@@ -296,5 +301,8 @@ enum HttpBody:
     written(scala.util.Success(()))
 
 object HttpBody:
+  /** How much of a body that is made as it is written may wait to be written at once. */
+  private[http] inline val AtOnce = 64 * 1024
+
   /** A body that is `text`, as UTF-8. */
   def text(text: String): HttpBody = Bytes(text.getBytes("UTF-8"))

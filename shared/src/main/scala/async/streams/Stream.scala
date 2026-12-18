@@ -366,6 +366,35 @@ sealed trait Stream[+A]:
     }
   }
 
+  /** This stream, run ahead of downstream, in a future of its own: what it emits while downstream is busy with an
+    * element waits, joined into one element with `join`, and is downstream's next. So a downstream that is slower than
+    * the stream is given fewer, larger elements, and one that keeps up is given them as they are: bytes written to a
+    * connection go out a write to as many chunks as were made meanwhile.
+    * {{{
+    * chunks.conflate(64 * 1024, _.size)(_ ++ _)
+    * }}}
+    * What waits weighs `most` at most, by `weigh`, unless one element alone weighs more: upstream waits while what it
+    * has to emit would not fit. If either side fails the stream fails, and the other is stopped.
+    */
+  def conflate[B >: A](most: Long, weigh: B => Long)(join: (B, B) => B): Stream[B]^{this, weigh, join} =
+    new Stream[B] {
+      protected def run(downstream: Sink[B]^)(using Async^): Unit = Async.group { spawn ?=>
+        val waiting = new Stream.Conflated[B](most, weigh, join)
+        Future {
+          try
+            Stream.this.run(Sink.emitter(x => waiting.put(x)))
+            waiting.end(null)
+          catch
+            case e: CancellationException => throw e // stopped, as downstream ended
+            case e: Throwable             => waiting.end(e)
+        }
+        var next = waiting.take()
+        while next != Stream.End do
+          downstream(next.asInstanceOf[B])
+          next = waiting.take()
+      }
+    }
+
   /** This stream, given `limit` from when it is run to end in: if it has not, it is stopped there, what was acquired
     * for it is released, and the stream fails with a `TimeoutException`. The time is the whole run's, downstream's
     * taking of the elements with it.
@@ -534,6 +563,79 @@ object Stream:
           ended(Group.this)
           channel.close()
     }
+
+  /** What `conflate`'s upstream has emitted and its downstream has not yet taken, joined: one putter's and one taker's.
+    */
+  private final class Conflated[B](most: Long, weigh: B => Long, join: (B, B) => B):
+    private var held: Any = End // what waits, or `End` where nothing does
+    private var weight = 0L
+    private var ended = false
+    private var failure: Throwable | Null = null
+    // Whoever waits for the other side, to be told when it has moved: the taker for something, or the putter for room.
+    private var parked: Future.Promise[Unit] | Null = null
+
+    private def wake(): Future.Promise[Unit] | Null =
+      val was = parked
+      parked = null
+      was
+
+    private def park(): Future.Promise[Unit] =
+      val promise = Future.Promise[Unit]()
+      parked = promise
+      promise
+
+    def put(x: B)(using Async^): Unit =
+      val added = weigh(x)
+      var placed = false
+      while !placed do
+        var woken: Future.Promise[Unit] | Null = null
+        var wait: Future.Promise[Unit] | Null = null
+        synchronized {
+          if held == End then
+            held = x
+            weight = added
+            placed = true
+            woken = wake()
+          else if weight + added <= most then
+            held = join(held.asInstanceOf[B], x)
+            weight += added
+            placed = true
+          else wait = park()
+        }
+        if woken != null then woken.complete(Done)
+        if wait != null then wait.asFuture.awaitResult: Unit
+
+    def end(failed: Throwable | Null): Unit =
+      val woken = synchronized {
+        ended = true
+        failure = failed
+        wake()
+      }
+      if woken != null then woken.complete(Done)
+
+    /** What waited, or `End` once upstream has ended and nothing does: fails as upstream failed, after what it emitted
+      * before that.
+      */
+    def take()(using Async^): Any =
+      var taken: Any = End
+      var over = false
+      while (taken == End) && !over do
+        var woken: Future.Promise[Unit] | Null = null
+        var wait: Future.Promise[Unit] | Null = null
+        synchronized {
+          if held != End then
+            taken = held
+            held = End
+            weight = 0L
+            woken = wake()
+          else if ended then
+            if failure != null then throw failure.nn
+            over = true
+          else wait = park()
+        }
+        if woken != null then woken.complete(Done)
+        if wait != null then wait.asFuture.awaitResult: Unit
+      taken
 
   private final class Racer:
     @volatile var future: Future[Unit] | Null = null

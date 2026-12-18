@@ -1,5 +1,9 @@
+import gears.async.Async
+import gears.async.default.given
 import gears.async.streams.Binary
 import gears.async.streams.ByteChunk
+import gears.async.streams.ByteReader
+import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
 import gears.async.streams.Text
 
@@ -141,5 +145,46 @@ class ChunkBehavior extends munit.FunSuite {
     assertEquals(ints.toArray.toList, List.range(0, 1000))
     assertEquals(ints.map(_ + 1)(999), 1000)
     assertEquals(words.toArray.toList, List.range(0, 1000).map(_.toString))
+  }
+
+  test("indexOf finds an element from where it is told to look, within a piece or past several") {
+    val joined =
+      ByteChunk.wrap("ab,cd".getBytes) ++ ByteChunk.wrap(",".getBytes) ++ ByteChunk.wrap("ef,".getBytes).drop(1)
+    val comma: Byte = ','
+    assertEquals(joined.indexOf(comma), 2)
+    assertEquals(joined.indexOf(comma, 2), 2)
+    assertEquals(joined.indexOf(comma, 3), 5)
+    assertEquals(joined.indexOf(comma, 6), 7)
+    assertEquals(joined.indexOf(comma, 8), -1)
+    assertEquals(joined.indexOf(comma, -3), 2)
+    assertEquals(joined.indexOf('z'.toByte), -1)
+    assertEquals(joined.drop(3).indexOf(comma), 2) // of a cut, counted from where it begins
+    assertEquals(Chunk.empty[Byte].indexOf(comma), -1)
+    assertEquals(Chunk("a", "b", "a").indexOf("a", 1), 2)
+  }
+
+  test("a ByteReader gives what a source reads by the count, however the source cut it") {
+    Async.fromSync:
+      val pieces = Iterator("ab", "c", "", "defgh", "ij").map(text => ByteChunk.wrap(text.getBytes))
+      val source = new ByteSource:
+        def readOrNull()(using Async): Chunk[Byte] | Null = if pieces.hasNext then pieces.next() else null
+      val reader = ByteReader(source, ByteChunk.wrap("0".getBytes))
+      def text(bytes: Chunk[Byte] | Null): String = if bytes == null then "end" else new String(bytes.toArray)
+      assertEquals(reader.available, 1)
+      assert(reader.need(4))
+      assertEquals(reader(3).toChar, 'c')
+      assertEquals(text(reader.take(2)), "0a")
+      assertEquals(reader.indexOf('c'.toByte), 1)
+      reader.skip(2)
+      assertEquals(reader.available, 0)
+      // As a source, it gives what it holds and then what its source gives, no more than it is asked for.
+      assertEquals(text(reader.readOrNull(2)), "de")
+      assertEquals(text(reader.readOrNull()), "fgh")
+      assert(!reader.need(3))
+      assertEquals(reader.available, 2)
+      assert(reader.atEnd)
+      assertEquals(reader.received, 11L)
+      assertEquals(text(reader.readOrNull()), "ij")
+      assertEquals(text(reader.readOrNull()), "end")
   }
 }
