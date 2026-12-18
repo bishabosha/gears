@@ -251,7 +251,7 @@ final class WebSocket private[http] (
     next.asInstanceOf[WebSocketMessage | Null]
 
   // The pieces of the message being put together, and its kind: the reader's.
-  private var pieces: java.io.ByteArrayOutputStream | Null = null
+  private var pieces: Chunk[Byte] | Null = null
   private var kind = 0
 
   /** As `receive`, but for the pings and pongs, which are given as they come, between messages or within one: for
@@ -271,14 +271,14 @@ final class WebSocket private[http] (
           else kind = opcode
           if last && pieces == null then message = whole(kind, payload)
           else
-            val so = if pieces == null then new java.io.ByteArrayOutputStream else pieces.nn
+            val so = if pieces == null then Chunk.empty[Byte] else pieces.nn
             if so.size.toLong + payload.length > maxMessage then
               refuse(1009, s"A message of more than $maxMessage bytes")
-            so.write(payload)
-            pieces = so
+            pieces = so ++ ByteChunk.wrap(payload)
             if last then
+              val all = pieces.nn
               pieces = null
-              message = whole(kind, so.toByteArray)
+              message = whole(kind, all.toArray)
         case Ping =>
           if answerPings then write(Pong, payload)
           message = WebSocketControl.Ping(payload)

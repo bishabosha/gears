@@ -353,10 +353,7 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Ch
   def bodySink(length: Option[Long], framed: Boolean = true): Framed^{this} = new BodySink(length, framed)
 
   private def copy(source: ByteSource^, sink: Framed^)(using Async^): Unit =
-    var bytes = source.readOrNull()
-    while bytes != null do
-      sink.write(bytes)
-      bytes = source.readOrNull()
+    sink.writes(source.reads).foreachDrop
     sink.end()
 
   /** Writes a body of the `length` its head said, from `source` to its end: fails if that is not `length` bytes. */
@@ -413,13 +410,11 @@ object Http1:
 
   /** All of `source`, to its end, as one array: fails with an `HttpException` if that is more than `most` bytes. */
   def all(source: ByteSource^, most: Long = Long.MaxValue)(using Async^): Array[Byte] =
-    val out = new java.io.ByteArrayOutputStream
-    var bytes = source.readOrNull()
-    while bytes != null do
-      if out.size.toLong + bytes.size > most then throw new HttpException(s"A body of more than $most bytes", 413)
-      out.write(bytes.toArray)
-      bytes = source.readOrNull()
-    out.toByteArray
+    var whole = Chunk.empty[Byte]
+    for bytes <- source.reads do
+      if whole.size.toLong + bytes.size > most then throw new HttpException(s"A body of more than $most bytes", 413)
+      whole = whole ++ bytes
+    whole.toArray
 
   /** The value of the first header `name`, whatever its case. */
   def header(headers: Seq[Header], name: String): Option[String] =

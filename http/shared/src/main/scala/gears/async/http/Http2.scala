@@ -174,13 +174,15 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
             true
         }
         if waits then
-          try waiter.woken.asFuture.awaitResult: Unit
-          catch
-            case e: Throwable =>
-              // Woken, perhaps, to read, and not going to: another is.
+          var woken = false
+          try
+            waiter.woken.asFuture.awaitResult: Unit
+            woken = true
+          finally
+            if !woken then
+              // Stopped as it waited: woken, perhaps, to read, and not going to, so that another is.
               synchronized(waiters.remove(waiter))
               told()
-              throw e
 
   private def dead: Boolean = failure != null || finished
 
