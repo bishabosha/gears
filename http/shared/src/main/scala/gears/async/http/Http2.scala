@@ -94,7 +94,8 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
   private val writing = Semaphore(1) // one frame at a time, whoever writes it
   private val opening = Semaphore(1) // a client's: one stream at a time is begun
   private val reading = AtomicBoolean(false) // someone is reading frames
-  @volatile private var changed = Future.Promise[Unit]() // completed after each frame, and replaced
+  // Those who wait for something that another's read is to bring, in the order they began to: under the lock.
+  private val waiters = java.util.LinkedHashSet[Waiter]()
 
   /** A stream, as this end keeps track of it. */
   private final class Flow(val id: Int, var sendWindow: Long):
@@ -119,29 +120,67 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
 
   // ---- Waiting, and reading
 
+  /** One who waits until `ready`, which is looked at under the lock, by whoever changed something. */
+  private final class Waiter(val ready: () ->{Http2.this} Boolean):
+    val woken = Future.Promise[Unit]()
+
+  /** Something changed: those who waited for it are woken, and only those. Where nobody is reading the connection, the
+    * first of the others is woken too, to read it: they wait on what only a read can bring.
+    */
   private def told(): Unit =
-    val was = synchronized {
-      val was = changed
-      changed = Future.Promise[Unit]()
-      was
+    var first: Waiter | Null = null
+    var others: List[Waiter] | Null = null
+    synchronized {
+      if !waiters.isEmpty then
+        val each = waiters.iterator()
+        while each.hasNext do
+          val waiter = each.next()
+          if waiter.ready() then
+            each.remove()
+            if first == null then first = waiter
+            else others = waiter :: (if others == null then Nil else others.nn)
+        if first == null && !reading.get() && !waiters.isEmpty then
+          val each = waiters.iterator()
+          first = each.next()
+          each.remove()
     }
-    was.complete(Success(()))
+    if first != null then first.nn.woken.complete(Success(()))
+    if others != null then others.nn.foreach(_.woken.complete(Success(())))
 
   /** Waits until `ready`, which is looked at under the lock, reading the connection meanwhile if nobody else is. */
-  private def await(ready: => Boolean)(using Async^): Unit =
+  private def await(ready: ->{this} Boolean)(using Async^): Unit =
     var done = false
     while !done do
-      val signal = changed
       if synchronized(ready) then done = true
       else if reading.compareAndSet(false, true) then
+        // The connection is this one's to read, a frame at a time, until what it waits for has come: those whom a
+        // frame was for are told after each, and whoever is to read on, once this one has what it wanted.
         try
-          if !synchronized(ready) then
+          while !synchronized(ready) do
             if client || pingEvery != null || stallWithin != null || limited then bound()
             step()
+            told()
+          done = true
         finally
           reading.set(false)
           told()
-      else signal.asFuture.awaitResult: Unit
+      else
+        val waiter = new Waiter(() => ready)
+        // Looked at again as it begins to wait: what changed since, and a reader that left since, are not missed.
+        val waits = synchronized {
+          if ready || !reading.get() then false
+          else
+            waiters.add(waiter)
+            true
+        }
+        if waits then
+          try waiter.woken.asFuture.awaitResult: Unit
+          catch
+            case e: Throwable =>
+              // Woken, perhaps, to read, and not going to: another is.
+              synchronized(waiters.remove(waiter))
+              told()
+              throw e
 
   private def dead: Boolean = failure != null || finished
 
