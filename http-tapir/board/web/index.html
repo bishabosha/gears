@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Board</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Board</h1>
+  <span id="connection" class="badge" title="How this page reached the server">…</span>
+  <span id="live" class="badge off" title="How the page is told what happens on the board">not watching</span>
+  <label class="via">told by
+    <select id="via">
+      <option value="socket">a web socket</option>
+      <option value="events">server-sent events</option>
+    </select>
+  </label>
+  <span id="people"></span>
+  <span class="grow"></span>
+  <form id="signin">
+    <input id="name" placeholder="your name" maxlength="24" autocomplete="off" required>
+    <button>Sign in</button>
+  </form>
+  <span id="signedin" hidden>
+    <b id="me"></b>
+    <button id="signout" type="button">Sign out</button>
+  </span>
+</header>
+<main>
+  <div id="board" title="Double-click to pin a note"></div>
+  <aside>
+    <h2>What happened</h2>
+    <ol id="log"></ol>
+    <p class="hint">Double-click the board to pin a note, and a note to change what it says. Drag notes about.
+      Drop a file on a note to pin it there (sent as a stream), or use its paperclip (sent as a form).
+      Open this page twice to see it all happen in both.</p>
+    <p class="hint"><a href="api/export">The board as lines of JSON</a> · <a href="api/info">The server</a></p>
+  </aside>
+</main>
+<div id="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

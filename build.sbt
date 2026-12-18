@@ -629,3 +629,55 @@ lazy val streamsReactive =
       testFrameworks += MUnitFramework
     )
     .dependsOn(root.jvm)
+
+// A board of notes that those who look at it share (`http-tapir/board`): tapir's endpoints served by `TapirServer`,
+// asked by sttp's client over `GearsBackend`, and by a page of the server's own in a browser. One program, a server
+// or a client of one: `httpBoardJVM/run serve`, `httpBoardNative/run serve`, and for Node.js `httpBoardJS/fastLinkJS`
+// and `node <linked>/main.js serve`. See `http-tapir/board/README.md`.
+lazy val boardPage = Def.task {
+  // The page the board gives a browser (`http-tapir/board/web`), as text in the program: so that the server is one
+  // program on every platform, with nothing beside it to be found when it runs.
+  val web = (ThisBuild / baseDirectory).value / "http-tapir" / "board" / "web"
+  def literal(text: String): String =
+    text
+      .grouped(4000) // a constant of the JVM's holds 65535 bytes at the most
+      .map(_.flatMap {
+        case '"'                     => "\\\""
+        case '\\'                    => "\\\\"
+        case '\n'                    => "\\n"
+        case c if c < ' ' || c > '~' => f"\\u${c.toInt}%04x"
+        case c                       => c.toString
+      })
+      .map(part => s"\"$part\"")
+      .mkString("Seq(", ",\n      ", ").mkString")
+  val files = Seq("html" -> "index.html", "script" -> "app.js", "style" -> "style.css")
+  val members = files.map((name, file) => s"  val $name: String =\n    ${literal(IO.read(web / file))}")
+  val out = (Compile / sourceManaged).value / "gears" / "async" / "http" / "board" / "Page.scala"
+  IO.write(
+    out,
+    s"package gears.async.http.board\n\n/** Made by the build of `http-tapir/board/web`. */\nobject Page:\n${members.mkString("\n")}\n"
+  )
+  Seq(out)
+}
+
+lazy val httpBoard =
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+    .crossType(CrossType.Full)
+    .in(file("http-tapir/board"))
+    .settings(
+      publish / skip := true,
+      Compile / mainClass := Some("gears.async.http.board.BoardMain"),
+      libraryDependencies ++= Seq(
+        "com.softwaremill.sttp.tapir" %% "tapir-json-upickle" % "1.14.2",
+        "com.softwaremill.sttp.tapir" %% "tapir-sttp-client4" % "1.14.2",
+        munit % Test
+      ),
+      testFrameworks += MUnitFramework,
+      Compile / sourceGenerators += boardPage.taskValue
+    )
+    .jsSettings(jsWasmSettings)
+    .jsSettings(jsFixedStacks)
+    .jsSettings(scalaJSUseMainModuleInitializer := true, Test / parallelExecution := false)
+    .jvmSettings(scalacOptions += "-release:21", Compile / run / fork := true, Test / fork := true)
+    .nativeSettings(scalacOptions += "-release:21", tlsNativeLinking)
+    .dependsOn(http % "compile->compile;test->test", httpTapir, httpSttp, ioPoller, ioTestkit)
