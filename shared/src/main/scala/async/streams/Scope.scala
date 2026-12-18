@@ -19,14 +19,14 @@ import caps.unsafe.unsafeAssumePure
   * }}}
   * Under capture checking a resource is typed `A^{s}` for its scope `s`, and cannot escape it.
   */
-final class Scope private[streams] ():
-  private[streams] val releases = Releases()
+final class Scope[C^] private[streams] ():
+  private[streams] val releases = Releases[{C, this}]()
 
 object Scope:
 
   /** Runs `body` in a new scope, released when `body` completes or throws. */
-  def apply[R](body: Scope^ ?=> R)(using async: Async^): R =
-    val scope = new Scope()
+  def apply[R, C^](body: Scope[C]^ ?->{C} R)(using async: Async^): R =
+    val scope = new Scope[C]()
     val result =
       try body(using scope)
       catch
@@ -40,7 +40,7 @@ object Scope:
   /** Runs `body` in an inner scope and transfers its resources to the outer scope on success. If `body` throws, the
     * inner scope is released immediately. For acquiring several resources atomically.
     */
-  def extend[A, C^](body: (inner: Scope^) ?=> A^{inner, C})(using outer: Scope^, async: Async^): A^{outer, C} =
+  def extend[A, C^](body: (inner: Scope[C]^) ?-> A^{inner, C})(using outer: Scope[C]^, async: Async^): A^{outer, C} =
     val own = new Scope()
     // Unchecked: `inner` is widened to `outer`, which now owns its releases.
     val value: A^{C} =
@@ -56,9 +56,15 @@ object Scope:
   /** Acquires a resource with `make` and registers `close` as its release. The only way to register a release: the
     * result is typed `A^{s}`, so the scope cannot be dropped from the type of whatever is built on it.
     */
-  def bracket[A](using s: Scope^)(make: => A^)(close: (a: Async^) ?=> A^{s} ->{a} Unit)(using a: Async^): A^{s} =
-    val made: A = unsafeAssumePure(make) // unchecked: owned by `s`
-    val closeWith: (Async^, A) => Unit = (releasing, value) => close(using releasing)(value)
-    val closing = unsafeAssumePure(closeWith) // unchecked: held until `s` is released
+  def bracket[A, C^](using s: Scope[C]^)(make: => A^)(close: A^{s} ->{s, C} Async^ ?=> Unit)(using a: Async^): A^{s} =
+    val made: A = make // unchecked: owned by `s`
+    val closeWith: (Async^, A) => Unit = (releasing, value) => close(value)(using releasing)
+    val closing = closeWith // unchecked: held until `s` is released
     s.releases.add(() => (releasing: Async^) ?=> closing(releasing, made))
     made
+
+  def defer[C^](using s: Scope[C]^)(close: Async^ ?->{s, C} Unit)(using a: Async^): Unit =
+    // val made: A = unsafeAssumePure(make) // unchecked: owned by `s`
+    val closeWith: (Async^) => Unit = (releasing) => close(using releasing)
+    val closing = closeWith // unchecked: held until `s` is released
+    s.releases.add(() => (releasing: Async^) ?=> closing(releasing))

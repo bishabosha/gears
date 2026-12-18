@@ -8,13 +8,13 @@ import language.experimental.captureChecking
 /** What a `Scope` holds: the releases of what was opened in it. What is added is pure: whoever adds something that
   * captures has said, itself, that it is trusted to be kept until it is released (`Scope.bracket`).
   */
-private[streams] final class Releases:
+private[streams] final class Releases[C^]:
   // The last added first. Under its own lock.
-  private var releases: List[() -> (a: Async^) ?-> Unit] = Nil
+  private var releases: List[() ->{C} (a: Async^) ?->{C} Unit] = Nil
   private var closed = false
 
   /** Has `release` performed when this is released, before what was added earlier. */
-  private[streams] def add(release: () -> (a: Async^) ?-> Unit): Unit = synchronized {
+  private[streams] def add(release: () ->{C} (a: Async^) ?->{C} Unit): Unit = synchronized {
     if closed then throw IllegalStateException("Opened in a scope that has ended: there is nothing to close it")
     releases = release :: releases
   }

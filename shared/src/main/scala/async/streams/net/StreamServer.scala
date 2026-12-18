@@ -130,7 +130,11 @@ object StreamServer:
     val acceptAll = io.ops.acceptAll(l, accepted, max = 64)
     // What was accepted and never taken waits here, and is closed with the server, before its listener is: the queue
     // is the scope's, and so the server made of it is.
-    val waiting = Scope.bracket(java.util.ArrayDeque[io.ops.Connection]()) { waiting =>
+
+    val waiting: java.util.ArrayDeque[io.ops.Connection^{s}]^{s} =
+      java.util.ArrayDeque[io.ops.Connection^{s}]()
+
+    Scope.defer {
       var conn = waiting.poll()
       while conn != null do
         try io.perform(io.ops.close(conn))
@@ -148,7 +152,7 @@ object StreamServer:
     var listening = true
     var listened: IpSocketAddress | UnixAddress | Null = null
 
-    def next()(using Async^): io.ops.Connection =
+    def next()(using Async^): io.ops.Connection^{s} =
       val mine = turn.acquire()
       try
         if !listening then throw new IOException("The server listens no more")
