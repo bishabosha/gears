@@ -251,16 +251,18 @@ trait WorkOffThread extends AbstractTimerHeapOp, TimeoutOnWake {
         interruptWork()
   }
 
-  /** As `performOffThread`, for a performer whose own thread may block, as a virtual thread may: the work is done here
-    * and now, with no thread to hand it to and none to be woken by. A cancel or the time limit still settles the op at
-    * once, but the performer, being the one at work, returns only once the work has. So an op that does not wait for
-    * its work (`waits`) is handed to the pool all the same, since here it could not leave it behind. `worker` fires the
-    * op's time limit.
+  /** Runs `work` on the calling thread, for a caller whose thread may block (a virtual thread). No other thread is
+    * involved, which makes this the cheapest way to run blocking work.
     *
-    * Work that is `interruptible` is handed to the pool too. An interrupt does not wake a virtual thread that waits in
-    * a call the JDK cannot unmount it from, a read of a file or a pipe among them: the thread sees the interrupt only
-    * once the call has returned by itself. A thread of the pool is a platform thread, which an interrupt does wake
-    * there, as blocking code that is written to be interrupted expects.
+    * Falls back to `performOffThread` in two cases:
+    *   - `waits == false`: the caller must return as soon as the operation is cancelled or times out, without waiting
+    *     for `work`. It cannot, when it is the thread running `work`.
+    *   - `interruptible`: a cancel or a timeout stops such work by interrupting its thread. A virtual thread blocked in
+    *     a call that pins it to its carrier, such as a read of a file or a pipe, does not see the interrupt until the
+    *     call returns by itself. The blocking pool's threads are platform threads, which the interrupt wakes at once.
+    *
+    * Otherwise a cancel or a timeout still settles the operation at once, but this method returns only when `work`
+    * does. `worker` fires the deadline, if there is one.
     */
   final def performOnCaller(worker: Worker & Source)(using async: Async): Unit =
     if !waits || interruptible then performOffThread(worker)
