@@ -2,7 +2,6 @@ package gears.async.http
 
 import gears.async.Async
 import gears.async.Future
-import gears.async.Semaphore
 import gears.async.io.Interface
 import gears.async.io.Io
 import gears.async.streams.Alarm
@@ -115,8 +114,9 @@ object HttpServer:
   /** The requests of one connection that are being answered at once: which of them is the newest, and how many. */
   private final class Pipeline(shutdown: Shutdown):
     private var newest: Turn | Null = null
-    var flying = 0 // guarded by this, as is the next
+    var flying = 0 // guarded by this, as are the next
     var reading = false // the head of the next request is being waited for
+    var over = false // no more requests are read
 
     /** Takes `turn` as the newest, unless the server is stopping, which then takes no more. */
     def take(turn: Turn): Boolean = synchronized {
@@ -134,7 +134,7 @@ object HttpServer:
     * it, known once that is written; `read` is completed when its body has been read to its end, and `done` when it is
     * written, with whether the connection goes on.
     */
-  private final class Turn(val before: Future[Boolean], val of: Pipeline):
+  private final class Turn(val head: RequestHead, val before: Future[Boolean], val of: Pipeline):
     val read = Future.Promise[Unit]()
     val done = Future.Promise[Boolean]()
 
@@ -365,8 +365,8 @@ object HttpServer:
       .foreachDrop
     connection.endOfOutput()
 
-  /** Serves the requests of a connection as many at once as the server is told (`Settings.pipelining`): this reads
-    * them, each as far as its body's end before the next, and each is answered by a future of its own, which writes its
+  /** Serves the requests of a connection as many at once as the server is told (`Settings.pipelining`): a stream of
+    * them as they are read, each as far as its body's end before the next, answered that many at once, each writing its
     * answer when the one before it has been written.
     */
   private def pipelined[C^](
@@ -384,21 +384,25 @@ object HttpServer:
     // answered, which is how the client's going is seen, and is answered when that one has been.
     val serial = settings.pipelining == 1
     val most = if serial then 2 else settings.pipelining
-    val permits = Semaphore(most)
     // Asked for when no more requests are to be read: the server is stopping, or an answer ended the connection.
     val stop = Shutdown()
+    // Asked for when the client has ended the connection with requests still being answered: they are given up.
+    val gone = Shutdown()
+    // Asked for when no more requests are read and none is being answered: the client's going is looked for no more.
+    val quiet = Shutdown()
     val failure = AtomicReference[Throwable | Null](null)
-    val flights = ConcurrentHashMap[Turn, Future[Unit]]()
-    var gone = false
-    Async.group:
-      Future:
-        shutdown.join()
-        stop.request()
+
+    def refuse(unread: HttpException)(using Async^): Unit =
+      val response = HttpResponse(unread.status, Nil, HttpBody.text(unread.getMessage))
+      try write(http, response, "GET", "HTTP/1.1", kept = false): Unit
+      catch case e: IOException => ()
+
+    // The requests, each with its turn among those being answered, as they are read.
+    val requests = Stream.withEmitter[Turn] { emit =>
       var previous: Future[Boolean] = Future.resolved(true)
       var newest: Turn | Null = null
       var reading = true
       while reading do
-        val permit = permits.acquire()
         // Waiting for a request with none being answered is where a server that is stopping leaves a connection.
         pipeline.synchronized {
           pipeline.reading = true
@@ -412,17 +416,14 @@ object HttpServer:
               // What could not be read is answered, after what came before it, and nothing more is read.
               refused = true
               if session != null then session.unlimited()
-              if previous.awaitResult.getOrElse(false) then
-                val response = HttpResponse(unread.status, Nil, HttpBody.text(unread.getMessage))
-                try write(http, response, "GET", "HTTP/1.1", kept = false): Unit
-                catch case e: IOException => ()
+              if previous.awaitResult.getOrElse(false) then refuse(unread)
               null
         val goesOn =
           if !serial || head == null then true
           else
             pipeline.synchronized { pipeline.reading = false }
             previous.awaitResult.getOrElse(false)
-        val turn = if head == null || !goesOn then null else new Turn(previous, pipeline)
+        val turn = if head == null || !goesOn then null else new Turn(head, previous, pipeline)
         val taken = pipeline.synchronized {
           pipeline.reading = false
           if turn != null && pipeline.take(turn) then
@@ -433,47 +434,16 @@ object HttpServer:
           else false
         }
         if !taken || head == null || turn == null then
-          permit.release()
           reading = false
           // The client ended the connection: what is being answered is given up, where the server is told to.
           if head == null && !refused && !stop.requested && http.connectionEnded && settings.stopWhenGone then
-            val flying = pipeline.synchronized(pipeline.flying)
-            if flying > 0 then
-              gone = true
-              flights.values().forEach(flight => flight.cancel())
+            if pipeline.synchronized(pipeline.flying) > 0 then gone.request()
         else
           // Answered alone: what may write before its answer, or take the connection for another protocol.
           val alone = head.header("Expect").nonEmpty || head.header("Upgrade").nonEmpty || head.method == "CONNECT"
           if alone then previous.awaitResult: Unit
-          val flight = Future {
-            var keep = false
-            try keep = answer(http, head, secure, handler, settings, shutdown, connection, info, turn)
-            catch
-              case e: CancellationException => throw e
-              case unread: HttpException    =>
-                // A request refused before it was answered, as one too long: said in its turn, and the last.
-                if turn.before.awaitResult.getOrElse(false) then
-                  val response = HttpResponse(unread.status, Nil, HttpBody.text(unread.getMessage))
-                  try write(http, response, "GET", "HTTP/1.1", kept = false): Unit
-                  catch case e: IOException => ()
-              case e: Throwable => failure.compareAndSet(null, e): Unit
-            finally
-              if !keep then stop.request()
-              pipeline.synchronized {
-                pipeline.flying -= 1
-                if pipeline.flying == 0 && pipeline.reading && session != null then
-                  session.idle = true
-                  // Nothing under way: the time a connection is kept for, or none of it if the server is stopping.
-                  if shutdown.requested then session.alarm.moveTo(System.nanoTime())
-                  else session.within(settings.idleTimeout)
-              }
-              flights.remove(turn)
-              turn.done.complete(Success(keep))
-              permit.release()
-          }
-          flights.put(turn, flight)
+          emit(turn) // which waits while as many as may be are being answered
           newest = turn
-          if flight.poll().isDefined then flights.remove(turn): Unit
           previous = turn.done.asFuture
           if !Http1.keptAlive(head.version, head.headers) then reading = false
           else
@@ -484,31 +454,58 @@ object HttpServer:
               turn.done.asFuture.poll() match
                 case Some(kept) => reading = kept.getOrElse(false)
                 case None       => ()
-      // All that are being answered are answered, or have been stopped, before the connection is ended.
-      val finishing = Future:
-        var held = 0
-        while held < most do
-          permits.acquire(): Unit
-          held += 1
       // Requests are read no more, as by a server that is stopping: the client's going is still looked for, once
-      // the body of the last request has been read, where the server is told to.
-      if settings.stopWhenGone && !gone && !http.connectionEnded then
+      // the body of the last request has been read, where the server is told to, for as long as one is answered.
+      if pipeline.synchronized {
+          pipeline.over = true
+          pipeline.flying == 0
+        }
+      then quiet.request()
+      if settings.stopWhenGone && !gone.requested && !http.connectionEnded then
         val body = newest
-        val watching = Future:
+        val left = quiet.interrupts:
           if body != null then Async.either(body.read.asFuture, body.done.asFuture).awaitResult: Unit
           try http.gone()
           catch case _: IOException => true
-        Async.either(finishing, watching).awaitResult match
-          case Right(Success(true)) =>
-            gone = true
-            flights.values().forEach(flight => flight.cancel())
-          case _ => ()
-        watching.cancel()
-        watching.awaitResult: Unit
-      finishing.await
+        if left.contains(true) then gone.request()
+    }
+
+    requests
+      // Each is answered beside the others, and given up where the client has gone.
+      .parEvalSink(most): turn =>
+        var keep = false
+        try
+          keep = gone
+            .interrupts(answer(http, turn.head, secure, handler, settings, shutdown, connection, info, turn))
+            .getOrElse(false)
+        catch
+          case e: CancellationException => throw e
+          case unread: HttpException    =>
+            // A request refused before it was answered, as one too long: said in its turn, and the last.
+            if turn.before.awaitResult.getOrElse(false) then refuse(unread)
+          case e: Throwable => failure.compareAndSet(null, e): Unit
+        finally
+          if !keep then stop.request()
+          if pipeline.synchronized {
+              pipeline.flying -= 1
+              if pipeline.flying == 0 && pipeline.reading && session != null then
+                session.idle = true
+                // Nothing under way: the time a connection is kept for, or none of it if the server is stopping.
+                if shutdown.requested then session.alarm.moveTo(System.nanoTime())
+                else session.within(settings.idleTimeout)
+              pipeline.flying == 0 && pipeline.over
+            }
+          then quiet.request()
+          turn.done.complete(Success(keep))
+      // A server that is stopping reads no more requests.
+      .concurrently(Stream.evalSink {
+        shutdown.join()
+        stop.request()
+      })
+      .foreachDrop
     val failed = failure.get()
     if failed != null then throw failed
-    if gone then connection.abandon() else connection.endOfOutput()
+    if gone.requested then connection.abandon() else connection.endOfOutput()
 
   /** Answers the request of `head`, which was just read: whether the connection is kept for another. With `turn`, it is
     * one of those of its connection that are answered at once, and is written when the one before it has been.
