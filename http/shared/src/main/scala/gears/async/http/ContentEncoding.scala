@@ -7,7 +7,6 @@ import gears.async.streams.Chunk
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 
-import java.io.ByteArrayOutputStream
 import scala.util.Try
 
 import language.experimental.captureChecking
@@ -45,51 +44,46 @@ object ContentEncoding:
     val name = named(coding)
     if name == null then unknown(coding)
     Stream.withEmitter[Chunk[Byte]] { emit =>
-      val coder = Zlib.compressor(gzip = name == Gzip)
+      val writer = new Compressed.Writer(gzip = name == Gzip)
       try
         for chunk <- bytes do
-          val out = coder(chunk.toArray)
-          if out.nonEmpty then emit(ByteChunk.wrap(out))
-        val last = coder.end()
-        if last.nonEmpty then emit(ByteChunk.wrap(last))
-      finally coder.close()
+          val out = writer.write(chunk)
+          if out.nonEmpty then emit(out)
+        emit(writer.end())
+      finally writer.close()
     }
 
   /** `bytes` compressed as `coding`, in one piece. */
   def encode(coding: String, bytes: Array[Byte])(using Async^): Array[Byte] =
     val name = named(coding)
     if name == null then unknown(coding)
-    val coder = Zlib.compressor(gzip = name == Gzip)
-    try
-      val out = new ByteArrayOutputStream
-      out.write(coder(bytes))
-      out.write(coder.end())
-      out.toByteArray
-    finally coder.close()
+    val writer = new Compressed.Writer(gzip = name == Gzip)
+    try (writer.write(ByteChunk.wrap(bytes)) ++ writer.end()).toArray
+    finally writer.close()
 
   /** What a source of compressed bytes is of, read as it is read. It holds memory of the platform's until it has been
     * read to its end, or is closed.
     */
   final class Decoded private[ContentEncoding] (source: ByteSource^) extends ByteSource:
-    private val coder = Zlib.decompressor()
+    private val reader = new Compressed.Reader
     private var ended = false
 
     def readOrNull()(using Async^): Chunk[Byte] | Null =
       var out: Chunk[Byte] | Null = null
       while out == null && !ended do
         val chunk = source.readOrNull()
-        val made =
-          if chunk == null then
-            ended = true
-            coder.end() // which fails, if what there was is cut short
-          else coder(chunk.toArray)
-        if made.nonEmpty then out = ByteChunk.wrap(made)
+        if chunk == null then
+          ended = true
+          reader.end() // which fails, if what there was is cut short
+        else
+          val made = reader.read(chunk)
+          if made.nonEmpty then out = made
       out
 
     /** Frees what it holds, wherever it was read to. */
     def close(): Unit =
       ended = true
-      coder.close()
+      reader.close()
 
   /** What `source` is of, which is compressed as `gzip` or `deflate`: it is told which by how the bytes begin. Bytes
     * that are not what they should be, or are cut short, fail the read that finds it, with an `IOException`.

@@ -384,6 +384,10 @@ lazy val http =
       testFrameworks += MUnitFramework
     )
     .jsSettings(jsWasmSettings)
+    // As tapir's server (`jsFixedStacks`): with stacks that grow, the HTTP/2 suite began to end with "RangeError:
+    // Maximum call stack size exceeded", nine frames deep, once bodies were written 64 KB at a time. Of fixed sizes,
+    // 12 MB passed 14 runs of 14 and 16 MB 8 of 8; 3, 4, 6 and 8 MB ended with "SuspendError" in a third or more.
+    .jsSettings(jsEnv := Def.uncached(nodeWith("--wasm-stack-switching-stack-size=12288")))
     .jsSettings(Test / parallelExecution := false) // one event loop runs every suite
     .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
     .nativeSettings(tlsNativeLinking)

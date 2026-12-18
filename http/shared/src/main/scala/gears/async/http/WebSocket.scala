@@ -75,7 +75,7 @@ final class WebSocket private[http] (
   // What compresses the messages sent, the writer's, and what reads those received, the reader's: made when first
   // needed, and anew for each message where the window is not kept from one to the next.
   private var deflater: Zlib.Coder | Null = null
-  private var inflater: Zlib.Coder | Null = null
+  private var inflater: Compressed.Windowed | Null = null
   private var squeezed = false // the message being received is compressed
 
   /** Whether its messages are compressed, as both ends agreed. */
@@ -150,10 +150,10 @@ final class WebSocket private[http] (
       coder.close()
       coder = null
     if coder == null then
-      coder = Zlib.rawCompressor(deflate.nn.bits)
+      coder = Zlib.deflater(deflate.nn.bits)
       deflater = coder
     val made = coder(payload)
-    java.util.Arrays.copyOf(made, math.max(0, made.length - 4))
+    made.take(math.max(0, made.size - 4)).toArray
 
   /** A message's `payload` as it was before it was compressed, which is `maxMessage` bytes at most. */
   private def unsqueeze(payload: Array[Byte])(using Async^): Array[Byte] =
@@ -162,9 +162,9 @@ final class WebSocket private[http] (
       coder.close()
       coder = null
     if coder == null then
-      coder = Zlib.rawDecompressor()
+      coder = new Compressed.Windowed
       inflater = coder
-    val out = new java.io.ByteArrayOutputStream
+    var out = Chunk.empty[Byte]
     // A slice at a time, so that what a little comes to is seen before much is made of it.
     val whole = java.util.Arrays.copyOf(payload, payload.length + 4)
     whole(payload.length + 2) = 0xff.toByte
@@ -173,12 +173,12 @@ final class WebSocket private[http] (
     while at < whole.length do
       val until = math.min(whole.length, at + Slice)
       val made =
-        try coder(java.util.Arrays.copyOfRange(whole, at, until))
+        try coder.read(java.util.Arrays.copyOfRange(whole, at, until))
         catch case e: IOException => refuse(1007, "A message that is not compressed as it says")
-      if out.size.toLong + made.length > maxMessage then refuse(1009, s"A message of more than $maxMessage bytes")
-      out.write(made)
+      if out.size.toLong + made.size > maxMessage then refuse(1009, s"A message of more than $maxMessage bytes")
+      out = out ++ made
       at = until
-    out.toByteArray
+    out.toArray
 
   // Under `writing`: why a frame was not written whole, if one was not.
   private var cut: Throwable | Null = null
