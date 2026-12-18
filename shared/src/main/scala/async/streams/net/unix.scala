@@ -19,21 +19,21 @@ object unix:
   /** A server listening on the socket file at `address`, as `tcp.bind` does on an IP address. The file is made by
     * listening, in place of a socket file already there, and removed when the scope ends.
     */
-  def bind(address: UnixAddress, connections: Int = 32, bufferSize: Int = 8192)(using
+  def bind(address: UnixAddress, connections: Int = 32, bufferSize: Int = 65536)(using
       io: Io[UnixStreams],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): StreamServer^{s} =
     StreamServer.listening(connections, bufferSize)(io.ops.listen(address, _))
 
   /** A client of servers at socket files, as `tcp.client` is of servers at IP addresses. */
-  def client(connections: Int = 32, bufferSize: Int = 8192)(using
+  def client(connections: Int = 32, bufferSize: Int = 65536)(using
       io: Io[UnixStreams],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): StreamClient[UnixAddress]^{s} =
     StreamClient.open(connections, bufferSize)(io.ops.connect(_, _))
 
   /** One connection to the server at `address`, of a client of its own, as `tcp.connect` is. */
-  def connect(address: UnixAddress, bufferSize: Int = 8192)(using
+  def connect(address: UnixAddress, bufferSize: Int = 65536)(using
       io: Io[UnixStreams],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): Connection^{s} = Scope.extend:

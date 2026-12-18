@@ -690,17 +690,28 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
         if failure != null then throw failure.nn
         if late && !(sendWindow > 0 && flow.sendWindow > 0) then
           throw new TimeoutException(s"The peer made no room for more of the stream within $stall")
-        val size =
-          math.min(math.min(left.size, peerFrame).toLong, math.min(sendWindow, flow.sendWindow)).toInt
+        val size = math.min(left.size.toLong, math.min(sendWindow, flow.sendWindow)).toInt
         sendWindow -= size
         flow.sendWindow -= size
         size
       }
-      val (piece, rest) = left.splitAt(size)
+      // All that there is room for goes out as one write, in as many frames as it takes.
+      val (now, rest) = left.splitAt(size)
       val end = last && rest.isEmpty
-      put(ahead(flow) ++ framed(Data, if end then EndStream else 0, flow.id, piece))
+      val most = peerFrame
+      var frames = 0
+      put {
+        var made = ahead(flow)
+        var piece = now
+        while piece.nonEmpty do
+          val (frame, more) = piece.splitAt(most)
+          made = made ++ framed(Data, if end && more.isEmpty then EndStream else 0, flow.id, frame)
+          frames += 1
+          piece = more
+        made
+      }
       synchronized {
-        dataSent += 1
+        dataSent += frames
         if end then flow.sent = true
       }
       left = rest

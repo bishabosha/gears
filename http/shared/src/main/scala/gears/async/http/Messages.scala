@@ -265,20 +265,19 @@ enum HttpBody:
 
   /** Writes it to `sink`, and ends that. */
   private[http] def writeTo(sink: Http1.Framed^)(using Async^): Unit =
-    // Of no length that is known, as what is made as things happen is, a little at a time: it is made ahead of its
-    // writing, and what is made while one write is under way goes out together in the next. What says its length is
-    // written as it is made, a piece to a write, which is quicker for pieces that are large.
-    def chunks(made: Stream[Chunk[Byte]]^, size: Option[Long]): Unit =
-      val ahead = if size.isEmpty then made.conflate(HttpBody.AtOnce, _.size)(_ ++ _) else made
-      sink.writes(ahead).foreachDrop
+    // What is made as it is written is made ahead of its writing: what is made while one write is under way goes out
+    // together in the next, so that events a little at a time, and pieces smaller than the connection takes at once,
+    // are not a write each.
+    def chunks(made: Stream[Chunk[Byte]]^): Unit =
+      sink.writes(made.conflate(HttpBody.AtOnce, _.size)(_ ++ _)).foreachDrop
     def write(body: HttpBody^): Unit = body match
-      case Empty                  => ()
-      case Bytes(bytes)           => sink.write(gears.async.streams.ByteChunk.wrap(bytes))
-      case Source(source, size)   => chunks(source.reads, size)
-      case Streamed(stream, size) => chunks(stream, size)
-      case Listened(body, _)      => write(body)
-      case Trailed(body, _)       => write(body)
-      case Upgrade(_)             => throw new IllegalStateException("A change of protocol is not a body to be written")
+      case Empty               => ()
+      case Bytes(bytes)        => sink.write(gears.async.streams.ByteChunk.wrap(bytes))
+      case Source(source, _)   => chunks(source.reads)
+      case Streamed(stream, _) => chunks(stream)
+      case Listened(body, _)   => write(body)
+      case Trailed(body, _)    => write(body)
+      case Upgrade(_)          => throw new IllegalStateException("A change of protocol is not a body to be written")
     // What trails it, asked for once it has been written.
     def trailing(body: HttpBody^): Seq[Header] = body match
       case Trailed(body, trailers) => trailing(body) ++ trailers()

@@ -25,7 +25,7 @@ object tcp:
   def bind(
       address: IpSocketAddress,
       connections: Int = 32,
-      bufferSize: Int = 8192,
+      bufferSize: Int = 65536,
       options: SocketOptions = SocketOptions.default
   )(using
       io: Io[IpStreams],
@@ -38,7 +38,7 @@ object tcp:
     * `connections` of them can be open at once, each reading and writing up to `bufferSize` bytes at a time. Each opens
     * with `options`: one the backend has not, or that is not a connection's, fails the connecting.
     */
-  def client(connections: Int = 32, bufferSize: Int = 8192, options: SocketOptions = SocketOptions.default)(using
+  def client(connections: Int = 32, bufferSize: Int = 65536, options: SocketOptions = SocketOptions.default)(using
       io: Io[IpStreams],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): StreamClient[IpSocketAddress]^{s} =
@@ -47,7 +47,7 @@ object tcp:
   /** One connection to `address`, of a client of its own: for an application that makes just the one. One that makes
     * several makes a `client`, whose connections share its buffers.
     */
-  def connect(address: IpSocketAddress, bufferSize: Int = 8192, options: SocketOptions = SocketOptions.default)(using
+  def connect(address: IpSocketAddress, bufferSize: Int = 65536, options: SocketOptions = SocketOptions.default)(using
       io: Io[IpStreams],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): Connection^{s} = Scope.extend:
