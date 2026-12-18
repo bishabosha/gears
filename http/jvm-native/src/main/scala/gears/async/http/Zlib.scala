@@ -33,17 +33,13 @@ private[http] object Zlib:
     /** Of one that has read the end: how many of the bytes it was last given came after it. */
     def left: Int = 0
 
+    /** Of one that keeps it (`summed`): the CRC-32, gzip's check, of the bytes that are not compressed, that it was
+      * given if it writes and that it made if it reads.
+      */
+    def sum: Long = 0L
+
     /** Frees what it holds, whether or not it was ended. It may be called more than once. */
     def close(): Unit
-
-  /** A CRC-32 (gzip's check) of bytes, as they are added. */
-  final class Sum:
-    private val crc = new CRC32
-    def add(bytes: Array[Byte]): Unit = crc.update(bytes)
-    def value: Long = crc.getValue
-    def reset(): Unit = crc.reset()
-
-  def sum(): Sum = new Sum
 
   /** What a coder made, in pieces of as much room as it is likely to need. */
   private final class Made(likely: Int):
@@ -64,15 +60,19 @@ private[http] object Zlib:
     * window for as long as it is used. The window is of `bits` bits: 15, or where the platform can be asked for another
     * (`windows`), 9 to 15.
     */
-  def deflater(bits: Int = 15, wrapped: Boolean = false): Coder =
+  def deflater(bits: Int = 15, wrapped: Boolean = false, summed: Boolean = false): Coder =
     if bits != 15 then RawDeflate(bits)
     else
       new Coder:
         private val deflater = new Deflater(Deflater.DEFAULT_COMPRESSION, !wrapped)
+        private val crc = if summed then new CRC32 else null
         private var closed = false
+
+        override def sum: Long = if crc == null then 0L else crc.getValue
 
         def apply(bytes: Array[Byte])(using Async): Chunk[Byte] =
           val made = new Made(bytes.length / 2)
+          if crc != null then crc.update(bytes)
           deflater.setInput(bytes)
           var more = true
           while more do
@@ -97,9 +97,12 @@ private[http] object Zlib:
   /** Whether deflate can be written over a window smaller than the largest. */
   def windows: Boolean = RawDeflate.windows
 
-  /** Reads deflate, in zlib's wrapping if `wrapped` and in none if not, to its end. */
-  def inflater(wrapped: Boolean = false): Coder = new Coder:
+  /** Reads deflate, in zlib's wrapping if `wrapped` and in none if not, to its end: `summed`, keeping the sum. */
+  def inflater(wrapped: Boolean = false, summed: Boolean = false): Coder = new Coder:
     private val inflater = new Inflater(!wrapped)
+    private val crc = if summed then new CRC32 else null
+
+    override def sum: Long = if crc == null then 0L else crc.getValue
     private var closed = false
     private var rest = 0
 
@@ -110,6 +113,7 @@ private[http] object Zlib:
         var more = true
         while more do
           val count = inflater.inflate(made.room)
+          if crc != null then crc.update(made.room, 0, count)
           made.took(count)
           if inflater.needsDictionary() then
             throw new IOException("What was compressed cannot be read: it needs a dictionary")

@@ -37,24 +37,24 @@ private[http] object Zlib:
     /** Of one that has read the end: how many of the bytes it was last given came after it. */
     def left: Int = 0
 
+    /** Of one that keeps it (`summed`): the CRC-32, gzip's check, of the bytes that are not compressed, that it was
+      * given if it writes and that it made if it reads.
+      */
+    def sum: Long = 0L
+
     /** Frees what it holds, whether or not it was ended. It may be called more than once. */
     def close(): Unit
-
-  /** A CRC-32 (gzip's check) of bytes, as they are added. */
-  final class Sum:
-    private var sum: js.Any = 0
-    def add(bytes: Array[Byte]): Unit = sum = zlib.crc32(buffer(bytes), sum)
-    def value: Long = sum.asInstanceOf[Double].toLong
-    def reset(): Unit = sum = 0
-
-  def sum(): Sum = new Sum
 
   private def buffer(bytes: Array[Byte]): js.Any =
     val array = bytes.toTypedArray
     js.Dynamic.global.Buffer.from(array.buffer, array.byteOffset, array.length)
 
   /** One of Node's streams, written and flushed a piece at a time. */
-  private final class Streamed(make: () => js.Dynamic) extends Coder:
+  private final class Streamed(make: () => js.Dynamic, sumIn: Boolean = false, sumOut: Boolean = false) extends Coder:
+    private var crc: js.Any = 0
+
+    override def sum: Long = crc.asInstanceOf[Double].toLong
+
     private var stream: js.Dynamic | Null = null
     private var out = Chunk.empty[Byte]
     private var fed = 0L // how much was written to it before the piece it was last given
@@ -74,6 +74,7 @@ private[http] object Zlib:
       if stream == null then
         val made = make()
         val onData: js.Function1[Uint8Array, Unit] = data =>
+          if sumOut then crc = zlib.crc32(data, crc)
           out = out ++ ByteChunk.wrap(new Int8Array(data.buffer, data.byteOffset, data.length).toArray)
         val onError: js.Function1[js.Dynamic, Unit] = error =>
           if failure == null then failure = new IOException(s"What was compressed cannot be read: ${error.message}")
@@ -99,8 +100,10 @@ private[http] object Zlib:
     def apply(bytes: Array[Byte])(using Async): Chunk[Byte] =
       if bytes.isEmpty then Chunk.empty
       else
+        val piece = buffer(bytes)
+        if sumIn then crc = zlib.crc32(piece, crc)
         val made = step { (stream, done) =>
-          stream.write(buffer(bytes))
+          stream.write(piece)
           stream.flush(SyncFlush, done)
         }
         // How much of this piece it read before its end, where it read that: Node's passes over the rest.
@@ -141,13 +144,13 @@ private[http] object Zlib:
   /** Writes deflate, in zlib's wrapping if `wrapped` and in none if not, each piece flushed (`Z_SYNC_FLUSH`), over one
     * window for as long as it is used. The window is of `bits` bits, 9 to 15.
     */
-  def deflater(bits: Int = 15, wrapped: Boolean = false): Coder =
+  def deflater(bits: Int = 15, wrapped: Boolean = false, summed: Boolean = false): Coder =
     val options = js.Dynamic.literal(windowBits = bits)
-    new Streamed(() => if wrapped then zlib.createDeflate(options) else zlib.createDeflateRaw(options))
+    new Streamed(() => if wrapped then zlib.createDeflate(options) else zlib.createDeflateRaw(options), sumIn = summed)
 
   /** Whether deflate can be written over a window smaller than the largest. */
   val windows = true
 
   /** Reads deflate, in zlib's wrapping if `wrapped` and in none if not, to its end. */
-  def inflater(wrapped: Boolean = false): Coder =
-    new Streamed(() => if wrapped then zlib.createInflate() else zlib.createInflateRaw())
+  def inflater(wrapped: Boolean = false, summed: Boolean = false): Coder =
+    new Streamed(() => if wrapped then zlib.createInflate() else zlib.createInflateRaw(), sumOut = summed)

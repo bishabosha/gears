@@ -23,8 +23,7 @@ private[http] object Compressed:
     * what was written so far can be read from what was made so far.
     */
   final class Writer(gzip: Boolean):
-    private val coder = Zlib.deflater(wrapped = !gzip)
-    private val sum = if gzip then Zlib.sum() else null
+    private val coder = Zlib.deflater(wrapped = !gzip, summed = gzip)
     private var size = 0L
     private var ahead: Chunk[Byte] = if gzip then head else Chunk.empty
 
@@ -36,15 +35,13 @@ private[http] object Compressed:
     def write(bytes: Chunk[Byte])(using Async): Chunk[Byte] =
       if bytes.isEmpty then Chunk.empty
       else
-        val array = bytes.toArray
-        if sum != null then sum.add(array)
-        size += array.length
-        led(coder(array))
+        size += bytes.size
+        led(coder(bytes.toArray))
 
     /** There is no more: what was still held back, and gzip's check and length. */
     def end()(using Async): Chunk[Byte] =
       val last = led(coder.end())
-      if sum == null then last else last ++ little(sum.value) ++ little(size)
+      if gzip then last ++ little(coder.sum) ++ little(size) else last
 
     /** Frees what it holds, whether or not it was ended. It may be called more than once. */
     def close(): Unit = coder.close()
@@ -64,13 +61,12 @@ private[http] object Compressed:
     private var state = Detect
     private var held = Chunk.empty[Byte] // what has come of a part that has not all come
     private var coder: Zlib.Coder | Null = null
-    private val sum = Zlib.sum()
     private var size = 0L
     private var flags = -1 // of gzip's head, those of its fields still to come: -1 before they are read
 
-    private def inflater(wrapped: Boolean): Zlib.Coder =
+    private def inflater(wrapped: Boolean, summed: Boolean = false): Zlib.Coder =
       if coder != null then coder.nn.close()
-      val made = Zlib.inflater(wrapped)
+      val made = Zlib.inflater(wrapped, summed)
       coder = made
       made
 
@@ -123,25 +119,22 @@ private[http] object Compressed:
                 held = held.drop(2)
                 flags = 0
             else
-              inflater(wrapped = false)
-              sum.reset()
+              inflater(wrapped = false, summed = true)
               size = 0
               state = Body
           case Body =>
             if held.isEmpty then more = false
             else
               val made = inflate()
-              if made.nonEmpty then
-                sum.add(made.toArray)
-                size += made.size
-                out = out ++ made
+              size += made.size
+              out = out ++ made
               if coder.nn.ended then state = Trailer
           case Trailer =>
             if held.size < 8 then more = false
             else
               def little(from: Int): Long =
                 (0 until 4).foldLeft(0L)((value, i) => value | (unsigned(from + i).toLong << (8 * i)))
-              if little(0) != sum.value then fail("its check does not match")
+              if little(0) != coder.nn.sum then fail("its check does not match")
               if little(4) != (size & 0xffffffffL) then fail("its length does not match")
               held = held.drop(8)
               state = Between
