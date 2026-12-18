@@ -9,6 +9,8 @@ import gears.async.streams.ByteReader
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
 import gears.async.streams.Scope
+import gears.async.streams.Shutdown
+import gears.async.streams.Stream
 import gears.async.streams.net.Connection
 import gears.async.uninterruptible
 
@@ -24,7 +26,6 @@ import scala.util.Success
 import scala.util.control.NonFatal
 
 import language.experimental.captureChecking
-import caps.unsafe.unsafeAssumePure
 
 /** A connection that did not speak HTTP/2 as it is spoken, or was told by its peer that it had not: with the code of
   * the error, as HTTP/2 numbers them. It is the end of the connection.
@@ -105,7 +106,8 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
     var ended = false // the peer has sent all it will
     var sent = false // and so has this end
     var ahead: Seq[Header] | Null = null // its writer's: its head, held to be written with the first of its data
-    var answering: Future[Unit] | Null = null // a server's: what answers it, to be stopped if the peer gives it up
+    var givenUp: Shutdown | Null =
+      null // a server's: asked for when the peer gives the stream up, which stops what answers it
     var reset: IOException | Null = null
     var window = Window // how much more the peer may send
     var consumed = 0 // what was taken and not yet said to be
@@ -448,7 +450,7 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
       val headers = decoder.decode(block.toArray)
       val last = (flags & EndStream) != 0
       // Malformed headers end their stream and not the connection: they were decoded, so what follows still is.
-      var answering: Future[Unit] | Null = null
+      var givenUp: Shutdown | Null = null
       val refused = synchronized {
         val flow = streams.get(stream)
         if flow != null then
@@ -462,7 +464,7 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
           then
             if flow.reset == null then
               flow.reset = new Http2Exception("Headers that are malformed", Protocol)
-              answering = flow.answering
+              givenUp = flow.givenUp
               Protocol
             else 0
           else
@@ -486,7 +488,7 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
             0
       }
       if refused != 0 then write(ResetStream, 0, stream, Binary.encodeInt(refused))
-      if answering != null then answering.nn.cancel()
+      if givenUp != null then givenUp.nn.request()
     case PriorityFrame =>
       if payload.size != 5 then error("A priority that is not one", FrameSize)
       idle("priorities")
@@ -495,17 +497,17 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
       if stream == 0 then error("A reset of no stream", Protocol)
       idle("resets")
       val code = int(payload, 0)
-      val answering = synchronized {
+      val givenUp = synchronized {
         val flow = streams.get(stream)
         if flow != null && flow.reset == null then
           flow.reset =
             if code == RefusedStream then new Http2Refused("The request was not taken")
             else new IOException(s"The peer gave the stream up (${named(code)})")
-          flow.answering
+          flow.givenUp
         else null
       }
       // Nobody is left to answer: what was answering stops, and no longer counts against what the peer may ask.
-      if answering != null then answering.cancel()
+      if givenUp != null then givenUp.request()
     case Settings =>
       if stream != 0 then error("Settings that are of a stream", Protocol)
       if (flags & Ack) != 0 then
@@ -1016,38 +1018,36 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
     if !prefaced(reader.take(Preface.length)) then
       throw new Http2Exception("A connection that does not begin as HTTP/2 does", Protocol)
     start()
-    Async.group { spawn ?=>
-      var more = true
-      while more do
-        await(!accepted.isEmpty || dead)
-        var flow = synchronized(accepted.pollFirst())
-        while flow != null do
-          val serving = flow
-          busy(true)
-          val answering = Future {
-            // What the client is told if the stream is let go before its response has ended: that it was cut, where
-            // the response failed, which is how it knows that what it has is not all of it.
-            var code = NoError
-            try respond(serving, secure, info, handler, maxBody)
-            catch
-              case e: CancellationException =>
-                code = Cancel
-                throw e
-              case NonFatal(e) => code = Internal // the response's, or the connection's, where nobody is left to tell
-            finally
-              try release(serving, code)
-              catch case _: CancellationException => ()
-              if active == 0 then busy(false)
-          }
-          // Given up already, or since: it is stopped, as it is when that comes later.
-          val gone = synchronized {
-            serving.answering = unsafeAssumePure(answering)
+    // The streams the client opens, as they come: no more once the connection is over.
+    val opened = Stream.untilNull[Flow]:
+      await(!accepted.isEmpty || dead)
+      val flow = synchronized(accepted.pollFirst())
+      if flow != null then busy(true)
+      flow
+    // Each is answered beside the others: there are never more of them than the client is let open.
+    opened
+      .parEvalSink(Streams): serving =>
+        // Given up already, or since: what answers it is stopped, as it is when that comes later.
+        val stop = Shutdown()
+        if synchronized {
+            serving.givenUp = stop
             serving.reset != null
           }
-          if gone then answering.cancel()
-          flow = synchronized(accepted.pollFirst())
-        more = !synchronized(dead)
-    }
+        then stop.request()
+        // What the client is told if the stream is let go before its response has ended: that it was cut, where
+        // the response failed, which is how it knows that what it has is not all of it.
+        var code = NoError
+        try if stop.interrupts(respond(serving, secure, info, handler, maxBody)).isEmpty then code = Cancel
+        catch
+          case e: CancellationException =>
+            code = Cancel
+            throw e
+          case NonFatal(e) => code = Internal // the response's, or the connection's, where nobody is left to tell
+        finally
+          try release(serving, code)
+          catch case _: CancellationException => ()
+          if active == 0 then busy(false)
+      .foreachDrop
     val ended = synchronized(failure)
     if ended != null && !synchronized(finished) then throw ended
 
