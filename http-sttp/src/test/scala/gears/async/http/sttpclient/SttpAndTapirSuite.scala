@@ -262,7 +262,7 @@ class SttpAndTapirSuite extends IoSuite:
           val parts: Stream[Chunk[Byte]] = Stream(large.grouped(5_000).map(ByteChunk.wrap).toSeq*)
           val collect: Stream[Chunk[Byte]] => Direct[Array[Byte]] = bytes =>
             val out = new java.io.ByteArrayOutputStream
-            bytes.evalSink(chunk => out.write(chunk.toArray)).foreachDrop
+            bytes.sink(chunk => out.write(chunk.toArray)).foreachDrop
             out.toByteArray
           val returned = basicRequest
             .post(uri"$base/stream")

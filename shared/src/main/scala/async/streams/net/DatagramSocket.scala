@@ -47,7 +47,7 @@ trait DatagramSocket[Address]:
   def receives: Stream[Datagram[Address]]^{this} = Stream.withEmitter(emit => while true do emit(receive()))
 
   /** A stream's packets sent, each to whom it names, one after another. */
-  def sends(datagrams: Stream[Datagram[Address]]^): Stream[Nothing]^{datagrams, this} = datagrams.evalSink(send)
+  def sends(datagrams: Stream[Datagram[Address]]^): Stream[Nothing]^{datagrams, this} = datagrams.sink(send)
 
 /** A datagram socket connected to one peer (`udp.connect`, `unix.connectDatagram`): it sends to that peer and hears
   * only it, so its packets are just their bytes.
@@ -78,7 +78,7 @@ trait ConnectedDatagramSocket[Address]:
   def receives: Stream[Chunk[Byte]]^{this} = Stream.withEmitter(emit => while true do emit(receive()))
 
   /** A stream's chunks sent to the peer, each one packet. */
-  def sends(chunks: Stream[Chunk[Byte]]^): Stream[Nothing]^{chunks, this} = chunks.evalSink(send)
+  def sends(chunks: Stream[Chunk[Byte]]^): Stream[Nothing]^{chunks, this} = chunks.sink(send)
 
 /** What an application makes its connected datagram sockets with (`udp.client`, `unix.datagramClient`), to addresses of
   * the kind it is a client of: they share its buffers, as a `StreamClient`'s connections share theirs.

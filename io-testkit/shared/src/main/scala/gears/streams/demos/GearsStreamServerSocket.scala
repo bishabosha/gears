@@ -38,7 +38,7 @@ object GearsStreamServerSocket {
     client.reads
       .through(StreamFrames.decode())
       .take(1)
-      .evalMap { request =>
+      .map { request =>
         printLine(s"Client socket $client sent: `$request`")
         Response
       }

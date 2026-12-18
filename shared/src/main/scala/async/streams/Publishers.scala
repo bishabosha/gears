@@ -57,7 +57,7 @@ private[streams] final class Subscribed[A](stream: Stream[A]^, subscriber: Flow.
       assigned.await
       try
         signal(subscriber.onSubscribe(this))
-        stream.evalSink { x =>
+        stream.sink { x =>
           awaitDemand()
           signal(subscriber.onNext(x))
         }.foreachDrop

@@ -311,7 +311,7 @@ object GearsBackend:
             case WebSocketMessage.Binary(bytes) => received.send(WebSocketFrame.Binary(bytes, true, None))
         received.send(Stream.End)
       val sending = Future:
-        pipe(Stream.fromChannel[WebSocketFrame.Data[?]](received)).evalSink {
+        pipe(Stream.fromChannel[WebSocketFrame.Data[?]](received)).sink {
           case WebSocketFrame.Text(text, _, _)    => socket.sendText(text)
           case WebSocketFrame.Binary(bytes, _, _) => socket.sendBinary(bytes)
           case WebSocketFrame.Close(code, reason) => socket.close(code, reason)

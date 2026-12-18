@@ -145,7 +145,7 @@ object GearsStreamQuicTimers {
         val expiring = connection.alarm.expiries.map(_ => Event.Expired)
         Stream
           .merge(arriving, expiring)
-          .evalMap(connection.handle)
+          .map(connection.handle)
           .takeWhile(open => open)
           .sink(_ => ()) ++ Stream.of(id) // idle: closed
       }
@@ -224,7 +224,7 @@ object GearsStreamQuicTimers {
       val silent = client.silence.expiries.map(_ => Turn.Silent)
       Stream
         .merge(hearing, sending, silent)
-        .evalMap(client.handle)
+        .map(client.handle)
         .takeWhile(more => more)
         .sink(_ => ())
     }

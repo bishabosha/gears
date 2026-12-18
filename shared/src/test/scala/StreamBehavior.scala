@@ -105,7 +105,7 @@ class StreamBehavior extends munit.FunSuite {
       var ahead = 0
       val out = of((1 to 12)*)
         .parEvalMap(3) { n => begun.incrementAndGet(); n }
-        .evalMap { n =>
+        .map { n =>
           sleep(20) // downstream is slow: what has begun and is not yet taken is waiting for it
           ahead = math.max(ahead, begun.get() - n)
           n
@@ -151,14 +151,14 @@ class StreamBehavior extends munit.FunSuite {
       def note(s: String) = synchronized { log :+= s }
       def racer(n: Int, wait: Int) =
         holding(Scope.bracket { note(s"open $n"); n }(_ => note(s"close $n")))
-          .evalMap { n =>
+          .map { n =>
             sleep(wait)
             n
           }
       val out = of(racer(1, 60_000), racer(2, 50), racer(3, 60_000))
         .raceJoin(3)
         .flatMap(n => of(n, n * 10))
-        .evalMap { n =>
+        .map { n =>
           sleep(100) // the winner is still being used: the others have been let go by now
           note(s"used $n")
           n
@@ -228,7 +228,7 @@ class StreamBehavior extends munit.FunSuite {
       val sent = AtomicInteger(0)
       val out = Stream
         .fromChannel[Int](ch)
-        .evalMap { n => sleep(20); (n, sent.get()) }
+        .map { n => sleep(20); (n, sent.get()) }
         .concurrently(of((1 to 10)*).map { n => sent.incrementAndGet(); n }.through(Stream.toChannel(ch)))
         .runToList
       // All of them, in order, though the sender had ended long before the last was read.
@@ -271,7 +271,7 @@ class StreamBehavior extends munit.FunSuite {
 
   test("merge runs both streams at once, to the end of each, and fails as either does") {
     Async.fromSync:
-      def paced(xs: Int*) = of(xs*).evalMap { n => sleep(n); n }
+      def paced(xs: Int*) = of(xs*).map { n => sleep(n); n }
       // Interleaved as they come, and the slower one is not cut short by the other's end.
       assertEquals(paced(10, 110, 210).merge(paced(60, 160)).runToList, List(10, 60, 110, 160, 210))
       val failing = Stream.withEmitter[Int] { _ => sleep(20); throw new IllegalStateException("boom") }
@@ -293,7 +293,7 @@ class StreamBehavior extends munit.FunSuite {
           running.decrementAndGet()
           n
         }
-        .evalMap { n =>
+        .map { n =>
           if emitting.incrementAndGet() > 1 then overlapped = true
           sleep(2) // long enough for another emit to overlap this one, were they not one at a time
           emitting.decrementAndGet()
@@ -519,7 +519,7 @@ class StreamBehavior extends munit.FunSuite {
         val waiting = holding(res)
         val stream =
           if parallel then waiting.parEvalMapUnordered(2) { _ => using0.complete(Success(())); sleep(60000) }
-          else waiting.map { x => using0.complete(Success(())); x }.evalSink(_ => sleep(60000))
+          else waiting.map { x => using0.complete(Success(())); x }.sink(_ => sleep(60000))
         val running = Future(stream.foreachDrop)
         using0.asFuture.await
         running.cancel()
@@ -596,7 +596,7 @@ class StreamBehavior extends munit.FunSuite {
       assert(started.get() <= 3)
   }
 
-  test("evalMap and evalSink perform what suspends within upstream: an element at a time, in order") {
+  test("map and sink perform what suspends within upstream: an element at a time, in order") {
     Async.fromSync:
       var log = Vector.empty[String]
       val source = Stream.withEmitter[Int] { emit =>
@@ -604,28 +604,28 @@ class StreamBehavior extends munit.FunSuite {
           log :+= s"up $n"
           emit(n)
       }
-      val out = source.evalMap { ms => sleep(ms); log :+= s"mapped $ms"; ms / 10 }.runToList
+      val out = source.map { ms => sleep(ms); log :+= s"mapped $ms"; ms / 10 }.runToList
       assertEquals(out, List(3, 1, 2)) // as they came, not as they would have finished
       assertEquals(log, Vector("up 30", "mapped 30", "up 10", "mapped 10", "up 20", "mapped 20"))
       log = Vector.empty
-      val none = source.evalSink { ms => sleep(ms); log :+= s"sunk $ms" }.runToList
+      val none = source.sink { ms => sleep(ms); log :+= s"sunk $ms" }.runToList
       assertEquals(none, Nil)
       assertEquals(log, Vector("up 30", "sunk 30", "up 10", "sunk 10", "up 20", "sunk 20"))
   }
 
-  test("evalMap fails as its function does, and keeps what an element needs while it works on it") {
+  test("map fails as its function does, and keeps what an element needs while it works on it") {
     Async.fromSync:
       var log = Vector.empty[String]
       def res(n: Int)(using Scope, Async) = Scope.bracket { log :+= s"open $n"; n }(_ => log :+= s"close $n")
       val out =
         of(1, 2)
           .flatMap(n => holding(res(n)))
-          .evalMap { n => sleep(10); log :+= s"use $n"; n }
+          .map { n => sleep(10); log :+= s"use $n"; n }
           .runToList
       assertEquals(out, List(1, 2))
       assertEquals(log, Vector("open 1", "use 1", "close 1", "open 2", "use 2", "close 2"))
       val e = intercept[IllegalStateException]:
-        of(1, 2, 3).evalMap(n => if n == 2 then throw new IllegalStateException("boom") else n).runToList
+        of(1, 2, 3).map(n => if n == 2 then throw new IllegalStateException("boom") else n).runToList
       assertEquals(e.getMessage, "boom")
   }
 
@@ -633,7 +633,7 @@ class StreamBehavior extends munit.FunSuite {
     Async.fromSync:
       val beside = AtomicInteger(0)
       val ticking = Stream.withEmitter[Int] { emit => while true do { sleep(10); beside.incrementAndGet(); emit(0) } }
-      val out = of(1, 2, 3).evalMap { n => sleep(40); n }.concurrently(ticking).runToList
+      val out = of(1, 2, 3).map { n => sleep(40); n }.concurrently(ticking).runToList
       assertEquals(out, List(1, 2, 3))
       val ticks = beside.get()
       assert(ticks >= 3, s"ran beside it: $ticks")
@@ -641,7 +641,7 @@ class StreamBehavior extends munit.FunSuite {
       assertEquals(beside.get(), ticks) // stopped with it
       // One that ends first changes nothing.
       var done = false
-      val after = of(1, 2).evalMap { n => sleep(30); n }.concurrently(Stream.evalSink { done = true }).runToList
+      val after = of(1, 2).map { n => sleep(30); n }.concurrently(Stream.evalSink { done = true }).runToList
       assertEquals(after, List(1, 2))
       assert(done)
   }
@@ -651,11 +651,11 @@ class StreamBehavior extends munit.FunSuite {
       val failing = Stream.evalSink { sleep(30); throw new IllegalStateException("beside") }
       val e = intercept[IllegalStateException]:
         withTimeoutOption(5.seconds):
-          of(1).evalMap { n => sleep(60000); n }.concurrently(failing).foreachDrop
+          of(1).map { n => sleep(60000); n }.concurrently(failing).foreachDrop
       assertEquals(e.getMessage, "beside")
       val own = intercept[IllegalStateException]:
         of(1)
-          .evalMap[Int](_ => throw new IllegalStateException("own"))
+          .map[Int](_ => throw new IllegalStateException("own"))
           .concurrently(Stream.evalSink(sleep(60000)))
           .foreachDrop
       assertEquals(own.getMessage, "own")
@@ -776,7 +776,7 @@ class StreamBehavior extends munit.FunSuite {
       assertEquals(at.map(_._1), List(1L, 2L, 3L, 4L))
       for (n, ms) <- at do assert(ms >= n * 50, s"tick $n came after $ms ms")
       // Each element takes more than a period and less than two: every other tick is passed over.
-      val slow = Stream.ticks(50.millis).evalMap { n => sleep(60); n }.take(3).runToList
+      val slow = Stream.ticks(50.millis).map { n => sleep(60); n }.take(3).runToList
       assertEquals(slow, List(1L, 3L, 5L))
   }
 
@@ -799,7 +799,7 @@ class StreamBehavior extends munit.FunSuite {
       val held = holding(Scope.bracket { log :+= "open"; 1 }(_ => log :+= "close"))
       val failure =
         try
-          held.evalMap { n => sleep(60_000); n }.timeout(100.millis).runToList
+          held.map { n => sleep(60_000); n }.timeout(100.millis).runToList
           None
         catch case e: java.util.concurrent.TimeoutException => Some(e)
       assert(failure.isDefined, "it ended without failing")
@@ -843,7 +843,7 @@ class StreamBehavior extends munit.FunSuite {
       val groups = AtomicInteger(0)
       val out = withTimeoutOption(5.seconds) {
         of(1, 2, 3)
-          .evalMap { n => sleep(50); n } // each after the group before it has ended
+          .map { n => sleep(50); n } // each after the group before it has ended
           .groupBy(_ => "one key")
           .map { (_, group) =>
             groups.incrementAndGet()
@@ -908,7 +908,7 @@ class StreamBehavior extends munit.FunSuite {
       val out = withTimeoutOption(5.seconds) {
         // Keys 0 and 1 have the two groups; key 2 comes while both are open, and again once one has ended.
         of(0, 1, 2, 10, 11, 12)
-          .evalMap { n => if n == 12 then { release.complete(Success(())); sleep(100) }; n }
+          .map { n => if n == 12 then { release.complete(Success(())); sleep(100) }; n }
           .groupBy(_ % 10, maxGroups = 2)
           .map { (key, group) =>
             // Group 0 ends once 12 is on its way, making room for it; the others go on to the end.
@@ -925,7 +925,7 @@ class StreamBehavior extends munit.FunSuite {
       val out = of((1 to 60)*)
         .map(_.toString)
         .conflate(40, _.length.toLong)(_ + "," + _)
-        .evalMap { joined => sleep(5); joined }
+        .map { joined => sleep(5); joined }
         .runToList
       // All of them, in the order they were emitted, in fewer elements than they were emitted in.
       assertEquals(out.mkString(",").split(',').map(_.toInt).toList, (1 to 60).toList)
@@ -933,7 +933,7 @@ class StreamBehavior extends munit.FunSuite {
       // What waited weighed its digits, which were forty at most.
       assert(out.forall(_.count(_ != ',') <= 40), s"more waited than there was room for: $out")
       // One that alone weighs more than there is room for is emitted alone.
-      val heavy = of("a" * 100, "b" * 100).conflate(40, _.length.toLong)(_ + _).evalMap { x => sleep(5); x }.runToList
+      val heavy = of("a" * 100, "b" * 100).conflate(40, _.length.toLong)(_ + _).map { x => sleep(5); x }.runToList
       assertEquals(heavy, List("a" * 100, "b" * 100))
       assertEquals(Stream.empty.conflate[Int](10, _ => 1L)(_ + _).runToList, Nil)
   }

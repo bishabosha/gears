@@ -14,13 +14,13 @@ class OxFlowsSuite extends munit.FunSuite:
 
   private def list[A](stream: Stream[A])(using Async): List[A] =
     val out = List.newBuilder[A]
-    stream.evalSink(x => out.synchronized(out += x)).foreachDrop
+    stream.sink(x => out.synchronized(out += x)).foreachDrop
     out.result()
 
   private val numbers = (1 to 1000).toList
 
   test("a stream as a flow emits what the stream does, through stages of Ox's that fork") {
-    val flow = Stream(numbers*).evalMap(x => x * 2).toFlow
+    val flow = Stream(numbers*).map(x => x * 2).toFlow
     assertEquals(flow.runToList(), numbers.map(_ * 2))
     assertEquals(flow.buffer().map(_ + 1).runToList(), numbers.map(_ * 2 + 1))
     assertEquals(flow.mapPar(4)(_ + 1).runToList(), numbers.map(_ * 2 + 1))
@@ -42,7 +42,7 @@ class OxFlowsSuite extends munit.FunSuite:
       val suspended = Flow
         .fromIterable(numbers)
         .toStream
-        .evalMap { x =>
+        .map { x =>
           if x % 100 == 0 then AsyncOperations.sleep(1.millis)
           x + 1
         }
@@ -66,7 +66,7 @@ class OxFlowsSuite extends munit.FunSuite:
 
   test("each takes only as much of the other as it asks for, and the other is stopped there") {
     val emitted = AtomicInteger()
-    val endless = Stream(1).repeat.evalMap { x =>
+    val endless = Stream(1).repeat.map { x =>
       emitted.incrementAndGet()
       x
     }
@@ -82,8 +82,8 @@ class OxFlowsSuite extends munit.FunSuite:
 
   test("there and back again, each way") {
     Async.blocking:
-      assertEquals(list(Stream(numbers*).toFlow.map(_ + 1).toStream.evalMap(_ * 2)), numbers.map(x => (x + 1) * 2))
-    val back = Flow.fromIterable(numbers).toStream.evalMap(_ + 1).toFlow.map(_ * 2)
+      assertEquals(list(Stream(numbers*).toFlow.map(_ + 1).toStream.map(_ * 2)), numbers.map(x => (x + 1) * 2))
+    val back = Flow.fromIterable(numbers).toStream.map(_ + 1).toFlow.map(_ * 2)
     assertEquals(back.runToList(), numbers.map(x => (x + 1) * 2))
   }
 
@@ -97,7 +97,7 @@ class OxFlowsSuite extends munit.FunSuite:
     val released = AtomicInteger()
     val held = Stream.scoped {
       gears.async.streams.Scope.bracket(())(_ => released.incrementAndGet())
-      Stream(1).repeat.evalMap { x => AsyncOperations.sleep(1.millis); x }
+      Stream(1).repeat.map { x => AsyncOperations.sleep(1.millis); x }
     }
     val timed = ox.timeoutOption(100.millis)(held.toFlow(16).runDrain())
     assertEquals(timed, None)
@@ -119,16 +119,16 @@ class OxFlowsSuite extends munit.FunSuite:
       assertEquals(stream.toFlow(buffer).mapPar(4)(_ * 2).runToList(), numbers.map(x => (x + 1) * 2))
       Async.blocking:
         val flow = Flow.fromIterable(numbers).buffer().mapPar(4)(_ * 2)
-        assertEquals(list(flow.toStream(buffer).evalMap(_ + 1)), numbers.map(_ * 2 + 1))
+        assertEquals(list(flow.toStream(buffer).map(_ + 1)), numbers.map(_ * 2 + 1))
         assertEquals(
-          list(Stream(numbers*).toFlow(buffer).map(_ + 1).toStream(buffer).evalMap(_ * 2)),
+          list(Stream(numbers*).toFlow(buffer).map(_ + 1).toStream(buffer).map(_ * 2)),
           numbers.map(x => (x + 1) * 2)
         )
     }
 
   test("with a buffer, one runs ahead of the other by no more than it, and is stopped there") {
     val emitted = AtomicInteger()
-    val endless = Stream(1).repeat.evalMap { x =>
+    val endless = Stream(1).repeat.map { x =>
       emitted.incrementAndGet()
       x
     }
@@ -149,7 +149,7 @@ class OxFlowsSuite extends munit.FunSuite:
         val emitted = java.util.concurrent.ConcurrentLinkedQueue[Int]()
         val dropped = java.util.concurrent.ConcurrentLinkedQueue[Int]()
         val counter = AtomicInteger()
-        val endless = Stream(1).repeat.evalMap { _ =>
+        val endless = Stream(1).repeat.map { _ =>
           val x = counter.incrementAndGet()
           emitted.add(x)
           x
@@ -169,7 +169,7 @@ class OxFlowsSuite extends munit.FunSuite:
   test("with a buffer, an element does not wait for others to fill it") {
     // Each element is emitted only once the one before has come out of the other side.
     val seen = java.util.concurrent.Semaphore(1)
-    val stepped = Stream(numbers.take(50)*).evalMap { x =>
+    val stepped = Stream(numbers.take(50)*).map { x =>
       seen.acquire()
       x
     }
@@ -178,13 +178,13 @@ class OxFlowsSuite extends munit.FunSuite:
     val taken = java.util.concurrent.Semaphore(1)
     val stepping = Flow.fromIterable(numbers.take(50)).tap(_ => taken.acquire())
     Async.blocking:
-      assertEquals(list(stepping.toStream(4096).evalMap { x => taken.release(); x }), numbers.take(50))
+      assertEquals(list(stepping.toStream(4096).map { x => taken.release(); x }), numbers.take(50))
   }
 
   test("with a buffer, what was emitted before a failure comes before it") {
     val broken = new IllegalStateException("broken")
     val seen = AtomicInteger()
-    val failing = Stream(numbers*).evalMap(x => if x == 500 then throw broken else x)
+    val failing = Stream(numbers*).map(x => if x == 500 then throw broken else x)
     assertEquals(
       intercept[IllegalStateException](
         failing.toFlow(4096).tap(_ => seen.incrementAndGet().asInstanceOf[Unit]).runDrain()
@@ -197,7 +197,7 @@ class OxFlowsSuite extends munit.FunSuite:
     val flow = Flow.fromIterable(numbers).map(x => if x == 500 then throw broken else x)
     Async.blocking:
       assertEquals(
-        intercept[IllegalStateException](list(flow.toStream(4096).evalMap { x => took.incrementAndGet(); x })),
+        intercept[IllegalStateException](list(flow.toStream(4096).map { x => took.incrementAndGet(); x })),
         broken
       )
     assertEquals(took.get, 499)
@@ -205,7 +205,7 @@ class OxFlowsSuite extends munit.FunSuite:
 
   test("a failure of one is the failure of the other") {
     val broken = new IllegalStateException("broken")
-    val failing = Stream(numbers*).evalMap(x => if x == 500 then throw broken else x)
+    val failing = Stream(numbers*).map(x => if x == 500 then throw broken else x)
     assertEquals(intercept[IllegalStateException](failing.toFlow.runDrain()), broken)
     // Across a stage of Ox's that forks it is as Ox has it: the failure of a channel, of which this is the cause.
     val closed = intercept[ox.channels.ChannelClosedException.Error](failing.toFlow.buffer().runDrain())
@@ -216,7 +216,7 @@ class OxFlowsSuite extends munit.FunSuite:
       assertEquals(intercept[IllegalStateException](list(flow.toStream)), broken)
       // And what a stage downstream throws ends the flow with it.
       assertEquals(
-        intercept[IllegalStateException](list(Flow.fromIterable(numbers).toStream.evalMap(_ => throw broken))),
+        intercept[IllegalStateException](list(Flow.fromIterable(numbers).toStream.map(_ => throw broken))),
         broken
       )
   }

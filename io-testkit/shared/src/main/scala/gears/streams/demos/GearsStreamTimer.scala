@@ -23,7 +23,7 @@ object GearsStreamTimer {
   ): Unit = {
     import support.console.printLine
     def report(message: String): Stream[Nothing] = Stream.evalSink(printLine(message))
-    val ticking = Stream.ticks(tick).evalSink(n => printLine(s"waited for ${tick * n}"))
+    val ticking = Stream.ticks(tick).sink(n => printLine(s"waited for ${tick * n}"))
     val waiting = report(s"Waiting for $wait...") ++ Stream.sleep(wait).concurrently(ticking) ++ report("timer fired")
     waiting.foreachDrop
   }

@@ -9,4 +9,4 @@ import gears.async.streams.net.{Connection, StreamServer}
 
 def serve(server: StreamServer^)(using Async^): Unit =
   val handed = BufferedChannel[Connection](8)
-  Stream(()).repeat.evalSink(_ => Scope(handed.send(server.accept()))).foreachDrop
+  Stream(()).repeat.sink(_ => Scope(handed.send(server.accept()))).foreachDrop

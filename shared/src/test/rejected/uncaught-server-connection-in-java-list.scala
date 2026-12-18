@@ -8,4 +8,4 @@ import gears.async.streams.net.{Connection, StreamServer}
 
 def serve(server: StreamServer^)(using Async^): Unit =
   val all = java.util.ArrayList[Connection]()
-  Stream(()).repeat.evalSink(_ => Scope { all.add(server.accept()); () }).foreachDrop
+  Stream(()).repeat.sink(_ => Scope { all.add(server.accept()); () }).foreachDrop

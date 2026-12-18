@@ -8,6 +8,6 @@ import gears.async.streams.net.{Connection, StreamServer}
 
 def serve(server: StreamServer^)(using Async^): Unit =
   Stream(()).repeat
-    .evalMap(_ => Scope { val c = server.accept(); Stream.untilNull(c.readOrNull()) })
+    .map(_ => Scope { val c = server.accept(); Stream.untilNull(c.readOrNull()) })
     .parJoin(4)
     .foreachDrop

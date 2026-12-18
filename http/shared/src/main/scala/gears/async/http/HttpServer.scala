@@ -221,7 +221,7 @@ object HttpServer:
                 serveSession(connection, secure = tls != null, handler, settings, shutdown, session)
               }
               // The session's waits, each over when its time is out, or when the server is stopping.
-              val watch = session.alarm.expiries.evalSink { _ =>
+              val watch = session.alarm.expiries.sink { _ =>
                 if shutdown.requested && session.idle then throw new Stopped
                 else if System.nanoTime() - session.due >= 0 then
                   throw new TimeoutException("The client was waited on for too long")
@@ -348,7 +348,7 @@ object HttpServer:
         session.unlimited()
       head
     heads
-      .evalMap(head => answer(http, head, secure, handler, settings, shutdown, connection, info, null))
+      .map(head => answer(http, head, secure, handler, settings, shutdown, connection, info, null))
       // Each is answered before the next is read, for as long as an answer keeps the connection.
       .takeWhile: kept =>
         if kept && session != null then session.within(settings.idleTimeout)

@@ -95,7 +95,7 @@ class GearsServerSuite extends IoSuite:
       .in("ticking")
       .out(streamBinaryBody(GearsStreams)(CodecFormat.OctetStream()))
       .serverLogicSuccess[Direct] { _ =>
-        Stream((1 to 5)*).evalMap { n =>
+        Stream((1 to 5)*).map { n =>
           Async.group(Future(()).await)
           ByteChunk.wrap(s"tick $n\n".getBytes(UTF_8)): Chunk[Byte]
         }

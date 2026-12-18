@@ -14,7 +14,7 @@ class ReactiveStreamsSuite extends munit.FunSuite:
   test("a stream as a publisher and back is the stream") {
     Async.blocking:
       val publisher: Publisher[Int] = Stream(numbers*).parEvalMap(8)(_ + 1).toReactivePublisher
-      assertEquals(publisher.toStream(16).evalMap(_ * 2).runToList, numbers.map(x => (x + 1) * 2))
+      assertEquals(publisher.toStream(16).map(_ * 2).runToList, numbers.map(x => (x + 1) * 2))
   }
 
   test("a publisher that is not gears', as a stream: asked for no more than the buffer, and cancelled when stopped") {

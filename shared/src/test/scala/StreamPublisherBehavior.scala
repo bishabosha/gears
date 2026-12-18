@@ -16,14 +16,14 @@ class StreamPublisherBehavior extends munit.FunSuite:
   test("a stream as a publisher and back is the stream, whatever the buffer") {
     Async.fromSync:
       for buffer <- List(1, 16, 4096) do
-        val there = Stream(numbers*).parEvalMap(8)(_ + 1).toPublisher.asStream(buffer).evalMap(_ * 2).runToList
+        val there = Stream(numbers*).parEvalMap(8)(_ + 1).toPublisher.asStream(buffer).map(_ * 2).runToList
         assertEquals(there, numbers.map(x => (x + 1) * 2))
   }
 
   test("a publisher is sent no more than it was asked for, and is stopped when the stream is") {
     Async.fromSync:
       val emitted = AtomicInteger()
-      val endless = Stream(1).repeat.evalMap { x => emitted.incrementAndGet(); x }
+      val endless = Stream(1).repeat.map { x => emitted.incrementAndGet(); x }
       val taken = endless.toPublisher.asStream(16).take(10).runToList
       assertEquals(taken, List.fill(10)(1))
       AsyncOperations.sleep(50.millis)
@@ -37,7 +37,7 @@ class StreamPublisherBehavior extends munit.FunSuite:
         val emitted = java.util.concurrent.ConcurrentLinkedQueue[Int]()
         val dropped = java.util.concurrent.ConcurrentLinkedQueue[Int]()
         val counter = AtomicInteger()
-        val endless = Stream(1).repeat.evalMap(_ => counter.incrementAndGet())
+        val endless = Stream(1).repeat.map(_ => counter.incrementAndGet())
         val publisher = endless.toPublisher
         // Counted where the subscriber is sent it, which is where an element becomes the stream's to take or drop.
         val counted = new Flow.Publisher[Int]:
@@ -55,10 +55,10 @@ class StreamPublisherBehavior extends munit.FunSuite:
   test("a failure of the stream is the publisher's, after what came before it") {
     Async.fromSync:
       val broken = new IllegalStateException("broken")
-      val failing = Stream(numbers*).evalMap(x => if x == 500 then throw broken else x)
+      val failing = Stream(numbers*).map(x => if x == 500 then throw broken else x)
       val seen = AtomicInteger()
       val result =
-        scala.util.Try(failing.toPublisher.asStream(4096).evalMap { x => seen.incrementAndGet(); x }.runToList)
+        scala.util.Try(failing.toPublisher.asStream(4096).map { x => seen.incrementAndGet(); x }.runToList)
       assertEquals(result, scala.util.Failure(broken))
       assertEquals(seen.get, 499)
   }

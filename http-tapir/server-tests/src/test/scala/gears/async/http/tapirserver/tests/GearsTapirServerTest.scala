@@ -131,7 +131,7 @@ class GearsTapirServerTest extends AsyncFunSuite with BeforeAndAfterAll:
 
     val webSocketTests =
       new ServerWebSocketTests(createServerTest, GearsStreams, autoPing = true, handlePong = true):
-        override def functionToPipe[A, B](f: A => B): streams.Pipe[A, B] = _.map(f)
+        override def functionToPipe[A, B](f: A => B): streams.Pipe[A, B] = _.map(x => f(x))
         override def emptyPipe[A, B]: streams.Pipe[A, B] = _ => Stream()
 
     val drain: GearsStreams.BinaryStream => Direct[Unit] = stream => stream.foreachDrop

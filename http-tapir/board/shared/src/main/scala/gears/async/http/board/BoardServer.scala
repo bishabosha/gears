@@ -203,7 +203,7 @@ final class BoardServer(platform: String, scope: Scope)(using
       .gearsLogicSuccess { who => _ => (said: Stream[WatcherSays]) =>
         Stream.scoped:
           val watching = board.watch(who)
-          watching.events.concurrently(said.evalSink {
+          watching.events.concurrently(said.sink {
             case WatcherSays("moving", Some(id), Some(x), Some(y)) => board.moving(watching.id, who, id, x, y)
             case _                                                 => ()
           })

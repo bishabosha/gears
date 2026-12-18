@@ -45,7 +45,7 @@ object GearsStreamSocket {
     val reply = server.reads
       .through(StreamFrames.decode())
       .take(1)
-      .evalSink(reply => printLine(s"Received message: `$reply`"))
+      .sink(reply => printLine(s"Received message: `$reply`"))
     reply.concurrently(request).foreachDrop // the request goes out as the reply is awaited
   }
 }

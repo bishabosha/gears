@@ -8,5 +8,5 @@ import gears.async.streams.net.{Connection, StreamServer}
 
 def serve(server: StreamServer^)(using Async^): Unit =
   var kept: Option[Connection] = None
-  Stream(()).repeat.evalSink(_ => Scope { kept = Some(server.accept()) }).foreachDrop
+  Stream(()).repeat.sink(_ => Scope { kept = Some(server.accept()) }).foreachDrop
   println(kept.map(_.read()))

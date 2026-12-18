@@ -98,7 +98,7 @@ object Chat:
     val hearing = client.reads
       .through(Text.decoding(UTF_8))
       .through(Text.lines)
-      .evalSink { line =>
+      .sink { line =>
         line.split(" ", 3) match
           case Array("SAY", name, text) if name == me.name => room.say(me, text)
           case Array("SAY", name, _)                       => me.tell(s"ERROR you are ${me.name}, and not $name")
@@ -136,7 +136,7 @@ object Chat:
     val hearing = server.reads
       .through(Text.decoding(UTF_8))
       .through(Text.lines)
-      .evalSink { line =>
+      .sink { line =>
         line.split(" ", 3) match
           case Array("NAME", mine) =>
             name.complete(Success(mine))
@@ -149,7 +149,7 @@ object Chat:
     val saying = input
       .filter(_.nonEmpty)
       // Under the name it was given, which it waits for before the first thing it says.
-      .evalMap(text => encoded(s"SAY ${name.asFuture.await} $text"))
+      .map(text => encoded(s"SAY ${name.asFuture.await} $text"))
       .through(server.writes) ++ Stream.evalSink(server.endOfOutput())
     hearing.concurrently(saying).foreachDrop
   }

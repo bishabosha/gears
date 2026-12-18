@@ -85,7 +85,7 @@ object GearsHappyEyeballs {
       val client = tcp.client(connections = addresses.size.max(1))
       attempts(client, addresses, delay)(say)
         .raceJoin(addresses.size.max(1))
-        .evalSink { address =>
+        .sink { address =>
           connected = true
           say(s"connected to $address: the other attempts are cancelled")
         }

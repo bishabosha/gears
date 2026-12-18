@@ -433,7 +433,7 @@ object GearsServer:
               if !o.ignorePong then received.send(read(WebSocketFrame.Pong(payload)))
         received.send(Stream.End)
       val sending = Future:
-        pipe(Stream.fromChannel[REQ](received)).evalSink { sent =>
+        pipe(Stream.fromChannel[REQ](received)).sink { sent =>
           // What is to be sent after the socket was closed for a server that is stopping is dropped.
           if !shutdown.requested then
             try

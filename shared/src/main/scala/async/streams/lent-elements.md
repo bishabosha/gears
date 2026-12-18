@@ -94,7 +94,7 @@ that leaves the connection underneath out of its type.
 element owns. A resource is used with `use`, by whoever needs it, and a stream that reads it is run within that:
 
 ```scala
-file.use(f => f.reads().through(Text.lines).evalSink(println).foreachDrop)       // around a run
+file.use(f => f.reads().through(Text.lines).sink(println).foreachDrop)       // around a run
 ids.parEvalMap(8)(id => open(id).use(c => work(c)))                              // for each element, in its stage
 file.stream(f => f.reads().through(Text.lines))                                  // a stream that holds one
 ```
@@ -145,7 +145,7 @@ the TLS interop program. What that took of the library:
 - `Stream.merge` of several is typed by what they capture, as `parJoin` is.
 - `net/DatagramSocket.scala` is not checked: its resources are of values that capture what their block closed over,
   which a `Resource` block's type does not allow. Its `sends` is still a `Pipe`, so a checked demo writes
-  `evalSink(socket.send(_))`. `use` is `use[R](f: (x: A^) => R)`,
+  `sink(socket.send(_))`. `use` is `use[R](f: (x: A^) => R)`,
 the plain form of function, which 3.10.1 checks: the `Option` that leaked from the scoped model's stages is rejected
 here. There is no callback type of the scoped model's kind.
 
@@ -189,8 +189,8 @@ unchecked.
   reads something lent cannot leave the block that lent it.
 - `ScopedStream[R]` (the `Lent` of the proposal below): a stream that lends its elements, whose stages are given the
   element as `R^{a}` or `R^`, performed by the ordinary stream's stages. It is the only way a resource gets into a
-  stream: `Stream.resource(r)` gives one, and `scoped`, of a stream of resources. Its stages: `map`, `evalMap`,
-  `filter`, `flatMap`, `parFlatMap`, `parEvalMap`, `parEvalMapUnordered`, `evalSink`, `parEvalSink`. Each gives an
+  stream: `Stream.resource(r)` gives one, and `scoped`, of a stream of resources. Its stages: `map`, `map`,
+  `filter`, `flatMap`, `parFlatMap`, `parEvalMap`, `parEvalMapUnordered`, `sink`, `parEvalSink`. Each gives an
   ordinary `Stream` of what it made, but `filter`. There is no way from it to an ordinary stream of its elements
   outside the streams' own package (`unchecked` is `private[streams]`).
 - `StreamServer.accepts` is a `ScopedStream[Connection]`.
@@ -211,7 +211,7 @@ one with a cast in `Stream.merge`, whose result is taken to capture anything.
 **What leaks and compiles** (a server's connection, in `shared/src/test/rejected/uncaught*`):
 
 - Wrapped in an `Option` and kept in a variable outside its stage, where the stage's function takes an `Async`
-  (`evalSink`, `evalMap`, the parallel ones): Scala 3.10.1 compiles it. The nightly of 2026-12-10 (3.11.0-RC1) rejects
+  (`sink`, `map`, the parallel ones): Scala 3.10.1 compiles it. The nightly of 2026-12-10 (3.11.0-RC1) rejects
   it, and a `List` likewise. With the plain form of function (`map`, `filter`, `flatMap`) 3.10.1 rejects it too.
 - Given to code that is not capture checked, which is taken on trust: sent to a gears channel, added to a Java
   collection, read by a future of an outer group (an explicit `(using spawn, spawn)`; gears' own
@@ -237,7 +237,7 @@ program from keeping an element itself:
 
 ```scala
 var kept: Connection = null
-Stream.resource(connection).evalMap(c => kept = c).foreachDrop
+Stream.resource(connection).map(c => kept = c).foreachDrop
 kept.read() // released
 ```
 

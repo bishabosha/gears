@@ -8,5 +8,5 @@ import gears.async.streams.net.{Connection, StreamServer}
 import gears.async.tls.{SecureConnection, TlsClient, TlsServer}
 
 def serve(listener: StreamServer^, server: TlsServer^)(using Async^): Unit =
-  val all = Stream(()).repeat.evalMap(_ => Scope(server.secure(listener.accept()))).take(2).runToList
+  val all = Stream(()).repeat.map(_ => Scope(server.secure(listener.accept()))).take(2).runToList
   println(all.map(_.read()))

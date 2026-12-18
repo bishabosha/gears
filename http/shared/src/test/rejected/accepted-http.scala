@@ -30,7 +30,7 @@ def handler(ticks: Stream[Chunk[Byte]]^): HttpHandlerOf[{ticks}]^{ticks} = HttpH
     case "/ticks" => HttpResponse(200, Nil, HttpBody.Streamed(ticks))
     case "/echo"  => HttpResponse(200, Nil, HttpBody.Streamed(incoming.body.reads))
     case "/all"   => HttpResponse(200, Nil, HttpBody.Bytes(Http1.all(incoming.body)))
-    case "/ws"    => WebSocket.accept(incoming.head)(socket => socket.messages.evalSink(socket.send).foreachDrop)
+    case "/ws"    => WebSocket.accept(incoming.head)(socket => socket.messages.sink(socket.send).foreachDrop)
     case _        => HttpResponse(404)
 
 // The request whole, and what is made of its body by reading it.

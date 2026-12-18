@@ -7,5 +7,5 @@ import gears.async.streams.{Chunk, Scope, Stream}
 import gears.async.streams.net.{Connection, StreamServer}
 
 def serve(server: StreamServer^)(using Async^): Unit =
-  val all: List[Connection] = Stream(()).repeat.evalMap(_ => Scope(server.accept())).take(8).runToList
+  val all: List[Connection] = Stream(()).repeat.map(_ => Scope(server.accept())).take(8).runToList
   println(all.head.read())

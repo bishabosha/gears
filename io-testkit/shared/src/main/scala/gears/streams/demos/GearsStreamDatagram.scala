@@ -65,11 +65,11 @@ object GearsStreamDatagram {
     import support.console.printLine
     val request = Text.encode(message, StandardCharsets.UTF_8)
     val sending = report(s"Connected datagram socket to ${socket.peer}") ++
-      Stream(request).evalSink(socket.send(_)) ++
+      Stream(request).sink(socket.send(_)) ++
       report(s"Sent datagram of ${request.size} bytes.")
     val receiving = socket.receives
       .take(1)
-      .evalSink { reply =>
+      .sink { reply =>
         printLine(s"Received datagram of ${reply.size} bytes: `${Text.decode(reply, StandardCharsets.UTF_8)}`")
       }
     sending
@@ -99,12 +99,12 @@ object GearsStreamDatagram {
   ): Unit = {
     import support.console.printLine
     val echoing = socket.receives
-      .evalMap { packet =>
+      .map { packet =>
         val text = Text.decode(packet.bytes, StandardCharsets.UTF_8)
         printLine(s"Received datagram of ${packet.bytes.size} bytes from ${packet.remote}: `$text`")
         packet // back to its sender
       }
-      .evalSink(socket.send(_))
+      .sink(socket.send(_))
     (report(s"Datagram socket ${socket.address} is now waiting for messages.") ++ echoing).foreachDrop
   }
 }

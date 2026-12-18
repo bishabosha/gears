@@ -51,7 +51,7 @@ object GearsStreamWhois {
     Stream
       .eval(tcp.resolve(host)) // a failed lookup fails the stream
       .flatMap(addresses => Stream(addresses*))
-      .evalSink { address =>
+      .sink { address =>
         count += 1
         printLine(s"${address.protocol} $address")
       }

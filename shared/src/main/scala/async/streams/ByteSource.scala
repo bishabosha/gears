@@ -73,7 +73,7 @@ trait ByteSink:
   /** Writes a stream's chunks, in order, and emits nothing: `write` for a stream, which fails as a write does. The
     * output is not ended when the stream is.
     */
-  def writes(upstream: Stream[Chunk[Byte]]^): Stream[Nothing]^{upstream, this} = upstream.evalSink(write)
+  def writes(upstream: Stream[Chunk[Byte]]^): Stream[Nothing]^{upstream, this} = upstream.sink(write)
 
 object ByteSource:
 

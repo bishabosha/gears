@@ -10,5 +10,5 @@ import gears.async.streams.net.{Connection, StreamServer}
 def serve(server: StreamServer^)(using Async^): Unit =
   Async.group: spawn ?=>
     Stream(()).repeat
-      .evalSink(_ => Scope { val c = server.accept(); Future({ c.read(); () })(using spawn, spawn); () })
+      .sink(_ => Scope { val c = server.accept(); Future({ c.read(); () })(using spawn, spawn); () })
       .foreachDrop

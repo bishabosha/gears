@@ -61,7 +61,7 @@ object GearsStreamFile {
       val writing = Stream
         .of(bytes)
         .repeat
-        .evalSink { message =>
+        .sink { message =>
           sink.write(message) // returns once the FIFO has taken all of it
           printLine(s"actually wrote ${message.size} bytes")
         }
