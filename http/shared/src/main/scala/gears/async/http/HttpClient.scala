@@ -6,6 +6,7 @@ import gears.async.io.IpStreams
 import gears.async.io.Resolving
 import gears.async.io.SocketOptions
 import gears.async.streams.ByteSource
+import gears.async.streams.Chunk
 import gears.async.streams.Pool
 import gears.async.streams.Scope
 import gears.async.streams.StreamApp
@@ -330,7 +331,7 @@ object HttpClient:
       opened.incrementAndGet()
       kept.writeWithin(settings.writeTimeout)
       if second then
-        val http2 = new Http2(kept, client = true, Array.emptyByteArray, 64 * 1024)
+        val http2 = new Http2(kept, client = true, Chunk.empty, 64 * 1024)
         http2.within(settings.responseTimeout, settings.bodyTimeout)
         http2.pinging(settings.keepAlive)
         http2.sendingWithin(settings.writeTimeout)

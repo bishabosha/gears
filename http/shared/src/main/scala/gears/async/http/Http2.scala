@@ -3,14 +3,15 @@ package gears.async.http
 import gears.async.Async
 import gears.async.Future
 import gears.async.Semaphore
+import gears.async.streams.Binary
 import gears.async.streams.ByteChunk
+import gears.async.streams.ByteReader
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
 import gears.async.streams.Scope
 import gears.async.streams.net.Connection
 import gears.async.uninterruptible
 
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets.ISO_8859_1
 import java.util.ArrayDeque
@@ -65,16 +66,11 @@ final class Http2Refused(message: String) extends IOException(message)
   * A frame that has something to answer, as a ping has, is answered by whoever read it, before it reads on. A peer that
   * will not read while it writes can so hold a connection up: nothing here reads and writes at once for one waiter.
   */
-private[http] final class Http2(lent: Connection^, client: Boolean, already: Array[Byte], maxHead: Int):
+private[http] final class Http2(connection: Connection^, client: Boolean, already: Chunk[Byte], maxHead: Int):
   import Http2.*
 
-  // Trusted: this is the connection's (`Http2^{lent}`), as are the bodies it reads, and uses it as its own within.
-  private val connection: Connection = unsafeAssumePure(lent)
-
-  // What was read from the connection and not yet taken: between `from` and `until`.
-  private var held = java.util.Arrays.copyOf(already, math.max(already.length, 32 * 1024))
-  private var from = 0
-  private var until = already.length
+  // What was read from the connection and not yet taken: it begins with `already`.
+  private val reader = ByteReader(connection, already)
 
   // Under this object's lock, all that follows.
   private val streams = HashMap[Int, Flow]()
@@ -102,7 +98,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
 
   /** A stream, as this end keeps track of it. */
   private final class Flow(val id: Int, var sendWindow: Long):
-    val inbound = ArrayDeque[Array[Byte]]()
+    val inbound = ArrayDeque[Chunk[Byte]]()
     var head: Seq[Header] | Null = null
     var trailers = Seq.empty[Header] // what came after the body
     var ended = false // the peer has sent all it will
@@ -241,7 +237,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       }
       if gone then fail(new IOException(s"The peer said nothing for $ping, and nothing to a ping for as long"))
       else if ask then
-        try write(Ping, 0, 0, new Array[Byte](8))
+        try write(Ping, 0, 0, ByteChunk.wrap(new Array[Byte](8)))
         catch case e: IOException => fail(e)
 
   private def waitingUntil(flow: Flow, limit: FiniteDuration | Null): Unit =
@@ -301,53 +297,34 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     spare -= 1
     if spare < 0 then error(s"More $what than a peer has any use for", EnhanceYourCalm)
 
-  /** Whether `count` bytes are held: with less, more is read until they are, or the connection ends. */
-  private def need(count: Int)(using Async^): Boolean =
-    while until - from < count do
-      val chunk = connection.readOrNull()
-      if chunk == null then return false
-      val size = chunk.size
-      if from == until then
-        from = 0
-        until = 0
-      if held.length - until < size then
-        val kept = until - from
-        val room = if held.length - kept >= size then held else new Array[Byte](math.max(held.length * 2, kept + size))
-        System.arraycopy(held, from, room, 0, kept)
-        held = room
-        from = 0
-        until = kept
-      chunk.copyToArray(held, until)
-      until += size
-    true
+  /** The length a frame says it is of: the frame whose first nine bytes are held. */
+  private def length: Int = ((reader(0) & 0xff) << 16) | ((reader(1) & 0xff) << 8) | (reader(2) & 0xff)
 
-  private def int(at: Int): Int =
-    ((held(at) & 0xff) << 24) | ((held(at + 1) & 0xff) << 16) | ((held(at + 2) & 0xff) << 8) | (held(at + 3) & 0xff)
+  private def int(bytes: Chunk[Byte], at: Int): Int = Binary.decodeInt(bytes, at)
 
   /** Reads one frame and acts on it. What goes wrong with it ends the connection, the peer told why if it can be. */
   private def step()(using Async^): Unit =
     try
-      if !need(9) then
+      if !reader.need(9) then
         synchronized { finished = true }
         fail(new IOException("The connection ended"))
       else
-        val length = ((held(from) & 0xff) << 16) | ((held(from + 1) & 0xff) << 8) | (held(from + 2) & 0xff)
-        val kind = held(from + 3) & 0xff
-        val flags = held(from + 4) & 0xff
-        val stream = int(from + 5) & 0x7fffffff
+        val length = this.length
+        val kind = reader(3) & 0xff
+        val flags = reader(4) & 0xff
+        val stream = int(reader.take(9), 5) & 0x7fffffff
         if length > DefaultFrame then error(s"A frame of $length bytes", FrameSize)
-        if !need(9 + length) then
+        if !reader.need(length) then
           synchronized { finished = true }
           fail(new IOException("The connection ended in the middle of a frame"))
         else
-          val start = from + 9
-          from += 9 + length
+          val payload = reader.take(length)
           if pingEvery != null then
             synchronized {
               heard = System.nanoTime()
               asked = 0L
             }
-          frame(kind, flags, stream, start, length)
+          frame(kind, flags, stream, payload)
     catch
       case e: CancellationException => throw e
       case e: Http2Exception        =>
@@ -370,21 +347,26 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
         }
         quiet()
 
-  /** The payload of a frame that may be padded: where it begins and how long it is, the padding left out. */
-  private def unpadded(flags: Int, start: Int, length: Int): (Int, Int) =
-    if (flags & Padded) == 0 then (start, length)
+  /** The payload of a frame that may be padded, the padding left out. */
+  private def unpadded(flags: Int, payload: Chunk[Byte]): Chunk[Byte] =
+    if (flags & Padded) == 0 then payload
     else
+      val length = payload.size
       if length < 1 then error("A padded frame with no room for its padding", FrameSize)
-      val padding = held(start) & 0xff
+      val padding = payload(0) & 0xff
       if padding >= length then error("A frame with more padding than there is of it", Protocol)
-      (start + 1, length - 1 - padding)
+      payload.take(length - padding).drop(1)
 
-  private def frame(kind: Int, flags: Int, stream: Int, start: Int, length: Int)(using Async^): Unit = kind match
+  private def frame(kind: Int, flags: Int, stream: Int, payload: Chunk[Byte])(using Async^): Unit = kind match
     case Data =>
       if stream == 0 then error("Data that is of no stream", Protocol)
-      val (at, size) = unpadded(flags, start, length)
+      val length = payload.size
+      val data = unpadded(flags, payload)
+      val size = data.size
       if size == 0 && (flags & EndStream) == 0 then idle("data with nothing in it")
-      val bytes = java.util.Arrays.copyOfRange(held, at, at + size)
+      // Kept until its stream's reader takes it: a little of it is copied, so that it does not keep all of what it
+      // was read with.
+      val bytes = if size < Small then ByteChunk.wrap(data.toArray) else data
       // The whole frame counts against what there was room for, its padding too.
       val unknown = synchronized {
         val flow = streams.get(stream)
@@ -404,27 +386,24 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       if unknown then credit(null, length)
     case Headers =>
       if stream == 0 then error("Headers that are of no stream", Protocol)
-      var (at, size) = unpadded(flags, start, length)
+      var block = unpadded(flags, payload)
       if (flags & Priority) != 0 then
-        if size < 5 then error("Headers with no room for their priority", FrameSize)
-        at += 5
-        size -= 5
-      val block = new ByteArrayOutputStream(size)
-      block.write(held, at, size)
+        if block.size < 5 then error("Headers with no room for their priority", FrameSize)
+        block = block.drop(5)
       // A block that goes on does so in the frames that follow, and in nothing else.
       var whole = (flags & EndHeaders) != 0
       while !whole do
-        if !need(9) then error("The connection ended in the middle of a block of headers", Protocol)
-        val more = ((held(from) & 0xff) << 16) | ((held(from + 1) & 0xff) << 8) | (held(from + 2) & 0xff)
-        if (held(from + 3) & 0xff) != Continuation || (int(from + 5) & 0x7fffffff) != stream then
+        if !reader.need(9) then error("The connection ended in the middle of a block of headers", Protocol)
+        val more = length
+        val head = reader.take(9)
+        if (head(3) & 0xff) != Continuation || (int(head, 5) & 0x7fffffff) != stream then
           error("A block of headers with something else in the middle of it", Protocol)
         if more > DefaultFrame then error(s"A frame of $more bytes", FrameSize)
         if block.size + more > 4 * maxHead then error("A block of headers that goes on too long", EnhanceYourCalm)
-        whole = (held(from + 4) & EndHeaders) != 0
-        if !need(9 + more) then error("The connection ended in the middle of a block of headers", Protocol)
-        block.write(held, from + 9, more)
-        from += 9 + more
-      val headers = decoder.decode(block.toByteArray)
+        whole = (head(4) & EndHeaders) != 0
+        if !reader.need(more) then error("The connection ended in the middle of a block of headers", Protocol)
+        block = block ++ reader.take(more)
+      val headers = decoder.decode(block.toArray)
       val last = (flags & EndStream) != 0
       // Malformed headers end their stream and not the connection: they were decoded, so what follows still is.
       var answering: Future[Unit] | Null = null
@@ -464,16 +443,16 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
             accepted.addLast(flow)
             0
       }
-      if refused != 0 then write(ResetStream, 0, stream, intBytes(refused))
+      if refused != 0 then write(ResetStream, 0, stream, Binary.encodeInt(refused))
       if answering != null then answering.nn.cancel()
     case PriorityFrame =>
-      if length != 5 then error("A priority that is not one", FrameSize)
+      if payload.size != 5 then error("A priority that is not one", FrameSize)
       idle("priorities")
     case ResetStream =>
-      if length != 4 then error("A reset that is not one", FrameSize)
+      if payload.size != 4 then error("A reset that is not one", FrameSize)
       if stream == 0 then error("A reset of no stream", Protocol)
       idle("resets")
-      val code = int(start)
+      val code = int(payload, 0)
       val answering = synchronized {
         val flow = streams.get(stream)
         if flow != null && flow.reset == null then
@@ -488,16 +467,17 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     case Settings =>
       if stream != 0 then error("Settings that are of a stream", Protocol)
       if (flags & Ack) != 0 then
-        if length != 0 then error("An acknowledgement with something in it", FrameSize)
+        if payload.nonEmpty then error("An acknowledgement with something in it", FrameSize)
       else
         idle("settings")
+        val length = payload.size
         if length % 6 != 0 then error("Settings that are not settings", FrameSize)
         synchronized {
           peerSettled = true
-          var at = start
-          while at < start + length do
-            val id = ((held(at) & 0xff) << 8) | (held(at + 1) & 0xff)
-            val value = int(at + 2)
+          var at = 0
+          while at < length do
+            val id = ((payload(at) & 0xff) << 8) | (payload(at + 1) & 0xff)
+            val value = int(payload, at + 2)
             id match
               case 3 => peerStreams = if value < 0 then Int.MaxValue else value
               case 4 =>
@@ -516,18 +496,18 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
               case _ => () // the table's size, which nothing is written with; and what is not known
             at += 6
         }
-        write(Settings, Ack, 0, Array.emptyByteArray)
+        write(Settings, Ack, 0, Chunk.empty)
     case PushPromise => error("A push, which was not asked for", Protocol)
     case Ping        =>
-      if length != 8 then error("A ping that is not one", FrameSize)
+      if payload.size != 8 then error("A ping that is not one", FrameSize)
       if stream != 0 then error("A ping that is of a stream", Protocol)
       if (flags & Ack) == 0 then
         idle("pings")
-        write(Ping, Ack, 0, java.util.Arrays.copyOfRange(held, start, start + 8))
+        write(Ping, Ack, 0, payload)
     case GoAway =>
-      if length < 8 then error("A leave-taking that is not one", FrameSize)
-      val last = int(start) & 0x7fffffff
-      val code = int(start + 4)
+      if payload.size < 8 then error("A leave-taking that is not one", FrameSize)
+      val last = int(payload, 0) & 0x7fffffff
+      val code = int(payload, 4)
       synchronized {
         peerLeft = last
         // What the peer will not go on with was never begun there.
@@ -540,8 +520,8 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
           }
       }
     case WindowUpdate =>
-      if length != 4 then error("A window update that is not one", FrameSize)
-      val more = int(start) & 0x7fffffff
+      if payload.size != 4 then error("A window update that is not one", FrameSize)
+      val more = int(payload, 0) & 0x7fffffff
       if more == 0 then error("A window update of nothing", Protocol)
       synchronized {
         // Room is given back for data that was sent, and for streams begun: a peer with more of it to give than
@@ -569,11 +549,10 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     * cancelled writer is not kept waiting on the peer: the write is interrupted, and if that cut a frame short the
     * connection is given up, for all who wait on it, and reset.
     */
-  private def put(bytes: Array[Byte])(using Async^): Unit =
+  private def put(frames: Chunk[Byte])(using Async^): Unit =
     val guard = writing.acquire()
     var whole = false
     try
-      val frames = ByteChunk.wrap(bytes)
       if stallWithin != null then
         uninterruptible:
           connection.write(frames)
@@ -594,25 +573,23 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
         throw e
     finally guard.release()
 
-  private def header(into: Array[Byte], at: Int, length: Int, kind: Int, flags: Int, stream: Int): Unit =
-    into(at) = (length >>> 16).toByte
-    into(at + 1) = (length >>> 8).toByte
-    into(at + 2) = length.toByte
-    into(at + 3) = kind.toByte
-    into(at + 4) = flags.toByte
-    into(at + 5) = (stream >>> 24).toByte
-    into(at + 6) = (stream >>> 16).toByte
-    into(at + 7) = (stream >>> 8).toByte
-    into(at + 8) = stream.toByte
+  /** A frame: the nine bytes that say what it is, and then `payload` as it is. */
+  private def framed(kind: Int, flags: Int, stream: Int, payload: Chunk[Byte]): Chunk[Byte] =
+    val length = payload.size
+    val head = new Array[Byte](9)
+    head(0) = (length >>> 16).toByte
+    head(1) = (length >>> 8).toByte
+    head(2) = length.toByte
+    head(3) = kind.toByte
+    head(4) = flags.toByte
+    head(5) = (stream >>> 24).toByte
+    head(6) = (stream >>> 16).toByte
+    head(7) = (stream >>> 8).toByte
+    head(8) = stream.toByte
+    ByteChunk.wrap(head) ++ payload
 
-  private def framed(kind: Int, flags: Int, stream: Int, payload: Array[Byte], offset: Int, length: Int): Array[Byte] =
-    val bytes = new Array[Byte](9 + length)
-    header(bytes, 0, length, kind, flags, stream)
-    System.arraycopy(payload, offset, bytes, 9, length)
-    bytes
-
-  private def write(kind: Int, flags: Int, stream: Int, payload: Array[Byte])(using Async^): Unit =
-    put(framed(kind, flags, stream, payload, 0, payload.length))
+  private def write(kind: Int, flags: Int, stream: Int, payload: Chunk[Byte])(using Async^): Unit =
+    put(framed(kind, flags, stream, payload))
 
   /** Tells the peer that this end is leaving, and why: no stream after the last it began is gone on with. */
   def goAway(code: Int = NoError)(using Async^): Unit =
@@ -620,26 +597,24 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       refusing = true
       lastPeerStream
     }
-    write(GoAway, 0, 0, intBytes(last) ++ intBytes(code))
+    write(GoAway, 0, 0, Binary.encodeInt(last) ++ Binary.encodeInt(code))
 
   /** Writes a block of headers, in as many frames as the peer's frames take it in: one after another, with nothing
     * between them.
     */
   private def putHeaders(stream: Int, headers: Seq[Header], last: Boolean)(using Async^): Unit =
     if !headers.forall(Http2.sendable) then throw new IllegalArgumentException("A header that cannot be written")
-    val block = encoder.encode(headers)
+    var block = ByteChunk.wrap(encoder.encode(headers))
     val most = synchronized(peerFrame)
-    val out = new ByteArrayOutputStream(block.length + 18)
-    var offset = 0
+    var frames = Chunk.empty[Byte]
     var first = true
-    while first || offset < block.length do
-      val size = math.min(most, block.length - offset)
-      val whole = offset + size == block.length
-      val flags = (if whole then EndHeaders else 0) | (if first && last then EndStream else 0)
-      out.write(framed(if first then Headers else Continuation, flags, stream, block, offset, size))
-      offset += size
+    while first || block.nonEmpty do
+      val (piece, rest) = block.splitAt(most)
+      val flags = (if rest.isEmpty then EndHeaders else 0) | (if first && last then EndStream else 0)
+      frames = frames ++ framed(if first then Headers else Continuation, flags, stream, piece)
+      block = rest
       first = false
-    put(out.toByteArray)
+    put(frames)
     if last then
       synchronized {
         val flow = streams.get(stream)
@@ -647,9 +622,9 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       }
 
   /** Writes `bytes` as the data of `flow`, as the peer has room for it, waiting where it has none. */
-  private def putData(flow: Flow, bytes: Array[Byte], last: Boolean)(using Async^): Unit =
-    var offset = 0
-    while offset < bytes.length do
+  private def putData(flow: Flow, bytes: Chunk[Byte], last: Boolean)(using Async^): Unit =
+    var left = bytes
+    while left.nonEmpty do
       val stall = stallWithin
       if stall != null then synchronized { flow.sendDue = System.nanoTime() + stall.toNanos }
       await(dead || flow.reset != null || (sendWindow > 0 && flow.sendWindow > 0) || flow.sendLate)
@@ -662,24 +637,25 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
         if late && !(sendWindow > 0 && flow.sendWindow > 0) then
           throw new TimeoutException(s"The peer made no room for more of the stream within $stall")
         val size =
-          math.min(math.min(bytes.length - offset, peerFrame).toLong, math.min(sendWindow, flow.sendWindow)).toInt
+          math.min(math.min(left.size, peerFrame).toLong, math.min(sendWindow, flow.sendWindow)).toInt
         sendWindow -= size
         flow.sendWindow -= size
         size
       }
-      val end = last && offset + size == bytes.length
-      put(framed(Data, if end then EndStream else 0, flow.id, bytes, offset, size))
+      val (piece, rest) = left.splitAt(size)
+      val end = last && rest.isEmpty
+      put(framed(Data, if end then EndStream else 0, flow.id, piece))
       synchronized {
         dataSent += 1
         if end then flow.sent = true
       }
-      offset += size
-    if last && bytes.length == 0 then
+      left = rest
+    if last && bytes.isEmpty then
       synchronized {
         if flow.reset != null then throw flow.reset.nn
         if failure != null then throw failure.nn
       }
-      write(Data, EndStream, flow.id, Array.emptyByteArray)
+      write(Data, EndStream, flow.id, Chunk.empty)
       synchronized(flow.sent = true)
 
   /** Says that `count` bytes were taken, of `flow` and of the connection: the peer is told it has room again once it is
@@ -703,10 +679,8 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
       (ofStream, ofAll)
     }
     if ofStream > 0 || ofAll > 0 then
-      val out = new ByteArrayOutputStream(26)
-      if ofAll > 0 then out.write(framed(WindowUpdate, 0, 0, intBytes(ofAll), 0, 4))
-      if ofStream > 0 then out.write(framed(WindowUpdate, 0, flow.nn.id, intBytes(ofStream), 0, 4))
-      put(out.toByteArray)
+      val all = if ofAll > 0 then framed(WindowUpdate, 0, 0, Binary.encodeInt(ofAll)) else Chunk.empty
+      put(if ofStream > 0 then all ++ framed(WindowUpdate, 0, flow.nn.id, Binary.encodeInt(ofStream)) else all)
 
   /** What the peer sends of a stream, as it comes. */
   private final class Body(flow: Flow, tunnel: Boolean = false) extends ReceivedBody:
@@ -731,18 +705,16 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
         else if flow.reset != null then throw flow.reset.nn
         else throw failure.nn
       }
-      if bytes == null then null
-      else
-        credit(flow, bytes.length)
-        ByteChunk.wrap(bytes)
+      if bytes != null then credit(flow, bytes.size)
+      bytes
 
   /** Where a body is written, as the data of a stream. */
   private final class Sink(flow: Flow) extends Http1.Framed:
     def write(bytes: Chunk[Byte])(using Async^): Unit =
-      if bytes.size > 0 then putData(flow, bytes.toArray, last = false)
+      if bytes.nonEmpty then putData(flow, bytes, last = false)
     def end(trailers: Seq[Header] = Nil)(using Async^): Unit =
       val sent = plain(trailers)
-      if sent.isEmpty then putData(flow, Array.emptyByteArray, last = true)
+      if sent.isEmpty then putData(flow, Chunk.empty, last = true)
       else putHeaders(flow.id, sent, last = true)
 
   /** A stream as a connection, for the protocol it was asked for as: what is read is what the peer sends of it, and
@@ -756,9 +728,9 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     def readOrNull()(using Async^): Chunk[Byte] | Null = source.readOrNull()
     def write(bytes: Chunk[Byte])(using Async^): Unit =
       if synchronized(flow.sent) then throw new IOException("Nothing more is written of a stream that was ended")
-      if bytes.size > 0 then putData(flow, bytes.toArray, last = false)
+      if bytes.nonEmpty then putData(flow, bytes, last = false)
     def endOfOutput()(using Async^): Unit =
-      if !synchronized(flow.sent) then putData(flow, Array.emptyByteArray, last = true)
+      if !synchronized(flow.sent) then putData(flow, Chunk.empty, last = true)
     def abandon(): Unit = synchronized { flow.dropped = true }
     def reset(): Unit = synchronized { flow.dropped = true }
     def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = connection.localAddress
@@ -783,35 +755,32 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
         flow.released = true
         streams.remove(flow.id)
         var left = 0
-        flow.inbound.forEach(bytes => left += bytes.length)
+        flow.inbound.forEach(bytes => left += bytes.size)
         flow.inbound.clear()
         // Told unless both ends have sent all they will: a stream one end has not ended is cut, and is said to be.
         ((flow.dropped || !(flow.ended && flow.sent)) && flow.reset == null && failure == null, left)
     }
     try
-      if tell then write(ResetStream, 0, flow.id, intBytes(code))
+      if tell then write(ResetStream, 0, flow.id, Binary.encodeInt(code))
       if left > 0 then credit(null, left)
     catch case _: IOException => () // of a connection that is gone
     told()
 
   private def start()(using Async^): Unit =
-    val out = new ByteArrayOutputStream(64)
-    if client then out.write(Preface, 0, Preface.length)
-    val settings = new ByteArrayOutputStream(24)
+    var settings = Chunk.empty[Byte]
     def setting(id: Int, value: Int): Unit =
-      settings.write(id >>> 8)
-      settings.write(id)
-      settings.write(intBytes(value), 0, 4)
+      settings = settings ++ ByteChunk.wrap(Array((id >>> 8).toByte, id.toByte)) ++ Binary.encodeInt(value)
     if client then setting(2, 0) // nothing is to be pushed
     else
       setting(3, Streams)
       if tunnelling then setting(8, 1) // a stream may be asked for as another protocol's
     setting(4, Window)
     setting(6, maxHead)
-    val payload = settings.toByteArray
-    out.write(framed(Settings, 0, 0, payload, 0, payload.length))
-    out.write(framed(WindowUpdate, 0, 0, intBytes(ConnectionWindow - DefaultWindow), 0, 4))
-    put(out.toByteArray)
+    val preface = if client then ByteChunk.wrap(Preface) else Chunk.empty
+    put(
+      preface ++ framed(Settings, 0, 0, settings) ++
+        framed(WindowUpdate, 0, 0, Binary.encodeInt(ConnectionWindow - DefaultWindow))
+    )
 
   // ---- A client's
 
@@ -964,10 +933,9 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
   )(using
       Async^
   ): Unit =
-    if !need(Preface.length) then throw new IOException("The connection ended before it began")
-    if !prefaced(held, from, Preface.length) then
+    if !reader.need(Preface.length) then throw new IOException("The connection ended before it began")
+    if !prefaced(reader.take(Preface.length)) then
       throw new Http2Exception("A connection that does not begin as HTTP/2 does", Protocol)
-    from += Preface.length
     start()
     Async.group { spawn ?=>
       var more = true
@@ -1054,7 +1022,7 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
     request match
       case None =>
         // Not a request: the stream is given up, and the connection is not.
-        write(ResetStream, 0, flow.id, intBytes(Protocol))
+        write(ResetStream, 0, flow.id, Binary.encodeInt(Protocol))
       case Some((request, body)) =>
         // The request's own scope: its body is of it, and so may its answer be, which is written before it ends.
         Scope:
@@ -1107,6 +1075,13 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
               answer.body.writeTo(new Sink(flow))
 
 private[http] object Http2:
+
+  /** Whether `bytes` are those a client's connection begins with, as far as they go. */
+  private[http] def prefaced(bytes: Chunk[Byte]): Boolean =
+    val count = math.min(bytes.size, Preface.length)
+    var i = 0
+    while i < count && bytes(i) == Preface(i) do i += 1
+    i == count
 
   /** Whether the `count` bytes of `bytes` from `at` are those a client's connection begins with, as far as they go. */
   private[http] def prefaced(bytes: Array[Byte], at: Int, count: Int): Boolean =
@@ -1185,8 +1160,8 @@ private[http] object Http2:
     case 13 => "HTTP_1_1_REQUIRED"
     case _  => s"error $code"
 
-  private def intBytes(value: Int): Array[Byte] =
-    Array((value >>> 24).toByte, (value >>> 16).toByte, (value >>> 8).toByte, value.toByte)
+  /** Data shorter than this is copied as it is kept for its stream. */
+  private inline val Small = 1024
 
   /** The headers that are of a connection, and not of a message: HTTP/2 has none of them. */
   private val OfConnection =

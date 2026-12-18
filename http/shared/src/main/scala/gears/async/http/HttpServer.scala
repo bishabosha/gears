@@ -295,16 +295,15 @@ object HttpServer:
       case secured: SecureConnection => secured.protocol.contains("h2")
       case _                         => false
     connection.writeWithin(settings.writeTimeout)
-    var seen = Array.emptyByteArray
+    var seen = Chunk.empty[Byte]
     var matching = !secure && !agreed
-    while matching && seen.length < Http2.Preface.length do
+    while matching && seen.size < Http2.Preface.length do
       val chunk = connection.readOrNull()
       if chunk == null then matching = false
       else
-        seen = seen ++ chunk.toArray
-        val most = math.min(seen.length, Http2.Preface.length)
-        matching = Http2.prefaced(seen, 0, most)
-    if agreed || (matching && seen.length >= Http2.Preface.length) then
+        seen = seen ++ chunk
+        matching = Http2.prefaced(seen)
+    if agreed || (matching && seen.size >= Http2.Preface.length) then
       val http2 = new Http2(connection, client = false, seen, settings.maxHead)
       http2.pinging(settings.keepAlive)
       http2.sendingWithin(settings.writeTimeout)

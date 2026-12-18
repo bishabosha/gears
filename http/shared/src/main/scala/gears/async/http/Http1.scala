@@ -2,16 +2,17 @@ package gears.async.http
 
 import gears.async.Async
 import gears.async.streams.ByteChunk
+import gears.async.streams.ByteReader
 import gears.async.streams.ByteSink
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
+import gears.async.streams.Text
 import gears.async.streams.net.Connection
 
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 
 import language.experimental.captureChecking
-import caps.unsafe.unsafeAssumePure
 
 /** What a peer sent that is not HTTP, or more of it than is taken: a head that is malformed or too long, a body cut
   * short. `status` is what a server answers a client with for it.
@@ -35,56 +36,25 @@ final case class ResponseHead(status: Int, headers: Seq[Header], version: String
   *
   * A head is of `maxHead` bytes at most, and one that is longer fails the read with an `HttpException`.
   */
-final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[Byte] = Array.emptyByteArray):
+final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Chunk[Byte] = Chunk.empty):
   import Http1.*
 
-  // Trusted: this is the connection's (`Http1^{lent}`), as are the bodies it reads and writes, and uses it as its own
-  // within.
-  private val connection: Connection = unsafeAssumePure(lent)
-
-  // What was read from the connection and not yet taken: between `from` and `until`.
-  // It begins with `already`, which was read from the connection before this was made of it.
-  private var held = java.util.Arrays.copyOf(already, math.max(already.length, 8192))
-  private var from = 0
-  private var until = already.length
+  // What was read from the connection and not yet taken: it begins with `already`, which was read from the connection
+  // before this was made of it.
+  private val reader = ByteReader(connection, already)
   // The body being read, if one is, until it is at its end.
   private var reading: (Body^{this}) | Null = null
-  private var received = already.length.toLong
-  private var ended = false
 
   /** How many bytes the connection has been read for, so far. */
-  private[http] def bytesReceived: Long = received
+  private[http] def bytesReceived: Long = reader.received
 
   /** Whether the connection was read to its end: nothing more is to be had of it. */
-  private[http] def connectionEnded: Boolean = ended
-
-  /** Reads more from the connection, after what is held: whether there was more. */
-  private def fill()(using Async^): Boolean =
-    val chunk = connection.readOrNull()
-    if chunk == null then
-      ended = true
-      false
-    else
-      val size = chunk.size
-      received += size
-      if from == until then
-        from = 0
-        until = 0
-      if held.length - until < size then
-        val kept = until - from
-        val room = if held.length - kept >= size then held else new Array[Byte](math.max(held.length * 2, kept + size))
-        System.arraycopy(held, from, room, 0, kept)
-        held = room
-        from = 0
-        until = kept
-      chunk.copyToArray(held, until)
-      until += size
-      true
+  private[http] def connectionEnded: Boolean = reader.atEnd
 
   /** Waits for the client to send more, or to end, while nothing of a request is being read: whether it ended. What it
     * sent instead is held for the request it is of, and with something held already this does not wait.
     */
-  private[http] def gone()(using Async^): Boolean = if from < until then false else !fill()
+  private[http] def gone()(using Async^): Boolean = reader.available == 0 && !reader.fill()
 
   /** The next line, without its end, or `null` if the connection ended before any of it. A line ends with CR LF, or
     * with LF alone, as some write them. `budget` is how many bytes of the head may still be read.
@@ -93,22 +63,18 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
   private var bare = false
 
   private def line(budget: Int)(using Async^): String | Null =
-    var scanned = from
-    var found = -1
+    var found = reader.indexOf('\n')
     while found < 0 do
-      while scanned < until && held(scanned) != '\n' do scanned += 1
-      if scanned < until then found = scanned
-      else
-        if until - from > budget then throw new HttpException("The head is too long", TooLong)
-        val offset = scanned - from
-        if !fill() then
-          if until == from then return null
-          else throw new HttpException("The connection ended within a head")
-        scanned = from + offset
-    val end = if found > from && held(found - 1) == '\r' then found - 1 else found
+      val scanned = reader.available
+      if scanned > budget then throw new HttpException("The head is too long", TooLong)
+      if !reader.fill() then
+        if scanned == 0 then return null
+        else throw new HttpException("The connection ended within a head")
+      found = reader.indexOf('\n', scanned)
+    val end = if found > 0 && reader(found - 1) == '\r' then found - 1 else found
     bare = end == found
-    val text = new String(held, from, end - from, StandardCharsets.ISO_8859_1)
-    from = found + 1
+    val text = Text.decode(reader.take(end), StandardCharsets.ISO_8859_1)
+    reader.skip(found + 1 - end)
     text
 
   /** The headers that follow a first line, to the empty line that ends the head. */
@@ -216,15 +182,6 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
     val body = reading
     body != null && !body.atEnd
 
-  /** Up to `most` bytes of what is next: from what is held, and else from the connection. `null` at its end. */
-  private def some(most: Long)(using Async^): Chunk[Byte] | Null =
-    if from == until && !fill() then null
-    else
-      val count = math.min(most, (until - from).toLong).toInt
-      val bytes = java.util.Arrays.copyOfRange(held, from, from + count)
-      from += count
-      ByteChunk.wrap(bytes)
-
   private sealed trait Body extends ReceivedBody:
     def trailers: Seq[Header] = Nil
 
@@ -240,7 +197,7 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
         if reading eq this then reading = null
         null
       else
-        val bytes = some(left)
+        val bytes = reader.readOrNull(left)
         if bytes == null then throw new HttpException("The connection ended within a body")
         left -= bytes.size
         bytes
@@ -248,7 +205,7 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
   /** A body that goes on until the connection ends. */
   private final class RestBody extends Body:
     def readOrNull()(using Async^): Chunk[Byte] | Null =
-      val bytes = some(Long.MaxValue)
+      val bytes = reader.readOrNull()
       if bytes == null && (reading eq this) then reading = null
       bytes
 
@@ -289,7 +246,7 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
           if reading eq this then reading = null
           null
         else
-          val bytes = some(left)
+          val bytes = reader.readOrNull(left)
           if bytes == null then throw new HttpException("The connection ended within a body")
           left -= bytes.size
           bytes
@@ -303,12 +260,7 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
     * whatever was read from the connection after the last head and not taken. Nothing more is to be asked of this.
     */
   private[http] def upgraded(): Connection^{this} = new Connection:
-    def readOrNull()(using Async^): Chunk[Byte] | Null =
-      if from < until then
-        val kept = java.util.Arrays.copyOfRange(held, from, until)
-        from = until
-        ByteChunk.wrap(kept)
-      else connection.readOrNull()
+    def readOrNull()(using Async^): Chunk[Byte] | Null = reader.readOrNull()
     def write(bytes: Chunk[Byte])(using Async^): Unit = connection.write(bytes)
     def endOfOutput()(using Async^): Unit = connection.endOfOutput()
     def abandon(): Unit = connection.abandon()
@@ -342,7 +294,7 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
     * `Transfer-Encoding: chunked`. With `framed` false and no length the bytes are written as they are, for a body that
     * the connection's end ends.
     */
-  final class BodySink private[Http1] (length: Option[Long], framed: Boolean) extends Framed:
+  private final class BodySink(length: Option[Long], framed: Boolean) extends Framed:
     private var written = 0L
 
     def write(bytes: Chunk[Byte])(using Async^): Unit =
@@ -374,9 +326,9 @@ final class Http1(lent: Connection^, maxHead: Int = 64 * 1024, already: Array[By
             connection.write(ByteChunk.wrap(text.toString.getBytes(StandardCharsets.ISO_8859_1)))
 
   /** Where the body of the message whose head was just written is written. */
-  def bodySink(length: Option[Long], framed: Boolean = true): BodySink^{this} = new BodySink(length, framed)
+  def bodySink(length: Option[Long], framed: Boolean = true): Framed^{this} = new BodySink(length, framed)
 
-  private def copy(source: ByteSource^, sink: BodySink^)(using Async^): Unit =
+  private def copy(source: ByteSource^, sink: Framed^)(using Async^): Unit =
     var bytes = source.readOrNull()
     while bytes != null do
       sink.write(bytes)

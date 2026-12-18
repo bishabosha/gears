@@ -7,6 +7,7 @@ import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
 import gears.async.streams.ByteChunk
+import gears.async.streams.Chunk
 import gears.async.streams.Scope
 import gears.async.streams.Shutdown
 import gears.async.streams.Stream
@@ -236,7 +237,7 @@ class Http2Suite extends IoSuite:
         assertEquals(client.opened, 1)
         // And one that has the head of a response and reads no more of it: nothing answers for it.
         Scope:
-          val http2 = new Http2(tcp.connect(address), client = true, Array.emptyByteArray, 64 * 1024)
+          val http2 = new Http2(tcp.connect(address), client = true, Chunk.empty, 64 * 1024)
           val answer = http2.exchange(HttpRequest("GET", "http", authority, "/held", Nil, HttpBody.Empty))
           assertEquals(answer.status, 200)
           val began = System.nanoTime()

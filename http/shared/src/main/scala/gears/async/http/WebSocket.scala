@@ -3,7 +3,9 @@ package gears.async.http
 import gears.async.Async
 import gears.async.Semaphore
 import gears.async.streams.ByteChunk
+import gears.async.streams.ByteReader
 import gears.async.streams.ByteSource
+import gears.async.streams.Chunk
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
@@ -15,7 +17,6 @@ import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets.UTF_8
 
 import language.experimental.captureChecking
-import caps.unsafe.unsafeAssumePure
 
 /** What is sent over a web socket, whole: text, or bytes. */
 enum WebSocketMessage:
@@ -55,7 +56,7 @@ final class WebSocketException(message: String, val code: Int) extends IOExcepti
   * each does only if asked (`compress`). `maxMessage` is then of a message as it was before it was compressed.
   */
 final class WebSocket private[http] (
-    lent: Connection^,
+    connection: Connection^,
     client: Boolean,
     val protocol: Option[String],
     maxMessage: Int,
@@ -63,13 +64,8 @@ final class WebSocket private[http] (
 ):
   import WebSocket.*
 
-  // Trusted: the socket is the connection's (`WebSocket^{lent}`), and uses it as its own within.
-  private val connection: Connection = unsafeAssumePure(lent)
-
-  // What was read from the connection and not yet taken: between `from` and `until`.
-  private var held = new Array[Byte](4096)
-  private var from = 0
-  private var until = 0
+  // What was read from the connection and not yet taken.
+  private val reader = ByteReader(connection)
 
   private val writing = Semaphore(1) // one frame at a time, whoever writes it
   private val masks = new java.util.Random()
@@ -95,35 +91,10 @@ final class WebSocket private[http] (
   /** The code and the reason the other end closed with, once it has: 1005 where it gave no code. */
   def closedWith: Option[(Int, String)] = peerClose
 
-  /** Makes `count` bytes be held, reading more: whether there were that many before the connection ended. */
-  private def fill(count: Int)(using Async^): Boolean =
-    if held.length - from < count then
-      val room = new Array[Byte](math.max(count, held.length))
-      System.arraycopy(held, from, room, 0, until - from)
-      until -= from
-      from = 0
-      held = room
-    var open = true
-    while open && until - from < count do
-      val chunk = connection.readOrNull()
-      if chunk == null then open = false
-      else
-        val size = chunk.size
-        if held.length - until < size then
-          val room = new Array[Byte](math.max(held.length * 2, until - from + size))
-          System.arraycopy(held, from, room, 0, until - from)
-          until -= from
-          from = 0
-          held = room
-        chunk.copyToArray(held, until)
-        until += size
-    until - from >= count
-
-  private def take(count: Int)(using Async^): Array[Byte] =
-    if !fill(count) then throw new WebSocketException("The connection ended within a frame", 1006)
-    val bytes = java.util.Arrays.copyOfRange(held, from, from + count)
-    from += count
-    bytes
+  /** The next `count` bytes, which a frame that was begun has. */
+  private def take(count: Int)(using Async^): Chunk[Byte] =
+    if !reader.need(count) then throw new WebSocketException("The connection ended within a frame", 1006)
+    reader.take(count)
 
   /** Ends the socket for what the other end did, telling it why, and fails. */
   private def refuse(code: Int, why: String)(using Async^): Nothing =
@@ -135,13 +106,13 @@ final class WebSocket private[http] (
     * connection ended where a frame would begin.
     */
   private def frame()(using Async^): (Boolean, Int, Array[Byte]) | Null =
-    if !fill(2) then
-      if until > from then throw new WebSocketException("The connection ended within a frame", 1006)
+    if !reader.need(2) then
+      if reader.available > 0 then throw new WebSocketException("The connection ended within a frame", 1006)
       null
     else
-      val first = held(from) & 0xff
-      val second = held(from + 1) & 0xff
-      from += 2
+      val first = reader(0) & 0xff
+      val second = reader(1) & 0xff
+      reader.skip(2)
       val last = (first & 0x80) != 0
       val kind = first & 0x0f
       // The first of the three spare bits says that a message is compressed, on the frame that begins it.
@@ -159,17 +130,15 @@ final class WebSocket private[http] (
         case 127 =>
           val bytes = take(8)
           if bytes(0) < 0 then refuse(1002, "A frame of a length that is not one")
-          bytes.foldLeft(0L)((sum, b) => (sum << 8) | (b & 0xffL))
+          var sum = 0L
+          bytes.foreach(b => sum = (sum << 8) | (b & 0xffL))
+          sum
         case short => short.toLong
       if kind >= 8 && (length > 125 || !last) then refuse(1002, "A control frame that is long, or in pieces")
       if length > maxMessage then refuse(1009, s"A frame of $length bytes, where $maxMessage is the most")
       val mask = if masked then take(4) else null
-      val payload = take(length.toInt)
-      if mask != null then
-        var i = 0
-        while i < payload.length do
-          payload(i) = (payload(i) ^ mask(i & 3)).toByte
-          i += 1
+      val payload = take(length.toInt).toArray
+      if mask != null then xor(payload, 0, payload, 0, payload.length, mask(0), mask(1), mask(2), mask(3))
       (last, kind, payload)
 
   /** `payload` compressed, as a message's is: flushed, and without the four bytes every flush ends with. The writer's,
@@ -235,34 +204,36 @@ final class WebSocket private[http] (
   private def framed(kind: Int, payload: Array[Byte], marked: Boolean)(using Async^): Unit =
     val length = payload.length
     val extended = if length < 126 then 0 else if length < 65536 then 2 else 8
-    val bytes = new Array[Byte](2 + extended + (if client then 4 else 0) + length)
-    bytes(0) = (0x80 | (if marked then 0x40 else 0) | kind).toByte
     val masking = if client then 0x80 else 0
-    var at = 2
+    // A client's frame is one array, the payload masked into it; a server's is its few bytes and then the payload
+    // as it is.
+    val head = 2 + extended + (if client then 4 else 0)
+    val bytes = new Array[Byte](if client then head + length else head)
+    bytes(0) = (0x80 | (if marked then 0x40 else 0) | kind).toByte
     if extended == 0 then bytes(1) = (masking | length).toByte
     else if extended == 2 then
       bytes(1) = (masking | 126).toByte
       bytes(2) = (length >>> 8).toByte
       bytes(3) = length.toByte
-      at = 4
     else
       bytes(1) = (masking | 127).toByte
       var i = 0
       while i < 8 do
         bytes(2 + i) = (length.toLong >>> (8 * (7 - i))).toByte
         i += 1
-      at = 10
     if client then
-      val mask = new Array[Byte](4)
-      masks.nextBytes(mask)
-      System.arraycopy(mask, 0, bytes, at, 4)
-      at += 4
-      var i = 0
-      while i < length do
-        bytes(at + i) = (payload(i) ^ mask(i & 3)).toByte
-        i += 1
-    else System.arraycopy(payload, 0, bytes, at, length)
-    connection.write(ByteChunk.wrap(bytes))
+      val mask = masks.nextInt()
+      val m0 = (mask >>> 24).toByte
+      val m1 = (mask >>> 16).toByte
+      val m2 = (mask >>> 8).toByte
+      val m3 = mask.toByte
+      bytes(head - 4) = m0
+      bytes(head - 3) = m1
+      bytes(head - 2) = m2
+      bytes(head - 1) = m3
+      xor(payload, 0, bytes, head, length, m0, m1, m2, m3)
+      connection.write(ByteChunk.wrap(bytes))
+    else connection.write(ByteChunk.wrap(bytes) ++ ByteChunk.wrap(payload))
 
   private def text(bytes: Array[Byte])(using Async^): String =
     val decoder =
@@ -377,6 +348,31 @@ final class WebSocket private[http] (
       write(Close, payload)
 
 object WebSocket:
+
+  /** The `length` bytes of `from` at `at`, each with its byte of the mask, put in `into` at `to`: four at a time. */
+  private def xor(
+      from: Array[Byte],
+      at: Int,
+      into: Array[Byte],
+      to: Int,
+      length: Int,
+      m0: Byte,
+      m1: Byte,
+      m2: Byte,
+      m3: Byte
+  ): Unit =
+    var i = 0
+    val whole = length & ~3
+    while i < whole do
+      into(to + i) = (from(at + i) ^ m0).toByte
+      into(to + i + 1) = (from(at + i + 1) ^ m1).toByte
+      into(to + i + 2) = (from(at + i + 2) ^ m2).toByte
+      into(to + i + 3) = (from(at + i + 3) ^ m3).toByte
+      i += 4
+    if i < length then into(to + i) = (from(at + i) ^ m0).toByte
+    if i + 1 < length then into(to + i + 1) = (from(at + i + 1) ^ m1).toByte
+    if i + 2 < length then into(to + i + 2) = (from(at + i + 2) ^ m2).toByte
+
   private inline val Continuation = 0
   private inline val Text = 1
   private inline val Binary = 2

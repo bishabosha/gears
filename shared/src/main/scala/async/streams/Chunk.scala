@@ -91,6 +91,19 @@ sealed trait Chunk[+A]:
             (conc.left ++ first, rest)
         case leaf: Chunk.Leaf[A @unchecked] => (leaf.slice(0, n), leaf.slice(n, leaf.size - n))
 
+  /** Where `elem` first is, from `from` on: -1 if it is not there. */
+  final def indexOf[B >: A](elem: B, from: Int = 0): Int = this match
+    case leaf: Chunk.Leaf[A @unchecked] => if from >= leaf.size then -1 else leaf.find(elem, math.max(from, 0))
+    case _                              =>
+      var before = 0
+      var found = -1
+      foreachLeaf: leaf =>
+        if found < 0 && from < before + leaf.size then
+          val at = leaf.find(elem, math.max(from - before, 0))
+          if at >= 0 then found = before + at
+        before += leaf.size
+      found
+
   final def take(n: Int): Chunk[A] = splitAt(n)._1
   final def drop(n: Int): Chunk[A] = splitAt(n)._2
 
@@ -155,6 +168,12 @@ object Chunk:
     private[streams] def slice(from: Int, length: Int): Chunk[A]
     private[streams] def copyTo[B >: A](dest: Array[B], destPos: Int): Unit
 
+    /** Where `elem` first is in the leaf, from `from` on, which is within it: -1 if it is not there. */
+    private[streams] def find(elem: Any, from: Int): Int =
+      var i = from
+      while i < size && at(i) != elem do i += 1
+      if i < size then i else -1
+
     /** The class of the array the leaf is a stretch of. */
     private[streams] def arrayClass: Class[?]
 
@@ -174,6 +193,13 @@ object Chunk:
       Array.copy(values, offset, dest, destPos, size)
     private[streams] def arrayClass: Class[?] = classOf[Array[Byte]]
     private[streams] def newArray(length: Int): Array[?] = new Array[Byte](length)
+    override private[streams] def find(elem: Any, from: Int): Int = elem match
+      case byte: Byte =>
+        var i = offset + from
+        val end = offset + size
+        while i < end && values(i) != byte do i += 1
+        if i < end then i - offset else -1
+      case _ => -1
     private[streams] def decode(charset: Charset): String = new String(values, offset, size, charset)
     private[streams] def putTo(dest: ByteBuffer^): Unit = BufferBytes.put(values, offset, size, dest)
 
