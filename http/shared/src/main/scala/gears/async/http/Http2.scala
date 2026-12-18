@@ -8,6 +8,7 @@ import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
 import gears.async.streams.Scope
 import gears.async.streams.net.Connection
+import gears.async.uninterruptible
 
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -560,10 +561,12 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
 
   // ---- Writing
 
-  /** Writes whole frames, as one write. */
+  /** Writes whole frames, as one write, which the writer's cancellation does not interrupt: the connection is every
+    * stream's, and a frame cut short by the end of one would end them all. The writer is cancelled once it is written.
+    */
   private def put(bytes: Array[Byte])(using Async^): Unit =
     val guard = writing.acquire()
-    try connection.write(ByteChunk.wrap(bytes))
+    try uninterruptible(connection.write(ByteChunk.wrap(bytes)))
     catch
       // Part of a frame may have gone: nothing more can be said over the connection, by anyone.
       case e: TimeoutException =>
