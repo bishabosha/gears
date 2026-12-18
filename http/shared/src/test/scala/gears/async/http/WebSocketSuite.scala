@@ -142,6 +142,164 @@ class WebSocketSuite extends IoSuite:
       assertEquals(ended._1, 1006, "a connection that ended, the socket not closed")
   }
 
+  private def deflating(keepsSending: Boolean = true, keepsReceiving: Boolean = true) =
+    new WebSocket.Deflate(keepsSending, keepsReceiving, "permessage-deflate")
+
+  test("compressed messages are read as the protocol writes them: whole, in pieces, and over one window or anew") {
+    Io.run(using backend):
+      val (ours, theirs) = pair()
+      val socket = new WebSocket(ours, client = true, None, 1 << 20, deflating())
+      def arrives(frames: String): Unit = theirs.write(ByteChunk.wrap(hex(frames)))
+      // The protocol's own examples (RFC 7692, 7.2.3): "Hello", then "Hello" again as the window has it.
+      arrives("c1 07 f248cdc9c90700")
+      assertEquals(socket.receive(), Text("Hello"))
+      arrives("c1 05 f200110000")
+      assertEquals(socket.receive(), Text("Hello"))
+      // In two pieces, the mark on the first alone, with a ping between; and one that is not compressed.
+      arrives("41 03 f248cd")
+      arrives("89 00")
+      arrives("80 04 c9c90700")
+      assertEquals(socket.receive(), Text("Hello"))
+      arrives("81 05 48656c6c6f")
+      assertEquals(socket.receive(), Text("Hello"))
+      // A block that says it is the last, and one that is stored and not compressed.
+      arrives("c1 08 f348cdc9c9070000")
+      assertEquals(socket.receive(), Text("Hello"))
+      arrives("c1 0b 000500faff48656c6c6f00")
+      assertEquals(socket.receive(), Text("Hello"))
+      // A window that is not kept: each message is read without the one before.
+      val (alone, other) = pair()
+      val anew = new WebSocket(alone, client = true, None, 1 << 20, deflating(keepsReceiving = false))
+      other.write(ByteChunk.wrap(hex("c1 07 f248cdc9c90700")))
+      assertEquals(anew.receive(), Text("Hello"))
+      other.write(ByteChunk.wrap(hex("c1 07 f248cdc9c90700")))
+      assertEquals(anew.receive(), Text("Hello"))
+  }
+
+  test("messages are sent compressed where that was agreed, each end reading what the other sent") {
+    Io.run(using backend):
+      for (keeps, client) <- List((true, false), (false, false), (true, true), (false, true)) do
+        val (near, far) = pair()
+        val sender = new WebSocket(near, client, None, 1 << 22, deflating(keepsSending = keeps))
+        val reader = new WebSocket(far, !client, None, 1 << 22, deflating(keepsReceiving = keeps))
+        val text = "a web socket's message, said more than once. " * 40
+        val bytes = Array.tabulate[Byte](300_000)(i => (i * 31 % 251).toByte)
+        val sending = Future:
+          sender.sendText(text)
+          sender.sendText(text) // which the window has, where it is kept
+          sender.sendText("short") // and is sent as it is
+          sender.sendBinary(bytes)
+          sender.sendText("")
+          sender.sendText(text)
+        assertEquals(reader.receive(), Text(text))
+        assertEquals(reader.receive(), Text(text))
+        assertEquals(reader.receive(), Text("short"))
+        val got = reader.receive()
+        assert(got.isInstanceOf[Binary] && java.util.Arrays.equals(got.asInstanceOf[Binary].bytes, bytes), s"$keeps")
+        assertEquals(reader.receive(), Text(""))
+        assertEquals(reader.receive(), Text(text))
+        sending.await
+      // What is written: marked and shorter than it was, the second shorter still, and a short one as it is.
+      val (ours, theirs) = pair()
+      val socket = new WebSocket(ours, client = false, None, 1 << 20, deflating())
+      val said = "said again and again, " * 20
+      socket.sendText(said)
+      val first = theirs.readOrNull().nn.toArray
+      socket.sendText(said)
+      val second = theirs.readOrNull().nn.toArray
+      assert((first(0) & 0xff) == 0xc1 && first.length < said.length / 2, shown(first.take(4)))
+      assert((second(0) & 0xff) == 0xc1 && second.length < first.length, s"${second.length} after ${first.length}")
+      socket.sendText("Hello")
+      assertEquals(shown(theirs.readOrNull().nn.toArray), "810548656c6c6f")
+  }
+
+  test("what is compressed and is not what it says, or comes to too much, ends the socket") {
+    Io.run(using backend):
+      def refused(frames: Array[Byte], most: Int = 1 << 20, agreed: Boolean = true): Int =
+        val (ours, theirs) = pair()
+        val socket = new WebSocket(ours, client = true, None, most, if agreed then deflating() else null)
+        theirs.write(ByteChunk.wrap(frames))
+        intercept[WebSocketException](socket.receive()).code
+      assertEquals(refused(hex("c1 07 f248cdc9c90700"), agreed = false), 1002, "marked, and nothing was agreed")
+      assertEquals(refused(hex("01 03 f248cd c0 04 c9c90700")), 1002, "marked on a piece that is not the first")
+      assertEquals(refused(hex("c9 00")), 1002, "a ping that is marked")
+      assertEquals(refused(hex("c1 05 ffffffffff")), 1007, "not deflate")
+      // A megabyte of zeros is a kilobyte compressed: it is told by what it comes to, and not made first.
+      val (near, far) = pair()
+      val sender = new WebSocket(near, client = false, None, 1 << 22, deflating())
+      val sending = Future(sender.sendBinary(new Array[Byte](1 << 20)))
+      val reader = new WebSocket(far, client = true, None, 64 * 1024, deflating())
+      assertEquals(intercept[WebSocketException](reader.receive()).code, 1009)
+      sending.awaitResult
+  }
+
+  test("compressing is agreed on by what is offered and what can be met, and by nothing that was not offered") {
+    def offered(extensions: String*): Option[(Boolean, Boolean, String)] =
+      val headers = extensions.map(Header("Sec-WebSocket-Extensions", _))
+      val made = WebSocket.agreed(HttpRequest("GET", "http", "localhost", "/", headers, HttpBody.Empty))
+      Option(made).map(d => (d.keepsSending, d.keepsReceiving, d.answer))
+    assertEquals(offered(), None)
+    assertEquals(offered("permessage-deflate"), Some((true, true, "permessage-deflate")))
+    assertEquals(offered("x-other, permessage-deflate; client_max_window_bits").map(_(2)), Some("permessage-deflate"))
+    assertEquals(
+      offered("permessage-deflate; server_no_context_takeover; client_no_context_takeover"),
+      Some((false, false, "permessage-deflate; server_no_context_takeover; client_no_context_takeover"))
+    )
+    // A window smaller than the only one there is cannot be had: the next offer is met, or none.
+    assertEquals(offered("permessage-deflate; server_max_window_bits=10"), None)
+    assertEquals(
+      offered("permessage-deflate; server_max_window_bits=10", "permessage-deflate; server_max_window_bits=\"15\""),
+      Some((true, true, "permessage-deflate"))
+    )
+    assertEquals(offered("permessage-deflate; unknown"), None)
+    assertEquals(offered("permessage-deflate; client_max_window_bits=7"), None)
+    assertEquals(offered("permessage-deflate; server_no_context_takeover; server_no_context_takeover"), None)
+    def answered(offering: Boolean, extensions: String*): Option[(Boolean, Boolean)] =
+      val head = ResponseHead(101, extensions.map(Header("Sec-WebSocket-Extensions", _)))
+      Option(WebSocket.answered(head, offering)).map(d => (d.keepsSending, d.keepsReceiving))
+    assertEquals(answered(true), None)
+    assertEquals(answered(true, "permessage-deflate"), Some((true, true)))
+    assertEquals(answered(true, "permessage-deflate; server_max_window_bits=12"), Some((true, true)))
+    assertEquals(answered(true, "permessage-deflate; client_no_context_takeover"), Some((false, true)))
+    assertEquals(answered(true, "permessage-deflate; server_no_context_takeover"), Some((true, false)))
+    intercept[HttpException](answered(false, "permessage-deflate"))
+    intercept[HttpException](answered(true, "permessage-deflate; client_max_window_bits=10"))
+    intercept[HttpException](answered(true, "x-other"))
+    intercept[HttpException](answered(true, "permessage-deflate, permessage-deflate"))
+  }
+
+  test("a client and a server compress a web socket's messages where both were asked to, over HTTP/1.1 and HTTP/2") {
+    Io.run(using backend):
+      def echoing(compress: Boolean): HttpHandler = HttpHandler: request =>
+        WebSocket.accept(request.head, compress = compress) { socket =>
+          socket.sendText(s"compressed: ${socket.compressed}")
+          socket.messages.foreach(socket.send)
+        }
+      for
+        second <- List(false, true)
+        (server, asking) <- List((true, true), (true, false), (false, true))
+      do
+        Scope:
+          val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+          val serving = Future(HttpServer.serve(listener, echoing(server)))
+          val authority = s"localhost:${listener.address.asInstanceOf[IpSocketAddress].port}"
+          val client = HttpClient(settings = HttpClient.Settings(priorKnowledge = second))
+          Scope:
+            val socket = WebSocket.connect(client, s"ws://$authority/", compress = asking)
+            val both = server && asking
+            assertEquals(socket.compressed, both, s"$second $server $asking")
+            assertEquals(socket.receive(), Text(s"compressed: $both"))
+            for size <- List(0, 1, 63, 64, 125, 126, 70_000, 1_000_000) do
+              val text = ("the same words, " * (size / 16 + 1)).take(size)
+              socket.sendText(text)
+              assertEquals(socket.receive(), Text(text), s"$size")
+              val bytes = Array.tabulate[Byte](size)(i => (i * 7 % 255).toByte)
+              socket.sendBinary(bytes)
+              val got = socket.receive()
+              assert(got.isInstanceOf[Binary] && java.util.Arrays.equals(got.asInstanceOf[Binary].bytes, bytes), size)
+          serving.cancel()
+  }
+
   private val handler: HttpHandler = HttpHandler: request =>
     request.target match
       case "/echo" =>

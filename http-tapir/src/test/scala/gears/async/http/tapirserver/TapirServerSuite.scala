@@ -652,12 +652,21 @@ class TapirServerSuite extends IoSuite:
         // A stream is read as it was made, and a web socket is one.
         val read = Scope(ServerSentEvents.events(get(client, "http", pressed.port, "/events?count=3")).runToList)
         assertEquals(read.map(_.data), List("event 1", "event 2", "event 3"))
-        Scope:
-          val socket = WebSocket.connect(client, s"ws://localhost:${pressed.port}/reversing")
-          socket.sendText("abc")
-          assertEquals(socket.receive(), Text("cba"))
-          socket.close(1000, "done")
-          assertEquals(socket.receive(), null)
+        // A web socket's messages are compressed for a client that offers to, and only by the server that was told.
+        for (port, offering, both) <- List(
+            (pressed.port, true, true),
+            (pressed.port, false, false),
+            (plain.port, true, false)
+          )
+        do
+          Scope:
+            val socket = WebSocket.connect(client, s"ws://localhost:$port/reversing", compress = offering)
+            assertEquals(socket.compressed, both)
+            for word <- Seq("abc", "ab" * 500) do
+              socket.sendText(word)
+              assertEquals(socket.receive(), Text(word.reverse))
+            socket.close(1000, "done")
+            assertEquals(socket.receive(), null)
   }
 
   test("an endpoint is told of the connection its request came over, and how it is secured") {

@@ -124,8 +124,9 @@ final case class TapirServer private (
   /** How long it waits on a client, and how much it takes from one (`HttpServer.Settings`). */
   def settings(settings: HttpServer.Settings): TapirServer = copy(settings = settings)
 
-  /** Compresses responses of at least `minimum` bytes for clients that accept it, and decompresses request bodies
-    * (`ContentEncoding.handler`). Off unless asked for.
+  /** Compresses responses of at least `minimum` bytes for clients that accept it, decompresses request bodies
+    * (`ContentEncoding.handler`), and compresses web socket messages for clients that offer to (`permessage-deflate`).
+    * Off unless asked for.
     */
   def compressed(minimum: Int = 1024): TapirServer = copy(compression = Some(minimum))
 
@@ -137,7 +138,7 @@ final case class TapirServer private (
       support: StreamApp.IoSupport
   )(using Scope, Async.Spawn): TapirServer.Binding =
     val shutdown = Shutdown()
-    val plain = TapirServer.handler(endpoints.toList, interceptors, shutdown)
+    val plain = TapirServer.handler(endpoints.toList, interceptors, shutdown, compressSockets = compression.isDefined)
     val handler = compression.fold(plain)(minimum => ContentEncoding.handler(plain, minimum))
     // What it listens with is its own, and is closed when it stops serving, however it does: so it is made where it
     // serves, which says here where it listens, or that it could not.
@@ -284,12 +285,14 @@ object TapirServer:
 
   /** A handler that answers each request with what `endpoints` make of it, and one that none of them takes with 404.
     * Endpoints that cannot be served, as one that reads a request's body twice, fail here. `shutdown` is the request to
-    * stop of the server it is given to, if that has one: a web socket that is open then is closed for it (1001).
+    * stop of the server it is given to, if that has one: a web socket that is open then is closed for it (1001). With
+    * `compressSockets`, web socket messages are compressed for clients that offer to.
     */
   def handler(
       endpoints: List[ServerEndpoint[GearsStreams & WebSockets, Direct]],
       interceptors: List[Interceptor[Direct]] = interceptors,
-      shutdown: Shutdown = Shutdown()
+      shutdown: Shutdown = Shutdown(),
+      compressSockets: Boolean = false
   )(using AsyncOperations, Io[RegularFiles & BlockingOps], StreamApp.IoSupport): HttpHandler =
     // What tapir says blocks, as its own reading of files does, is run as the backend runs what blocks.
     given MonadError[Direct] = DirectMonad.onBackend
@@ -330,7 +333,7 @@ object TapirServer:
               // The endpoint's answer is a web socket: whether the request asked for one is the socket's to say.
               // What listens for the answer is told as the socket opens: that is the answer, and it has no end to wait
               // for that is the request's.
-              val agreed = WebSocket.accept(request) { opened =>
+              val agreed = WebSocket.accept(request, compress = compressSockets) { opened =>
                 after.foreach(_(scala.util.Success(())))
                 socket.serve(opened)
               }

@@ -96,9 +96,62 @@ private[http] object Zlib:
       val opened = stream
       if opened != null then opened.destroy(): Unit
 
+    /** Whether the stream has read its end: Node's passes over whatever is written to it after that. */
+    def ended: Boolean =
+      val opened = stream
+      opened != null && opened.readableEnded.asInstanceOf[Boolean]
+
+    /** How many of the bytes written to it the stream has read. */
+    def taken: Long =
+      val opened = stream
+      if opened == null then 0L else opened.bytesWritten.asInstanceOf[Double].toLong
+
   /** Writes gzip, or deflate in zlib's wrapping, which is what HTTP calls `deflate`. */
   def compressor(gzip: Boolean): Coder =
     new Streamed(() => if gzip then zlib.createGzip() else zlib.createDeflate())
+
+  /** Writes deflate with no wrapping, each piece flushed (`Z_SYNC_FLUSH`), over one window for as long as it is used: a
+    * web socket's messages (RFC 7692). It is never ended, only closed.
+    */
+  def rawCompressor(): Coder = new Streamed(() => zlib.createDeflateRaw())
+
+  /** Reads deflate with no wrapping, a piece at a time, over one window for as long as it is used. A piece that ends
+    * the stream (a final block) ends the window too: what follows begins anew, in a stream of Node's of its own, as
+    * Node's passes over what is written after an end.
+    */
+  def rawDecompressor(): Coder = new Coder:
+    private var current: Streamed | Null = null
+    private var fed = 0L // into the current stream
+    private var closed = false
+
+    def apply(bytes: Array[Byte])(using Async): Array[Byte] =
+      val out = new ByteArrayOutputStream
+      var rest = bytes
+      while rest.nonEmpty do
+        var stream = current
+        if stream == null then
+          stream = new Streamed(() => zlib.createInflateRaw())
+          current = stream
+          fed = 0
+        out.write(stream(rest))
+        if !stream.ended then
+          fed += rest.length
+          rest = Array.emptyByteArray
+        else
+          // How much of this piece it read before its end: the rest is the next stream's.
+          val read = (stream.taken - fed).toInt
+          stream.close()
+          current = null
+          if read <= 0 then throw new IOException("What was compressed cannot be read: it ends where it begins")
+          rest = rest.drop(read)
+      out.toByteArray
+
+    def end()(using Async): Array[Byte] = Array.emptyByteArray
+
+    def close(): Unit = if !closed then
+      closed = true
+      val stream = current
+      if stream != null then stream.close()
 
   /** Reads gzip, deflate in zlib's wrapping, or deflate with none, which some servers send for it: told by how the
     * bytes begin. Gzip that follows gzip is read as more of the same.

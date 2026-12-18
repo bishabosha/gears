@@ -70,6 +70,65 @@ private[http] object Zlib:
       closed = true
       deflater.end()
 
+  /** Writes deflate with no wrapping, each piece flushed (`Z_SYNC_FLUSH`), over one window for as long as it is used: a
+    * web socket's messages (RFC 7692). It is never ended, only closed.
+    */
+  def rawCompressor(): Coder = new Coder:
+    private val deflater = new Deflater(Deflater.DEFAULT_COMPRESSION, true)
+    private var closed = false
+    private val buffer = new Array[Byte](8192)
+
+    def apply(bytes: Array[Byte])(using Async): Array[Byte] =
+      val out = new ByteArrayOutputStream
+      deflater.setInput(bytes)
+      var more = true
+      while more do
+        val count = deflater.deflate(buffer, 0, buffer.length, Deflater.SYNC_FLUSH)
+        out.write(buffer, 0, count)
+        more = count == buffer.length
+      out.toByteArray
+
+    def end()(using Async): Array[Byte] = Array.emptyByteArray
+
+    def close(): Unit = if !closed then
+      closed = true
+      deflater.end()
+
+  /** Reads deflate with no wrapping, a piece at a time, over one window for as long as it is used. A piece that ends
+    * the stream (a final block) ends the window too: what follows begins anew.
+    */
+  def rawDecompressor(): Coder = new Coder:
+    private val inflater = new Inflater(true)
+    private var closed = false
+    private val buffer = new Array[Byte](8192)
+
+    def apply(bytes: Array[Byte])(using Async): Array[Byte] =
+      val out = new ByteArrayOutputStream
+      inflater.setInput(bytes)
+      try
+        var more = true
+        while more do
+          val count = inflater.inflate(buffer)
+          out.write(buffer, 0, count)
+          if inflater.needsDictionary() then throw new IOException("What was compressed cannot be read: a dictionary")
+          if inflater.finished() then
+            // A final block: what is left of the piece, and what comes after, is a stream of its own.
+            val left = inflater.getRemaining
+            inflater.reset()
+            inflater.setInput(bytes, bytes.length - left, left)
+            more = left > 0
+          else more = count > 0 || !inflater.needsInput()
+      catch
+        case e: DataFormatException =>
+          throw new IOException(s"What was compressed cannot be read: ${e.getMessage}")
+      out.toByteArray
+
+    def end()(using Async): Array[Byte] = Array.emptyByteArray
+
+    def close(): Unit = if !closed then
+      closed = true
+      inflater.end()
+
   private def little(out: ByteArrayOutputStream, value: Long): Unit =
     var i = 0
     while i < 4 do

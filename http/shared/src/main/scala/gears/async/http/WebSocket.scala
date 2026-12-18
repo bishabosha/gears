@@ -48,14 +48,18 @@ final class WebSocketException(message: String, val code: Int) extends IOExcepti
   * Messages may be sent from several futures at once, and each goes out whole. They are received by one at a time. A
   * ping is answered as it is read, which is while a message is being received.
   *
-  * Messages are sent in one piece each, and nothing is compressed. One that arrives in pieces is put together, up to
-  * `maxMessage` bytes; one longer than that ends the socket.
+  * Messages are sent in one piece each. One that arrives in pieces is put together, up to `maxMessage` bytes; one
+  * longer than that ends the socket.
+  *
+  * Messages are compressed (`permessage-deflate`, RFC 7692) where both ends agreed to as the socket was opened, which
+  * each does only if asked (`compress`). `maxMessage` is then of a message as it was before it was compressed.
   */
 final class WebSocket private[http] (
     lent: Connection^,
     client: Boolean,
     val protocol: Option[String],
-    maxMessage: Int
+    maxMessage: Int,
+    deflate: WebSocket.Deflate | Null = null
 ):
   import WebSocket.*
 
@@ -71,6 +75,22 @@ final class WebSocket private[http] (
   private val masks = new java.util.Random()
   @volatile private var closeSent = false
   @volatile private var peerClose: Option[(Int, String)] = None
+
+  // What compresses the messages sent, the writer's, and what reads those received, the reader's: made when first
+  // needed, and anew for each message where the window is not kept from one to the next.
+  private var deflater: Zlib.Coder | Null = null
+  private var inflater: Zlib.Coder | Null = null
+  private var squeezed = false // the message being received is compressed
+
+  /** Whether its messages are compressed, as both ends agreed. */
+  def compressed: Boolean = deflate != null
+
+  /** Frees what compressing holds. The socket's end, on either side. */
+  private[http] def release(): Unit =
+    val out = deflater
+    if out != null then out.close()
+    val in = inflater
+    if in != null then in.close()
 
   /** The code and the reason the other end closed with, once it has: 1005 where it gave no code. */
   def closedWith: Option[(Int, String)] = peerClose
@@ -124,7 +144,11 @@ final class WebSocket private[http] (
       from += 2
       val last = (first & 0x80) != 0
       val kind = first & 0x0f
-      if (first & 0x70) != 0 then refuse(1002, "A frame with bits set that nothing here gives a meaning to")
+      // The first of the three spare bits says that a message is compressed, on the frame that begins it.
+      val marked = (first & 0x40) != 0
+      if (first & 0x30) != 0 || (marked && (deflate == null || (kind != Text && kind != Binary))) then
+        refuse(1002, "A frame with bits set that nothing here gives a meaning to")
+      if kind == Text || kind == Binary then squeezed = marked
       val masked = (second & 0x80) != 0
       // A client masks what it sends, and a server does not: either is told by what the other must do.
       if masked == client then refuse(1002, if client then "A server's frame is masked" else "A client's frame is not")
@@ -148,12 +172,59 @@ final class WebSocket private[http] (
           i += 1
       (last, kind, payload)
 
-  /** Writes one frame, whole. */
-  private def write(kind: Int, payload: Array[Byte])(using Async^): Unit =
+  /** `payload` compressed, as a message's is: flushed, and without the four bytes every flush ends with. The writer's,
+    * in the order the messages are sent.
+    */
+  private def squeeze(payload: Array[Byte])(using Async^): Array[Byte] =
+    var coder = deflater
+    if coder != null && !deflate.nn.keepsSending then
+      coder.close()
+      coder = null
+    if coder == null then
+      coder = Zlib.rawCompressor()
+      deflater = coder
+    val made = coder(payload)
+    java.util.Arrays.copyOf(made, math.max(0, made.length - 4))
+
+  /** A message's `payload` as it was before it was compressed, which is `maxMessage` bytes at most. */
+  private def unsqueeze(payload: Array[Byte])(using Async^): Array[Byte] =
+    var coder = inflater
+    if coder != null && !deflate.nn.keepsReceiving then
+      coder.close()
+      coder = null
+    if coder == null then
+      coder = Zlib.rawDecompressor()
+      inflater = coder
+    val out = new java.io.ByteArrayOutputStream
+    // A slice at a time, so that what a little comes to is seen before much is made of it.
+    val whole = java.util.Arrays.copyOf(payload, payload.length + 4)
+    whole(payload.length + 2) = 0xff.toByte
+    whole(payload.length + 3) = 0xff.toByte
+    var at = 0
+    while at < whole.length do
+      val until = math.min(whole.length, at + Slice)
+      val made =
+        try coder(java.util.Arrays.copyOfRange(whole, at, until))
+        catch case e: IOException => refuse(1007, "A message that is not compressed as it says")
+      if out.size.toLong + made.length > maxMessage then refuse(1009, s"A message of more than $maxMessage bytes")
+      out.write(made)
+      at = until
+    out.toByteArray
+
+  /** Writes one frame, whole: of a message that is compressed first, with `squeezing`. */
+  private def write(kind: Int, content: Array[Byte], squeezing: Boolean = false)(using Async^): Unit =
+    val guard = writing.acquire()
+    try
+      val payload = if squeezing then squeeze(content) else content
+      framed(kind, payload, squeezing)
+    finally guard.release()
+
+  /** Writes one frame. With the turn to write. */
+  private def framed(kind: Int, payload: Array[Byte], marked: Boolean)(using Async^): Unit =
     val length = payload.length
     val extended = if length < 126 then 0 else if length < 65536 then 2 else 8
     val bytes = new Array[Byte](2 + extended + (if client then 4 else 0) + length)
-    bytes(0) = (0x80 | kind).toByte
+    bytes(0) = (0x80 | (if marked then 0x40 else 0) | kind).toByte
     val masking = if client then 0x80 else 0
     var at = 2
     if extended == 0 then bytes(1) = (masking | length).toByte
@@ -169,20 +240,17 @@ final class WebSocket private[http] (
         bytes(2 + i) = (length.toLong >>> (8 * (7 - i))).toByte
         i += 1
       at = 10
-    val guard = writing.acquire()
-    try
-      if client then
-        val mask = new Array[Byte](4)
-        masks.nextBytes(mask)
-        System.arraycopy(mask, 0, bytes, at, 4)
-        at += 4
-        var i = 0
-        while i < length do
-          bytes(at + i) = (payload(i) ^ mask(i & 3)).toByte
-          i += 1
-      else System.arraycopy(payload, 0, bytes, at, length)
-      connection.write(ByteChunk.wrap(bytes))
-    finally guard.release()
+    if client then
+      val mask = new Array[Byte](4)
+      masks.nextBytes(mask)
+      System.arraycopy(mask, 0, bytes, at, 4)
+      at += 4
+      var i = 0
+      while i < length do
+        bytes(at + i) = (payload(i) ^ mask(i & 3)).toByte
+        i += 1
+    else System.arraycopy(payload, 0, bytes, at, length)
+    connection.write(ByteChunk.wrap(bytes))
 
   private def text(bytes: Array[Byte])(using Async^): String =
     val decoder =
@@ -243,7 +311,9 @@ final class WebSocket private[http] (
         case other => refuse(1002, s"A frame of a kind that is not known: $other")
     message
 
-  private def whole(kind: Int, payload: Array[Byte])(using Async^): WebSocketMessage =
+  private def whole(kind: Int, received: Array[Byte])(using Async^): WebSocketMessage =
+    val payload = if squeezed then unsqueeze(received) else received
+    squeezed = false
     if kind == Text then WebSocketMessage.Text(text(payload)) else WebSocketMessage.Binary(payload)
 
   /** The messages received, until the other end closes the socket. */
@@ -253,8 +323,12 @@ final class WebSocket private[http] (
   def send(message: WebSocketMessage)(using Async^): Unit =
     if closeSent then throw new WebSocketException("The socket was closed", 1000)
     message match
-      case WebSocketMessage.Text(text)    => write(Text, text.getBytes(UTF_8))
-      case WebSocketMessage.Binary(bytes) => write(Binary, bytes)
+      case WebSocketMessage.Text(text)    => sending(Text, text.getBytes(UTF_8))
+      case WebSocketMessage.Binary(bytes) => sending(Binary, bytes)
+
+  /** A message is compressed where that was agreed, unless it is too short to be worth it. */
+  private def sending(kind: Int, payload: Array[Byte])(using Async^): Unit =
+    write(kind, payload, squeezing = deflate != null && payload.length >= Smallest)
 
   def sendText(text: String)(using Async^): Unit = send(WebSocketMessage.Text(text))
 
@@ -298,6 +372,88 @@ object WebSocket:
   private inline val Ping = 9
   private inline val Pong = 10
 
+  /** A message shorter than this is sent as it is, where messages are compressed. */
+  private inline val Smallest = 64
+
+  /** How much of a compressed message is read at a time. */
+  private inline val Slice = 4096
+
+  private inline val Extension = "permessage-deflate"
+
+  /** What was agreed of compressing: whether this end keeps its window from one message to the next, of those it sends
+    * and of those it receives, and what the server says of it in its answer.
+    */
+  private[http] final class Deflate(val keepsSending: Boolean, val keepsReceiving: Boolean, val answer: String)
+
+  /** What a request or an answer says of extensions (`Sec-WebSocket-Extensions`): each with its name and what it is
+    * said with, in order.
+    */
+  private def extensions(headers: Seq[Header]): Seq[(String, Seq[(String, Option[String])])] =
+    headers
+      .filter(_.name.equalsIgnoreCase("Sec-WebSocket-Extensions"))
+      .flatMap(_.value.split(','))
+      .map(_.trim)
+      .filter(_.nonEmpty)
+      .map: offer =>
+        val parts = offer.split(';').map(_.trim).toSeq
+        val said = parts.tail
+          .filter(_.nonEmpty)
+          .map: part =>
+            val equals = part.indexOf('=')
+            if equals < 0 then (part.toLowerCase, None)
+            else
+              val value = part.substring(equals + 1).trim
+              val bare = if value.length >= 2 && value.startsWith("\"") && value.endsWith("\"") then
+                value.substring(1, value.length - 1)
+              else value
+              (part.substring(0, equals).trim.toLowerCase, Some(bare))
+        (parts.head.toLowerCase, said)
+
+  /** A server's answer to what a client offers of compressing: the first offer that can be met, or none. The window is
+    * the largest here, and no other size can be had: an offer that asks the server for a smaller one is not met.
+    */
+  private[http] def agreed(request: HttpRequest[?]): Deflate | Null =
+    val met = extensions(request.headers).iterator
+      .filter(_(0) == Extension)
+      .flatMap: (_, said) =>
+        val names = said.map(_(0))
+        val known = said.forall:
+          case ("server_no_context_takeover" | "client_no_context_takeover", None) => true
+          case ("client_max_window_bits", None)                                    => true
+          case ("client_max_window_bits", Some(bits)) => bits.toIntOption.exists(b => b >= 8 && b <= 15)
+          case ("server_max_window_bits", Some("15")) => true
+          case _                                      => false
+        if !known || names.distinct.length != names.length then None
+        else
+          val serverResets = names.contains("server_no_context_takeover")
+          val clientResets = names.contains("client_no_context_takeover")
+          val answer = Extension + (if serverResets then "; server_no_context_takeover" else "") +
+            (if clientResets then "; client_no_context_takeover" else "")
+          Some(new Deflate(keepsSending = !serverResets, keepsReceiving = !clientResets, answer))
+    if met.hasNext then met.next() else null
+
+  /** What a server's answer says of compressing, to a client that offered it plainly: none, or what it agreed to. An
+    * answer of anything that was not offered fails.
+    */
+  private[http] def answered(head: ResponseHead, offered: Boolean): Deflate | Null =
+    def fail(what: String): Nothing =
+      throw new HttpException(s"A web socket with an extension that was not asked for: `$what`", 502)
+    extensions(head.headers) match
+      case Seq()                             => null
+      case Seq((Extension, said)) if offered =>
+        val names = said.map(_(0))
+        said.foreach:
+          case ("server_no_context_takeover" | "client_no_context_takeover", None)                       => ()
+          case ("server_max_window_bits", Some(bits)) if bits.toIntOption.exists(b => b >= 8 && b <= 15) => ()
+          case (name, _)                                                                                 => fail(name)
+        if names.distinct.length != names.length then fail(Extension)
+        new Deflate(
+          keepsSending = !names.contains("client_no_context_takeover"),
+          keepsReceiving = !names.contains("server_no_context_takeover"),
+          Extension
+        )
+      case other => fail(other.head(0))
+
   /** The most bytes of a message that is received, unless told. */
   val MaxMessage: Int = 16 * 1024 * 1024
 
@@ -323,11 +479,15 @@ object WebSocket:
     * `protocols` are those the server speaks over a web socket, in the order it likes them: the first that the client
     * names too is the socket's, and none where it names none of them. A request that is not for a web socket, or for a
     * version of it other than 13, is answered that it is not (400, 426), and `serve` is not run.
+    *
+    * With `compress`, messages are compressed if the client offers to (`permessage-deflate`): which costs each socket
+    * the memory of two windows, some 300 KiB, for as long as it is open.
     */
   def accept[C^](
       request: HttpRequest[?],
       protocols: Seq[String] = Nil,
-      maxMessage: Int = MaxMessage
+      maxMessage: Int = MaxMessage,
+      compress: Boolean = false
   )(serve: (a: Async^) ?->{C} WebSocket^ ->{a, C} Unit): HttpResponse[HttpBody^{C}] =
     // The key is HTTP/1.1's way of showing that the request was read as a web socket's: HTTP/2 has no need of it.
     val keyed = request.method == "GET"
@@ -341,18 +501,21 @@ object WebSocket:
         .filter(_.name.equalsIgnoreCase("Sec-WebSocket-Protocol"))
         .flatMap(_.value.split(',').map(_.trim))
       val protocol = protocols.find(named.contains)
+      val deflate = if compress then agreed(request) else null
       val headers = Seq(Header("Upgrade", "websocket")) ++
         (if keyed then Seq(Header("Sec-WebSocket-Accept", acceptKey(key.get))) else Nil) ++
-        protocol.map(Header("Sec-WebSocket-Protocol", _))
+        protocol.map(Header("Sec-WebSocket-Protocol", _)) ++
+        (if deflate == null then Nil else Seq(Header("Sec-WebSocket-Extensions", deflate.answer)))
       HttpResponse(
         101,
         headers,
         HttpBody.Upgrade { (connection, async) =>
-          val socket = new WebSocket(connection, client = false, protocol, maxMessage)
+          val socket = new WebSocket(connection, client = false, protocol, maxMessage, deflate)
           try serve(using async)(socket)
           finally
             try socket.close()(using async)
             catch case _: IOException => ()
+            finally socket.release()
         }
       )
 
@@ -360,14 +523,15 @@ object WebSocket:
     * `client`, for as long as the scope: at its end the socket is closed, if it was not, and then the connection.
     * `protocols` are those the client would speak, of which the server picks one or none (`protocol`), and `headers`
     * are sent with the request. A server that does not agree fails it, with an `HttpException` of the status it
-    * answered.
+    * answered. With `compress`, the client offers to compress messages, which the server may agree to (`compressed`).
     */
   def connect(
       client: HttpClient^,
       url: String,
       protocols: Seq[String] = Nil,
       headers: Seq[Header] = Nil,
-      maxMessage: Int = MaxMessage
+      maxMessage: Int = MaxMessage,
+      compress: Boolean = false
   )(using s: Scope^, a: Async^): WebSocket^{s, client} =
     val colon = url.indexOf("://")
     val scheme = (if colon < 0 then "" else url.substring(0, colon).toLowerCase) match
@@ -384,7 +548,8 @@ object WebSocket:
     new java.util.Random().nextBytes(nonce)
     val key = java.util.Base64.getEncoder.encodeToString(nonce)
     val asking = headers ++ Seq(Header("Sec-WebSocket-Version", "13")) ++
-      (if protocols.isEmpty then Nil else Seq(Header("Sec-WebSocket-Protocol", protocols.mkString(", "))))
+      (if protocols.isEmpty then Nil else Seq(Header("Sec-WebSocket-Protocol", protocols.mkString(", ")))) ++
+      (if compress then Seq(Header("Sec-WebSocket-Extensions", Extension)) else Nil)
     // The key is sent where the connection itself is to be the socket's, and nowhere else.
     val upgraded = client.upgrade(
       HttpRequest("GET", scheme, authority, target, asking, HttpBody.Empty),
@@ -400,9 +565,11 @@ object WebSocket:
     val protocol = head.header("Sec-WebSocket-Protocol").map(_.trim).filter(_.nonEmpty)
     if protocol.exists(p => !protocols.contains(p)) then
       throw new HttpException(s"A web socket of a protocol that was not asked for: `${protocol.get}`", 502)
-    Scope.bracket(new WebSocket(connection, client = true, protocol, maxMessage)) { socket =>
+    val deflate = answered(head, compress)
+    Scope.bracket(new WebSocket(connection, client = true, protocol, maxMessage, deflate)) { socket =>
       try socket.close()
       catch case _: IOException => ()
+      finally socket.release()
     }
 
   /** SHA-1 of `bytes`, which the opening of a web socket is checked with. It is here because not every platform has the
