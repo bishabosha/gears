@@ -369,7 +369,10 @@ object HttpClient:
     val headers = Seq(Header("Host", request.authority)) ++
       request.headers.filterNot(header => HttpServer.Own.exists(header.name.equalsIgnoreCase)) ++ framing ++
       (if keep then Nil else Seq(Header("Connection", "close")))
-    http.writeRequestHead(RequestHead(request.method, if request.target.isEmpty then "/" else request.target, headers))
+    http.writeRequestHead(
+      RequestHead(request.method, if request.target.isEmpty then "/" else request.target, headers),
+      held = !bodiless && request.body.atHand != null
+    )
     if bodiless then request.body.written(scala.util.Success(()))
     else request.body.writeTo(http.bodySink(length))
     // What comes before the response itself, as a server's leave to go on, is passed over.

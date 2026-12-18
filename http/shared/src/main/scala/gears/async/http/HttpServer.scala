@@ -679,7 +679,7 @@ object HttpServer:
       else length.map(length => Header("Content-Length", length.toString)).toSeq
     val headers = dated(code, response.headers.filterNot(header => Own.exists(header.name.equalsIgnoreCase))) ++
       framing ++ (if keeping then Nil else Seq(Header("Connection", "close")))
-    http.writeResponseHead(ResponseHead(code, headers))
+    http.writeResponseHead(ResponseHead(code, headers), held = !bodiless && response.body.atHand != null)
     if bodiless then response.body.written(Success(()))
     else response.body.writeTo(http.bodySink(length, framed = chunked))
     keeping

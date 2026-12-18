@@ -247,6 +247,14 @@ enum HttpBody:
     case Trailed(_, _)     => None // which is what has it sent in chunks
     case Upgrade(_)        => None
 
+  /** The bytes it is, where they are at hand before it is written: `null` where it is made as it is written. */
+  private[http] def atHand: Chunk[Byte] | Null = this match
+    case Empty             => Chunk.empty
+    case Bytes(bytes)      => gears.async.streams.ByteChunk.wrap(bytes)
+    case Listened(body, _) => body.atHand
+    case Trailed(body, _)  => body.atHand
+    case _                 => null
+
   /** Tells those that listen for it how the writing went. */
   private[http] def written(result: Try[Unit])(using Async^): Unit = this match
     case Listened(body, after) =>
@@ -275,8 +283,12 @@ enum HttpBody:
       case Listened(body, _)       => trailing(body)
       case _                       => Nil
     try
-      write(this)
-      sink.end(trailing(this))
+      // What is at hand is written with its end, as one: and with the head before it, where that was held for it.
+      val whole = atHand
+      if whole != null then sink.endWith(whole, trailing(this))
+      else
+        write(this)
+        sink.end(trailing(this))
     catch
       case e: Throwable =>
         written(scala.util.Failure(e))

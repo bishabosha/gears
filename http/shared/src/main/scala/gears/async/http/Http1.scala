@@ -251,8 +251,21 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Ch
           left -= bytes.size
           bytes
 
-  private def write(text: StringBuilder)(using Async^): Unit =
-    connection.write(ByteChunk.wrap(text.toString.getBytes(StandardCharsets.ISO_8859_1)))
+  // A head that is held to be written with what follows it, which is the first of its body: one write, where two
+  // would have the peer woken twice.
+  private var ahead: Chunk[Byte] = Chunk.empty
+
+  /** Writes `bytes`, after the head that was held for them, if one was. */
+  private def send(bytes: Chunk[Byte])(using Async^): Unit =
+    val first = ahead
+    if first.isEmpty then connection.write(bytes)
+    else
+      ahead = Chunk.empty
+      connection.write(first ++ bytes)
+
+  private def write(text: StringBuilder, held: Boolean)(using Async^): Unit =
+    val bytes = ByteChunk.wrap(text.toString.getBytes(StandardCharsets.ISO_8859_1))
+    if held then ahead = ahead ++ bytes else send(bytes)
 
   private def put(text: StringBuilder, headers: Seq[Header]): Unit = Http1.put(text, headers)
 
@@ -273,22 +286,24 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Ch
     def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit =
       connection.writeWithin(limit)
 
-  /** Writes the head of a request. */
-  def writeRequestHead(head: RequestHead)(using Async^): Unit =
+  /** Writes the head of a request. With `held`, it is written with the first of the body that follows it, or the body's
+    * end: for a body that is at hand, which the head then need not go ahead of.
+    */
+  def writeRequestHead(head: RequestHead, held: Boolean = false)(using Async^): Unit =
     if head.target.isEmpty || head.target.exists(c => c <= ' ' || c == 127) then
       throw new IllegalArgumentException(s"Not what a request can ask for: `${shown(head.target)}`")
     val text = new StringBuilder(256)
     text.append(head.method).append(' ').append(head.target).append(" HTTP/1.1\r\n")
     put(text, head.headers)
-    write(text)
+    write(text, held)
 
-  /** Writes the head of a response. */
-  def writeResponseHead(head: ResponseHead)(using Async^): Unit =
+  /** Writes the head of a response: with `held`, as a request's is. */
+  def writeResponseHead(head: ResponseHead, held: Boolean = false)(using Async^): Unit =
     val text = new StringBuilder(256)
     // The reason is for a reader of the bytes, and is left empty.
     text.append("HTTP/1.1 ").append(head.status).append(" \r\n")
     put(text, head.headers)
-    write(text)
+    write(text, held)
 
   /** Where a body is written: of the `length` its head said, or, with none, in chunks, for a head that said
     * `Transfer-Encoding: chunked`. With `framed` false and no length the bytes are written as they are, for a body that
@@ -303,27 +318,36 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Ch
         length match
           case Some(length) =>
             if written > length then throw new IOException(s"A body of $length bytes was given more than that")
-            connection.write(bytes)
-          case None =>
-            if framed then
-              val size = java.lang.Integer.toHexString(bytes.size) + "\r\n"
-              connection.write(ByteChunk.wrap(size.getBytes(StandardCharsets.ISO_8859_1)) ++ bytes ++ LineEnd)
-            else connection.write(bytes)
+            send(bytes)
+          case None => send(if framed then chunk(bytes) else bytes)
+
+    private def chunk(bytes: Chunk[Byte]): Chunk[Byte] =
+      val size = java.lang.Integer.toHexString(bytes.size) + "\r\n"
+      ByteChunk.wrap(size.getBytes(StandardCharsets.ISO_8859_1)) ++ bytes ++ LineEnd
 
     /** Ends the body: fails if it was to be of a length, and was given less. */
     def end(trailers: Seq[Header] = Nil)(using Async^): Unit = length match
       case Some(length) =>
         if written != length then throw new IOException(s"A body of $length bytes was given $written")
+        if ahead.nonEmpty then send(Chunk.empty)
       case None =>
         if framed then
           // What says how the message is framed, or what becomes of the connection, is not for a trailer to say.
           val sent = trailers.filterNot(header => HttpServer.Own.exists(header.name.equalsIgnoreCase))
-          if sent.isEmpty then connection.write(LastChunk)
+          if sent.isEmpty then send(LastChunk)
           else
             val text = new StringBuilder(128)
             text.append("0\r\n")
             Http1.put(text, sent)
-            connection.write(ByteChunk.wrap(text.toString.getBytes(StandardCharsets.ISO_8859_1)))
+            send(ByteChunk.wrap(text.toString.getBytes(StandardCharsets.ISO_8859_1)))
+        else if ahead.nonEmpty then send(Chunk.empty)
+
+    override def endWith(last: Chunk[Byte], trailers: Seq[Header])(using Async^): Unit =
+      // In chunks, with nothing to trail it: the chunk and the one that ends them, as one.
+      if length.isEmpty && framed && last.nonEmpty && trailers.isEmpty then
+        written += last.size
+        send(chunk(last) ++ LastChunk)
+      else super.endWith(last, trailers)
 
   /** Where the body of the message whose head was just written is written. */
   def bodySink(length: Option[Long], framed: Boolean = true): Framed^{this} = new BodySink(length, framed)
@@ -347,6 +371,11 @@ object Http1:
   trait Framed extends ByteSink:
     /** Ends the body, with `trailers` after it where they can be sent. */
     def end(trailers: Seq[Header] = Nil)(using Async^): Unit
+
+    /** Writes `last`, and ends the body: as one, where it can be. */
+    def endWith(last: Chunk[Byte], trailers: Seq[Header] = Nil)(using Async^): Unit =
+      write(last)
+      end(trailers)
 
   /** Whether `headers` can be written: a line's end within a name or a value would begin another header, or another
     * message.

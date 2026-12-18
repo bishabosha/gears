@@ -103,6 +103,7 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
     var trailers = Seq.empty[Header] // what came after the body
     var ended = false // the peer has sent all it will
     var sent = false // and so has this end
+    var ahead: Chunk[Byte] = Chunk.empty // its writer's: its head, held to be written with the first of its data
     var answering: Future[Unit] | Null = null // a server's: what answers it, to be stopped if the peer gives it up
     var reset: IOException | Null = null
     var window = Window // how much more the peer may send
@@ -602,7 +603,9 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
   /** Writes a block of headers, in as many frames as the peer's frames take it in: one after another, with nothing
     * between them.
     */
-  private def putHeaders(stream: Int, headers: Seq[Header], last: Boolean)(using Async^): Unit =
+  private def putHeaders(stream: Int, headers: Seq[Header], last: Boolean, held: Flow | Null = null)(using
+      Async^
+  ): Unit =
     if !headers.forall(Http2.sendable) then throw new IllegalArgumentException("A header that cannot be written")
     var block = ByteChunk.wrap(encoder.encode(headers))
     val most = synchronized(peerFrame)
@@ -614,7 +617,8 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
       frames = frames ++ framed(if first then Headers else Continuation, flags, stream, piece)
       block = rest
       first = false
-    put(frames)
+    // Held, for a body that is at hand: written with the first of it, as one.
+    if held != null then held.ahead = frames else put(frames)
     if last then
       synchronized {
         val flow = streams.get(stream)
@@ -625,6 +629,8 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
   private def putData(flow: Flow, bytes: Chunk[Byte], last: Boolean)(using Async^): Unit =
     var left = bytes
     while left.nonEmpty do
+      // A head that was held for this is not kept waiting for room that the peer has yet to make.
+      if flow.ahead.nonEmpty && !synchronized(sendWindow > 0 && flow.sendWindow > 0) then put(ahead(flow))
       val stall = stallWithin
       if stall != null then synchronized { flow.sendDue = System.nanoTime() + stall.toNanos }
       await(dead || flow.reset != null || (sendWindow > 0 && flow.sendWindow > 0) || flow.sendLate)
@@ -644,7 +650,7 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
       }
       val (piece, rest) = left.splitAt(size)
       val end = last && rest.isEmpty
-      put(framed(Data, if end then EndStream else 0, flow.id, piece))
+      put(ahead(flow) ++ framed(Data, if end then EndStream else 0, flow.id, piece))
       synchronized {
         dataSent += 1
         if end then flow.sent = true
@@ -655,8 +661,14 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
         if flow.reset != null then throw flow.reset.nn
         if failure != null then throw failure.nn
       }
-      write(Data, EndStream, flow.id, Chunk.empty)
+      put(ahead(flow) ++ framed(Data, EndStream, flow.id, Chunk.empty))
       synchronized(flow.sent = true)
+
+  /** The head that was held for the first of `flow`'s data, if one was: held no more. */
+  private def ahead(flow: Flow): Chunk[Byte] =
+    val held = flow.ahead
+    if held.nonEmpty then flow.ahead = Chunk.empty
+    held
 
   /** Says that `count` bytes were taken, of `flow` and of the connection: the peer is told it has room again once it is
     * worth telling.
@@ -715,7 +727,11 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
     def end(trailers: Seq[Header] = Nil)(using Async^): Unit =
       val sent = plain(trailers)
       if sent.isEmpty then putData(flow, Chunk.empty, last = true)
-      else putHeaders(flow.id, sent, last = true)
+      else
+        if flow.ahead.nonEmpty then put(ahead(flow))
+        putHeaders(flow.id, sent, last = true)
+    override def endWith(last: Chunk[Byte], trailers: Seq[Header])(using Async^): Unit =
+      if plain(trailers).isEmpty then putData(flow, last, last = true) else super.endWith(last, trailers)
 
   /** A stream as a connection, for the protocol it was asked for as: what is read is what the peer sends of it, and
     * what is written is sent as the peer has room. Its ends are the stream's, and the connection's own are not touched:
@@ -1071,7 +1087,7 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
               putHeaders(flow.id, headers, last = true)
               answer.body.written(Success(()))
             else
-              putHeaders(flow.id, headers, last = false)
+              putHeaders(flow.id, headers, last = false, held = if answer.body.atHand != null then flow else null)
               answer.body.writeTo(new Sink(flow))
 
 private[http] object Http2:
@@ -1081,12 +1097,6 @@ private[http] object Http2:
     val count = math.min(bytes.size, Preface.length)
     var i = 0
     while i < count && bytes(i) == Preface(i) do i += 1
-    i == count
-
-  /** Whether the `count` bytes of `bytes` from `at` are those a client's connection begins with, as far as they go. */
-  private[http] def prefaced(bytes: Array[Byte], at: Int, count: Int): Boolean =
-    var i = 0
-    while i < count && bytes(at + i) == Preface(i) do i += 1
     i == count
 
   /** What a server answered a request with, over a connection that speaks HTTP/2. */
