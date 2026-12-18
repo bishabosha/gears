@@ -1,7 +1,5 @@
 package gears.async.http
 
-import java.io.ByteArrayOutputStream
-
 /** HPACK, by the examples of RFC 7541 (Appendix C), and by what it writes read back. */
 class HpackSuite extends munit.FunSuite:
 
@@ -78,15 +76,12 @@ class HpackSuite extends munit.FunSuite:
 
   test("every byte survives the code, alone and with the others") {
     val all = Array.tabulate[Byte](256)(_.toByte)
-    val out = new ByteArrayOutputStream
-    Hpack.huffmanEncode(all, out)
-    val coded = out.toByteArray
+    val coded = Hpack.huffmanEncode(all)
     assertEquals(coded.length, Hpack.huffmanSize(all))
     assertEquals(Hpack.huffmanDecode(coded, 0, coded.length).toSeq, all.toSeq)
     all.foreach { byte =>
-      val one = new ByteArrayOutputStream
-      Hpack.huffmanEncode(Array(byte), one)
-      assertEquals(Hpack.huffmanDecode(one.toByteArray, 0, one.size).toSeq, Seq(byte))
+      val one = Hpack.huffmanEncode(Array(byte))
+      assertEquals(Hpack.huffmanDecode(one, 0, one.length).toSeq, Seq(byte))
     }
   }
 
@@ -104,6 +99,78 @@ class HpackSuite extends munit.FunSuite:
     )
     val read = decoder.decode(encoder.encode(headers))
     assertEquals(fields(read), headers.map(h => h.name.toLowerCase -> h.value))
+  }
+
+  test("what was written before is a reference the next time, and is read the same") {
+    val encoder = new Hpack.Encoder
+    val decoder = new Hpack.Decoder()
+    val headers = Seq(
+      Header(":method", "GET"),
+      Header(":authority", "example.org"),
+      Header("user-agent", "something that says a good deal about itself"),
+      Header("cookie", "session=0123456789abcdef"),
+      Header("x-odd", "éÿ odd")
+    )
+    val first = encoder.encode(headers)
+    val second = encoder.encode(headers)
+    assertEquals(fields(decoder.decode(first)), headers.map(h => h.name -> h.value))
+    assertEquals(fields(decoder.decode(second)), headers.map(h => h.name -> h.value))
+    // All but the cookie, which is kept in no table, is a byte the second time.
+    assert(second.length < first.length / 3, s"${second.length} of ${first.length}")
+  }
+
+  test("a table that loses its oldest is the same table at both ends") {
+    val encoder = new Hpack.Encoder
+    val decoder = new Hpack.Decoder()
+    for round <- 0 until 400 do
+      val headers = Seq(
+        Header("x-round", (round % 7).toString * (1 + round % 90)),
+        Header(s"x-name-${round % 13}", s"value ${round % 31}"),
+        Header("x-same", "the same every time"),
+        Header("x-long", "z" * (round * 5))
+      )
+      assertEquals(
+        fields(decoder.decode(encoder.encode(headers))),
+        headers.map(h => h.name -> h.value),
+        s"round $round"
+      )
+  }
+
+  test("a reader that takes a smaller table is told of it, and written to within it") {
+    val encoder = new Hpack.Encoder
+    val decoder = new Hpack.Decoder()
+    val headers = Seq(Header("x-one", "1" * 40), Header("x-two", "2" * 40), Header("x-three", "3" * 40))
+    def round(): Array[Byte] =
+      val block = encoder.encode(headers)
+      assertEquals(fields(decoder.decode(block)), headers.map(h => h.name -> h.value))
+      block
+    round()
+    assertEquals(round().length, 3)
+    // No table: each is written out, every time.
+    encoder.resize(0)
+    assert(round().length > 60)
+    assert(round().length > 60)
+    // Smaller, and then as it was, between two blocks: emptied, and both are said.
+    encoder.resize(4096)
+    round()
+    assertEquals(round().length, 3)
+    encoder.resize(0)
+    encoder.resize(4096)
+    assert(round().length > 60)
+    assertEquals(round().length, 3)
+    // A table with room for one of them.
+    encoder.resize(100)
+    for _ <- 0 until 5 do round(): Unit
+  }
+
+  test("a string in the code that is cut, or ends as none does, is refused") {
+    def refused(coded: Array[Byte]): Unit =
+      intercept[HpackException](Hpack.huffmanDecode(coded, 0, coded.length)): Unit
+    val coded = Hpack.huffmanEncode("a string of some length, with a ~ in it".getBytes("ISO-8859-1"))
+    assertEquals(new String(Hpack.huffmanDecode(coded, 0, coded.length), "ISO-8859-1").length, 39)
+    refused(coded :+ 0xff.toByte) // a whole byte of padding
+    refused(Array(0x00.toByte)) // '0', and then three bits that are not ones
+    refused(Array.fill(4)(0xff.toByte)) // the end, written out
   }
 
   test("a block that is not one is refused") {
