@@ -337,19 +337,32 @@ object HttpServer:
     val info = ConnectionInfo.of(connection, "HTTP/1.1")
     if settings.pipelining > 1 || settings.stopWhenGone then
       return pipelined(http, secure, handler, settings, shutdown, session, connection, info)
-    var more = true
-    while more do
-      more =
-        try exchange(http, secure, handler, settings, shutdown, session, connection, info)
-        catch
-          case refused: HttpException =>
-            // What could not be read is answered, and nothing more is read after it.
+    // The requests of the connection, each as its head comes: no more once the client has ended it, or the server is
+    // stopping. Waiting for one is where a server that is stopping leaves a connection: said first, and looked at
+    // after, so that either this or the session's watch finds the other.
+    val heads = Stream.untilNull[RequestHead]:
+      if session != null then session.idle = true
+      val head = if shutdown.requested then null else http.readRequestHead()
+      if session != null then
+        session.idle = false
+        session.unlimited()
+      head
+    heads
+      .evalMap(head => answer(http, head, secure, handler, settings, shutdown, connection, info, null))
+      // Each is answered before the next is read, for as long as an answer keeps the connection.
+      .takeWhile: kept =>
+        if kept && session != null then session.within(settings.idleTimeout)
+        kept
+      .handleErrorWith:
+        case refused: HttpException =>
+          // What could not be read is answered, and nothing more is read after it.
+          Stream.evalSink:
             if session != null then session.unlimited()
             val response = HttpResponse(refused.status, Nil, HttpBody.text(refused.getMessage))
-            try write(http, response, "GET", "HTTP/1.1", kept = false)
+            try write(http, response, "GET", "HTTP/1.1", kept = false): Unit
             catch case e: IOException => ()
-            false
-      if more && session != null then session.within(settings.idleTimeout)
+        case e => throw e
+      .foreachDrop
     connection.endOfOutput()
 
   /** Serves the requests of a connection as many at once as the server is told (`Settings.pipelining`): this reads
@@ -496,27 +509,6 @@ object HttpServer:
     val failed = failure.get()
     if failed != null then throw failed
     if gone then connection.abandon() else connection.endOfOutput()
-
-  /** One request and its response: whether the connection is kept for another. */
-  private def exchange[C^](
-      http: Http1^,
-      secure: Boolean,
-      handler: HttpHandlerOf[C]^{C},
-      settings: Settings,
-      shutdown: Shutdown,
-      session: (Session | Null)^,
-      connection: Connection^,
-      info: ConnectionInfo
-  )(using Async^): Boolean =
-    // Waiting for a request is where a server that is stopping leaves a connection: said first, and looked at after,
-    // so that either this or the session's watch finds the other.
-    if session != null then session.idle = true
-    val head = if shutdown.requested then null else http.readRequestHead()
-    if session != null then
-      session.idle = false
-      session.unlimited()
-    if head == null then false
-    else answer(http, head, secure, handler, settings, shutdown, connection, info, null)
 
   /** Answers the request of `head`, which was just read: whether the connection is kept for another. With `turn`, it is
     * one of those of its connection that are answered at once, and is written when the one before it has been.
