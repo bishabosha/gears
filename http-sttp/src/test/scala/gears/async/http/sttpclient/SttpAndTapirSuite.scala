@@ -101,7 +101,7 @@ class SttpAndTapirSuite extends IoSuite:
       val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
       Scope {
         val context = if second then TlsFixtures.localhost.protocols("h2", "http/1.1") else TlsFixtures.localhost
-        val handler = TapirServer.handler(List(hello, reversing))
+        val handler = TapirServer.handler(List(hello, reversing), compressSockets = true)
         val serving = Future(HttpServer.serve(listener, handler, if secure then Tls.server(context) else null))
         val port = listener.address.asInstanceOf[IpSocketAddress].port
         val base = uri"${if secure then "wss" else "ws"}://localhost:$port"
@@ -131,6 +131,24 @@ class SttpAndTapirSuite extends IoSuite:
             })
             .send(backend)
           assertEquals(spoken.body, Right(List("true", "cba", "olléh", "gnip eht retfa", "true", "closed")))
+          assertEquals(spoken.header("Sec-WebSocket-Extensions"), None)
+
+          // A backend told to compress its sockets does, with a server that agrees to, and says so.
+          val pressing = GearsBackend(client, compressSockets = true)
+          val long = "héllo, wörld " * 400
+          val pressed = basicRequest
+            .get(uri"$base/reversing")
+            .response(asWebSocket[Direct, List[String]] { socket =>
+              socket.sendText(long)
+              val first = socket.receiveText()
+              socket.sendText(long)
+              val again = socket.receiveText()
+              socket.close()
+              List(first, again)
+            })
+            .send(pressing)
+          assertEquals(pressed.body, Right(List(long.reverse, long.reverse)))
+          assertEquals(pressed.header("Sec-WebSocket-Extensions"), Some("permessage-deflate"))
 
           // As a stream of what is received to what is sent, which ends the socket by what it sends.
           val seen = java.util.concurrent.ConcurrentLinkedQueue[String]()

@@ -64,10 +64,13 @@ import sttp.ws.WebSocketFrame
   * socket's for as long as what was given to use it runs: over HTTP/1.1, or as a stream of a connection that speaks
   * HTTP/2. Messages come and go whole, pings are answered and pongs passed over by the socket itself, and a socket is
   * not handed out to be used after `send` has returned (`asWebSocketUnsafe`). Of an answer that is not a socket there
-  * is its status, and nothing of its headers or its body.
+  * is its status, and nothing of its headers or its body. With `compressSockets`, a socket's messages are compressed if
+  * the server agrees to (`permessage-deflate`), which the response then says in `Sec-WebSocket-Extensions`.
   */
-final class GearsBackend private (client: HttpClient)(using Io[RegularFiles & BlockingOps], StreamApp.IoSupport)
-    extends WebSocketStreamBackend[Direct, GearsStreams]:
+final class GearsBackend private (client: HttpClient, compressSockets: Boolean)(using
+    Io[RegularFiles & BlockingOps],
+    StreamApp.IoSupport
+) extends WebSocketStreamBackend[Direct, GearsStreams]:
 
   // What sttp says blocks is run as the backend runs what blocks.
   val monad: MonadError[Direct] = DirectMonad.onBackend
@@ -97,12 +100,13 @@ final class GearsBackend private (client: HttpClient)(using Io[RegularFiles & Bl
       .map(header => gears.async.http.Header(header.name, header.value))
     Scope {
       val opened: WebSocket | Int =
-        try WebSocket.connect(client, url, protocols, headers)
+        try WebSocket.connect(client, url, protocols, headers, compress = compressSockets)
         catch case refused: HttpException => refused.status
       opened match
         case opened: WebSocket =>
           val status = GearsBackend.Opened
-          val said = opened.protocol.map(Header("Sec-WebSocket-Protocol", _)).toList
+          val said = opened.protocol.map(Header("Sec-WebSocket-Protocol", _)).toList ++
+            (if opened.compressed then List(Header("Sec-WebSocket-Extensions", "permessage-deflate")) else Nil)
           val read = GearsBackend.Bodies(request.response, ResponseMetadata(status, "", said), Right(opened))
           Response(read, status, "", said, Nil, request.onlyMetadata)
         case refused: Int =>
@@ -145,20 +149,27 @@ final class GearsBackend private (client: HttpClient)(using Io[RegularFiles & Bl
 object GearsBackend:
 
   /** A backend over `client`, which follows redirects as sttp's backends do. */
+  def apply(client: HttpClient, compressSockets: Boolean)(using
+      Io[RegularFiles & BlockingOps],
+      StreamApp.IoSupport
+  ): WebSocketStreamBackend[Direct, GearsStreams] =
+    FollowRedirectsBackend(new GearsBackend(client, compressSockets))
+
+  /** A backend over `client`, whose web sockets are not compressed. */
   def apply(client: HttpClient)(using
       Io[RegularFiles & BlockingOps],
       StreamApp.IoSupport
   ): WebSocketStreamBackend[Direct, GearsStreams] =
-    FollowRedirectsBackend(new GearsBackend(client))
+    apply(client, compressSockets = false)
 
   /** A backend over a client of its own, whose secured connections are set up with `context`, by default the platform's
     * own: for as long as the scope it is made in.
     */
-  def apply(context: TlsContext = TlsContext.system)(using
+  def apply(context: TlsContext = TlsContext.system, compressSockets: Boolean = false)(using
       io: Io[IpStreams & Resolving & RegularFiles & BlockingOps],
       support: StreamApp.IoSupport
   )(using Scope, Async): WebSocketStreamBackend[Direct, GearsStreams] =
-    apply(HttpClient(context))
+    apply(HttpClient(context), compressSockets)
 
   /** The status sttp takes an answer that is a web socket to have, which is not the same on every platform: 101, and on
     * JavaScript 200, where sttp's own backend is not told of 101. It is asked of sttp, by what `asWebSocket` reads as a
