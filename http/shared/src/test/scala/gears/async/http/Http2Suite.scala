@@ -478,6 +478,105 @@ class Http2Suite extends IoSuite:
       }
   }
 
+  /** `under`, of which one write is cut in two: the first write of the frames `cut` says, half of which is written
+    * before `let` is completed, and the rest after, if whoever writes still waits.
+    */
+  private final class Halved(under: gears.async.streams.net.Connection, cut: Array[Byte] => Boolean)
+      extends gears.async.streams.net.Connection:
+    @volatile private var armed = true
+    val reached = Future.Promise[Unit]()
+    val let = Future.Promise[Unit]()
+    def readOrNull()(using Async): gears.async.streams.Chunk[Byte] | Null = under.readOrNull()
+    def write(bytes: gears.async.streams.Chunk[Byte])(using Async): Unit =
+      val all = bytes.toArray
+      if armed && cut(all) then
+        armed = false
+        under.write(ByteChunk.wrap(all.take(all.length / 2)))
+        reached.complete(scala.util.Success(()))
+        let.asFuture.await
+        under.write(ByteChunk.wrap(all.drop(all.length / 2)))
+      else under.write(bytes)
+    def endOfOutput()(using Async): Unit = under.endOfOutput()
+    def abandon(): Unit = under.abandon()
+    @volatile var wasReset = false
+    def reset(): Unit = wasReset = true
+    def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = under.localAddress
+    def peerAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = under.peerAddress
+    def readWithin(limit: FiniteDuration | Null): Unit = ()
+    def readUntil(nanoTime: Long): Unit = ()
+    def writeWithin(limit: FiniteDuration | Null): Unit = ()
+
+  /** A server over a connection in memory, whose answer to stream 1 is cut in two, and a client that gives that stream
+    * up while the answer is half written, and then asks again on stream 3. What the client was sent, as whole frames
+    * (kind, stream), with whatever was left over, and whether the server reset the connection.
+    */
+  private def halved(
+      settings: HttpServer.Settings
+  )(using Io[backend.Interface], Async.Spawn, AsyncOperations): (Seq[(Int, Int)], Int, Boolean) =
+    val (near, far) = pair()
+    def stream(of: Array[Byte]): Int =
+      ((of(5) & 0x7f) << 24) | ((of(6) & 0xff) << 16) | ((of(7) & 0xff) << 8) | (of(8) & 0xff)
+    val server = new Halved(far, frames => frames.length >= 9 && frames(3) == 1 && stream(frames) == 1)
+    val hello: HttpHandler = HttpHandler(_ => HttpResponse(200, Nil, HttpBody.text("hello")))
+    val serving = Future(HttpServer.serveConnection(server, secure = false, hello, settings))
+    val received = new java.io.ByteArrayOutputStream
+    val reading = Future:
+      var chunk = near.readOrNull()
+      while chunk != null do
+        received.synchronized(received.write(chunk.toArray))
+        chunk = near.readOrNull()
+    val encoder = new Hpack.Encoder
+    def asked(stream: Int) = frame(
+      1,
+      0x5,
+      stream,
+      encoder.encode(
+        Seq(
+          Header(":method", "GET"),
+          Header(":scheme", "http"),
+          Header(":authority", "localhost"),
+          Header(":path", "/")
+        )
+      )
+    )
+    near.write(ByteChunk.wrap(Http2.Preface ++ frame(4, 0, 0, Array.emptyByteArray) ++ asked(1)))
+    server.reached.asFuture.await
+    near.write(ByteChunk.wrap(frame(3, 0, 1, Array[Byte](0, 0, 0, 8)))) // given up: CANCEL
+    summon[AsyncOperations].sleep(200)
+    server.let.complete(scala.util.Success(()))
+    near.write(ByteChunk.wrap(asked(3)))
+    summon[AsyncOperations].sleep(200)
+    serving.cancel()
+    reading.cancel()
+    var held = received.synchronized(received.toByteArray)
+    val frames = Seq.newBuilder[(Int, Int)]
+    var parsing = true
+    while parsing do
+      val length = if held.length < 9 then -1 else ((held(0) & 0xff) << 16) | ((held(1) & 0xff) << 8) | (held(2) & 0xff)
+      if length < 0 || held.length < 9 + length then parsing = false
+      else
+        frames += ((held(3).toInt, stream(held)))
+        held = held.drop(9 + length)
+    (frames.result(), held.length, server.wasReset)
+
+  test("a frame whose writer is cancelled is written whole, where the peer is given a time to take it") {
+    Io.run(using backend):
+      val (frames, left, reset) = halved(HttpServer.Settings())
+      assert(!reset, "the connection is kept")
+      assertEquals(left, 0, s"what was sent is whole frames: $frames")
+      assert(frames.contains((1, 1)), s"the answer that was being written: $frames")
+      // And the connection is as it was: the request after is answered, head and body.
+      assert(frames.contains((1, 3)) && frames.contains((0, 3)), s"the answer to the request after: $frames")
+  }
+
+  test("a frame whose writer is cancelled is cut short where the peer is given no time, and the connection given up") {
+    Io.run(using backend):
+      val (frames, left, reset) = halved(HttpServer.Settings(writeTimeout = null))
+      assert(reset, "the connection is reset")
+      assert(left > 0, s"half a frame was sent, and nothing after it: $frames")
+      assert(!frames.exists(_(1) == 3), s"nothing more was said over it: $frames")
+  }
+
   test("a request that its client gives up is no longer answered, and no more are answered at once than may be") {
     Io.run(using backend):
       Scope:

@@ -273,8 +273,13 @@ object HttpServer:
     * connection or one of them says it is the last, and then ends its output. `secure` says whether the connection is a
     * secured one, which a request's scheme is by.
     */
-  def serveConnection[C^](connection: Connection^, secure: Boolean, handler: HttpHandlerOf[C]^{C})(using Async^): Unit =
-    serveSession(connection, secure, handler, Settings(), Shutdown(), null)
+  def serveConnection[C^](
+      connection: Connection^,
+      secure: Boolean,
+      handler: HttpHandlerOf[C]^{C},
+      settings: Settings = Settings()
+  )(using Async^): Unit =
+    serveSession(connection, secure, handler, settings, Shutdown(), null)
 
   private def serveSession[C^](
       connection: Connection^,

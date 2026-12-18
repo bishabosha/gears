@@ -561,13 +561,32 @@ private[http] final class Http2(lent: Connection^, client: Boolean, already: Arr
 
   // ---- Writing
 
-  /** Writes whole frames, as one write, which the writer's cancellation does not interrupt: the connection is every
-    * stream's, and a frame cut short by the end of one would end them all. The writer is cancelled once it is written.
+  /** Writes whole frames, as one write. The connection is every stream's, and a frame cut short by the end of one would
+    * be the end of them all.
+    *
+    * Where the peer is given a time to take what is sent (`sendingWithin`), the writer's cancellation does not
+    * interrupt the write, which that time bounds: the writer is cancelled once it returns. Where it is given none, a
+    * cancelled writer is not kept waiting on the peer: the write is interrupted, and if that cut a frame short the
+    * connection is given up, for all who wait on it, and reset.
     */
   private def put(bytes: Array[Byte])(using Async^): Unit =
     val guard = writing.acquire()
-    try uninterruptible(connection.write(ByteChunk.wrap(bytes)))
+    var whole = false
+    try
+      val frames = ByteChunk.wrap(bytes)
+      if stallWithin != null then
+        uninterruptible:
+          connection.write(frames)
+          whole = true
+      else
+        connection.write(frames)
+        whole = true
     catch
+      case e: CancellationException if !whole =>
+        fail(new IOException("A frame was cut short, its writer being cancelled", e))
+        told()
+        connection.reset()
+        throw e
       // Part of a frame may have gone: nothing more can be said over the connection, by anyone.
       case e: TimeoutException =>
         fail(new IOException(s"The peer took nothing of what was written within $stallWithin", e))
