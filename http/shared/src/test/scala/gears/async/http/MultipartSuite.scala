@@ -1,5 +1,11 @@
 package gears.async.http
 
+import gears.async.Async
+import gears.async.default.given
+import gears.async.streams.ByteChunk
+import gears.async.streams.Chunk
+import gears.async.streams.Stream
+
 import java.nio.charset.StandardCharsets.UTF_8
 
 /** Bodies of several parts, read and made: nothing here is sent anywhere. */
@@ -96,4 +102,62 @@ class MultipartSuite extends munit.FunSuite:
     // And a header that would break out of its part is not written.
     intercept[IllegalArgumentException]:
       Multipart.bytes(Seq(MultipartPart(Seq(Header("X", "a\r\nY: b")), Array.emptyByteArray)), "b")
+  }
+
+  // The parts that the pieces of `body` come to, where it arrives `size` bytes at a time.
+  private def pieced(body: Array[Byte], boundary: String, size: Int)(using Async): Seq[MultipartPart] =
+    val found = Seq.newBuilder[MultipartPart]
+    var headers = Seq.empty[Header]
+    var carried: Chunk[Byte] = Chunk.empty
+    var open = false
+    Stream(body.grouped(size).map(ByteChunk.wrap).toSeq*)
+      .through(Multipart.pieces(boundary))
+      .foreach:
+        case Multipart.Piece.Head(read) =>
+          assert(!open, "a part begun within another")
+          open = true
+          headers = read
+        case Multipart.Piece.Data(bytes) =>
+          assert(open && bytes.nonEmpty)
+          carried = carried ++ bytes
+        case Multipart.Piece.End =>
+          assert(open, "a part ended that never began")
+          open = false
+          found += MultipartPart(headers, carried.toArray)
+          carried = Chunk.empty
+    found.result()
+
+  test("a body that arrives cut anywhere is read a piece at a time, into the same parts") {
+    Async.fromSync:
+      val bytes = Array.tabulate[Byte](5000)(i => (i * 7).toByte)
+      val parts = Seq(
+        MultipartPart.text("title", "a title\r\n--gears\r\n-- and nearly what is between them"),
+        MultipartPart.form("data", bytes, fileName = Some("c.bin"), contentType = Some("application/octet-stream")),
+        MultipartPart.form("empty", Array.emptyByteArray),
+        MultipartPart.text("last", "\r\n")
+      )
+      val between = Multipart.boundaryFor(parts)
+      val made = "passed over\r\n".getBytes(UTF_8) ++ Multipart.bytes(parts, between) ++ "and this too".getBytes(UTF_8)
+      val whole = Multipart.parse(made, between)
+      assertEquals(whole.map(_.name), Seq(Some("title"), Some("data"), Some("empty"), Some("last")))
+      for size <- Seq(1, 2, 3, 7, 64, 1000, made.length) do
+        val read = pieced(made, between, size)
+        assertEquals(read.map(_.headers), whole.map(_.headers), s"$size at a time")
+        assertEquals(read.map(_.body.toSeq), whole.map(_.body.toSeq), s"$size at a time")
+  }
+
+  test("what a part carries is given as it comes, before the part has ended") {
+    Async.fromSync:
+      val head = "--b\r\nA: 1\r\n\r\n".getBytes(UTF_8)
+      val some = new Array[Byte](10000)
+      var seen = 0
+      // The stream never ends the part: what it carried so far was given all the same, but for what may be a mark.
+      val cut = status:
+        Stream(ByteChunk.wrap(head), ByteChunk.wrap(some), ByteChunk.wrap(some))
+          .through(Multipart.pieces("b"))
+          .foreach:
+            case Multipart.Piece.Data(bytes) => seen += bytes.size
+            case _                           => ()
+      assertEquals(cut, 400)
+      assert(seen >= 20000 - 8, s"$seen")
   }

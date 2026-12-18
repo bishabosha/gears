@@ -1,7 +1,11 @@
 package gears.async.http
 
 import gears.async.Async
+import gears.async.streams.ByteChunk
 import gears.async.streams.ByteSource
+import gears.async.streams.Chunk
+import gears.async.streams.Stream
+import gears.async.streams.Text
 
 import java.nio.charset.StandardCharsets.ISO_8859_1
 import java.nio.charset.StandardCharsets.UTF_8
@@ -52,7 +56,7 @@ object MultipartPart:
   def text(name: String, value: String): MultipartPart = form(name, value.getBytes(UTF_8))
 
 /** Bodies of several parts, as a form is sent with files in it (`multipart/form-data`, RFC 7578): read whole into their
-  * parts, and made whole of them, in memory.
+  * parts, and made whole of them, in memory, or read a piece at a time as they arrive (`pieces`).
   * {{{
   * val parts = Multipart.read(incoming.request, most = 10_000_000)
   * val title = parts.find(_.name.contains("title")).map(_.text)
@@ -98,61 +102,181 @@ object Multipart:
   private[http] def quoted(text: String): String =
     "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
-  private def find(bytes: Array[Byte], what: Array[Byte], from: Int): Int =
-    var at = math.max(from, 0)
-    while at <= bytes.length - what.length do
-      var i = 0
+  /** Where `what` first is in `bytes`, whole, from `from` on: -1 if it is not there. */
+  private def find(bytes: Chunk[Byte], what: Array[Byte], from: Int = 0): Int =
+    val last = bytes.size - what.length
+    var at = bytes.indexOf(what(0), from)
+    while at >= 0 && at <= last do
+      var i = 1
       while i < what.length && bytes(at + i) == what(i) do i += 1
       if i == what.length then return at
-      at += 1
+      at = bytes.indexOf(what(0), at + 1)
     -1
 
+  /** Whether `bytes` begin as `what` does, as far as they go. */
+  private def begins(bytes: Chunk[Byte], what: Array[Byte]): Boolean =
+    val count = math.min(bytes.size, what.length)
+    var i = 0
+    while i < count && bytes(i) == what(i) do i += 1
+    i == count
+
   private val Break = "\r\n".getBytes(ISO_8859_1)
+
+  /** A piece of a body of several parts, as it is read: the headers a part begins with, some of what it carries, as it
+    * came, and its end. Each part is a `Head`, as many `Data` as it came in, none where it carries nothing, and an
+    * `End`.
+    */
+  enum Piece:
+    case Head(headers: Seq[Header])
+    case Data(bytes: Chunk[Byte])
+    case End
+
+  private def wrong(what: String): Nothing = throw new HttpException(s"A body of several parts $what", 400)
+
+  private inline val Before = 0 // the first mark is looked for
+  private inline val Marked = 1 // a mark was read: what follows it says whether it was the last
+  private inline val Heading = 2 // at the beginning of a line of a part's headers, or of the empty line after them
+  private inline val Opening = 3 // at the empty line after the headers: what the part carries is about to begin
+  private inline val Carrying = 4 // within what a part carries
+  private inline val Over = 5 // the last mark was read
+
+  /** Reads a body of several parts as it is given, a chunk at a time, cut anywhere: `piece` is told of each piece as
+    * soon as it can be. What it holds is what may yet be the beginning of a mark, or the line it is in the middle of.
+    */
+  private final class Reader(boundary: String):
+    private val mark = ("--" + boundary).getBytes(ISO_8859_1)
+    private val next = ("\r\n--" + boundary).getBytes(ISO_8859_1)
+    private var held: Chunk[Byte] = Chunk.empty
+    private var state = Before
+    private var first = true // nothing was passed over yet: a mark may be at the very beginning
+    private var headers = Seq.newBuilder[Header]
+
+    def read(bytes: Chunk[Byte], piece: Piece => Unit): Unit =
+      held = held ++ bytes
+      while step(piece) do ()
+
+    /** There is no more: fails unless the last mark was read. */
+    def end(): Unit =
+      if state == Before then wrong("with nothing between them")
+      else if state != Over then wrong("that ends in the middle of one")
+
+    // Whether something was made of what is held, and more may be: false where more is to come first.
+    private def step(piece: Piece => Unit): Boolean = state match
+      case Before =>
+        // The first is at the very beginning, or at the beginning of a line.
+        if first && begins(held, mark) then
+          if held.size < mark.length then false
+          else
+            held = held.drop(mark.length)
+            state = Marked
+            true
+        else
+          first = false
+          val at = find(held, next)
+          if at >= 0 then
+            held = held.drop(at + next.length)
+            state = Marked
+            true
+          else
+            held = held.drop(held.size - (next.length - 1))
+            false
+      case Marked =>
+        if held.size < 2 then false
+        else if held(0) == '-' && held(1) == '-' then
+          held = Chunk.empty
+          state = Over
+          false
+        else
+          // The rest of the line the mark is on, which may be spaces, and then the part's own lines.
+          val line = find(held, Break)
+          if line < 0 then false
+          else
+            held = held.drop(line + 2)
+            headers = Seq.newBuilder[Header]
+            state = Heading
+            true
+      case Heading =>
+        val end = find(held, Break)
+        if end < 0 then false
+        else if end == 0 then
+          piece(Piece.Head(headers.result()))
+          state = Opening
+          true
+        else
+          val line = Text.decode(held.take(end), UTF_8)
+          val colon = line.indexOf(':')
+          if colon <= 0 then wrong("with a header that is not one")
+          headers += Header(line.substring(0, colon).trim, line.substring(colon + 1).trim)
+          held = held.drop(end + 2)
+          true
+      case Opening =>
+        // A part with nothing in it ends where it begins: the line break before the mark is the one after its headers.
+        if !begins(held, next) then
+          held = held.drop(2)
+          state = Carrying
+          true
+        else if held.size < next.length then false
+        else
+          piece(Piece.End)
+          held = held.drop(next.length)
+          state = Marked
+          true
+      case Carrying =>
+        val end = find(held, next)
+        if end >= 0 then
+          if end > 0 then piece(Piece.Data(held.take(end)))
+          piece(Piece.End)
+          held = held.drop(end + next.length)
+          state = Marked
+          true
+        else
+          // All but what may be the beginning of a mark.
+          val (whole, rest) = held.splitAt(held.size - (next.length - 1))
+          if whole.nonEmpty then piece(Piece.Data(whole))
+          held = rest
+          false
+      case _ => false
+
+  /** The pieces of a body of several parts, which `boundary` is between, as its bytes arrive, cut anywhere: what a part
+    * carries is emitted as it comes, and held nowhere. What comes before the first part, and after the last, is passed
+    * over. A body that is not made as such a body is fails the stream with an `HttpException`, as the fault of who sent
+    * it (400).
+    * {{{
+    * incoming.body.reads.through(Multipart.pieces(boundary)).foreach:
+    *   case Multipart.Piece.Head(headers) => // a part begins
+    *   case Multipart.Piece.Data(bytes)   => // some of it
+    *   case Multipart.Piece.End           => // it ends
+    * }}}
+    */
+  def pieces(boundary: String)(bytes: Stream[Chunk[Byte]]^): Stream[Piece]^{bytes} =
+    Stream.withEmitter[Piece] { emit =>
+      val reader = new Reader(boundary)
+      for chunk <- bytes do reader.read(chunk, piece => emit(piece))
+      reader.end()
+    }
+
+  /** Puts the pieces of a body together, into its parts. */
+  private final class Parts:
+    val found = Seq.newBuilder[MultipartPart]
+    private var headers = Seq.empty[Header]
+    private var body: Chunk[Byte] = Chunk.empty
+    def add(piece: Piece): Unit = piece match
+      case Piece.Head(read)  => headers = read
+      case Piece.Data(bytes) => body = body ++ bytes
+      case Piece.End         =>
+        found += MultipartPart(headers, body.toArray)
+        body = Chunk.empty
 
   /** The parts of `body`, which `boundary` is between, in the order they come. What comes before the first of them, and
     * after the last, is passed over. A body that is not made as such a body is fails with an `HttpException`, as the
     * fault of who sent it (400).
     */
   def parse(body: Array[Byte], boundary: String): Seq[MultipartPart] =
-    def wrong(what: String): Nothing = throw new HttpException(s"A body of several parts $what", 400)
-    val mark = ("--" + boundary).getBytes(ISO_8859_1)
-    val next = ("\r\n--" + boundary).getBytes(ISO_8859_1)
-    val found = Seq.newBuilder[MultipartPart]
-    // The first is at the very beginning, or at the beginning of a line.
-    var at =
-      if find(body, mark, 0) == 0 then 0
-      else
-        val later = find(body, next, 0)
-        if later < 0 then wrong("with nothing between them") else later + 2
-    var more = true
-    while more do
-      at += mark.length
-      if at + 1 < body.length && body(at) == '-' && body(at + 1) == '-' then more = false
-      else
-        // The rest of the line the mark is on, which may be spaces, and then the part's own lines.
-        val line = find(body, Break, at)
-        if line < 0 then wrong("that ends in the middle of one")
-        val (headers, start) =
-          if find(body, Break, line + 2) == line + 2 then (Nil, line + 4)
-          else
-            val blank = find(body, "\r\n\r\n".getBytes(ISO_8859_1), line)
-            if blank < 0 then wrong("that ends in the middle of one")
-            val lines = new String(body, line + 2, blank - line - 2, UTF_8).split("\r\n").toSeq
-            val read = lines.map { line =>
-              val colon = line.indexOf(':')
-              if colon <= 0 then wrong("with a header that is not one")
-              Header(line.substring(0, colon).trim, line.substring(colon + 1).trim)
-            }
-            (read, blank + 4)
-        // A part with nothing in it ends where it begins: the line break before the mark is the one after its headers.
-        val end = find(body, next, start - 2)
-        if end < 0 then wrong("that ends in the middle of one")
-        found += MultipartPart(
-          headers,
-          java.util.Arrays.copyOfRange(body, math.min(start, end + 2), math.max(start, end))
-        )
-        at = end + 2
-    found.result()
+    val reader = new Reader(boundary)
+    val parts = new Parts
+    reader.read(ByteChunk.wrap(body), parts.add)
+    reader.end()
+    parts.found.result()
 
   /** The parts of the body of `request`, which is read whole, up to `most` bytes: beyond that, and where the request
     * does not say that its body is of several parts, or what is between them, it fails with an `HttpException` (413,
@@ -166,13 +290,21 @@ object Multipart:
     val between = boundary(kind).getOrElse {
       throw new HttpException("A body of several parts that does not say what is between them", 400)
     }
-    parse(Http1.all(request.body, most), between)
+    val reader = new Reader(between)
+    val parts = new Parts
+    var size = 0L
+    for chunk <- request.body.reads do
+      size += chunk.size
+      if size > most then throw new HttpException(s"A body of more than $most bytes", 413)
+      reader.read(chunk, parts.add)
+    reader.end()
+    parts.found.result()
 
   /** Something to put between `parts`, that is in none of them. */
   def boundaryFor(parts: Seq[MultipartPart]): String =
     val random = new java.util.Random()
     var chosen = ""
-    while chosen.isEmpty || parts.exists(part => find(part.body, chosen.getBytes(ISO_8859_1), 0) >= 0) do
+    while chosen.isEmpty || parts.exists(part => find(ByteChunk.wrap(part.body), chosen.getBytes(ISO_8859_1)) >= 0) do
       chosen = "gears-" + java.lang.Long.toHexString(random.nextLong()) + java.lang.Long.toHexString(random.nextLong())
     chosen
 
