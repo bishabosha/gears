@@ -117,7 +117,7 @@ final class Pool[K, R] private (
     slot
 
   private def close(entry: Entry)(using Async^): Unit =
-    try entry.scope.releases.close()
+    try entry.scope.close()
     catch case NonFatal(_) => () // no user left to report it to
 
   /** One locked step of `lease`: an entry, an open in flight to wait on, or permission to open. Also returns the
@@ -167,14 +167,14 @@ final class Pool[K, R] private (
 
   /** Opens a resource for `key` in a scope of its own. */
   private def make(key: K, told: Future.Promise[Unit] | Null)(using Async^): Entry =
-    val scope = new Scope()
+    val scope = new Scope.Of[caps.CapSet^{}]()
     val entry =
       try new Entry(open(key)(using scope), scope)
       catch
         case e: Throwable =>
           opened(key, null, told)
           if NonFatal(e) || e.isInstanceOf[CancellationException] then
-            try scope.releases.close()
+            try scope.close()
             catch case NonFatal(released) => if released ne e then e.addSuppressed(released)
           throw e
     opened(key, entry, told)
