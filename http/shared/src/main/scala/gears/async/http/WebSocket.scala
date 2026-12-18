@@ -181,7 +181,7 @@ final class WebSocket private[http] (
       coder.close()
       coder = null
     if coder == null then
-      coder = Zlib.rawCompressor()
+      coder = Zlib.rawCompressor(deflate.nn.bits)
       deflater = coder
     val made = coder(payload)
     java.util.Arrays.copyOf(made, math.max(0, made.length - 4))
@@ -392,10 +392,19 @@ object WebSocket:
 
   private inline val Extension = "permessage-deflate"
 
+  /** What a client offers of compressing: with a window of the server's choosing, where one can be had. */
+  private[http] def offer(windows: Boolean): String = Extension + (if windows then "; client_max_window_bits" else "")
+
   /** What was agreed of compressing: whether this end keeps its window from one message to the next, of those it sends
-    * and of those it receives, and what the server says of it in its answer.
+    * and of those it receives, what the server says of it in its answer, and of how many bits the window is that this
+    * end sends over.
     */
-  private[http] final class Deflate(val keepsSending: Boolean, val keepsReceiving: Boolean, val answer: String)
+  private[http] final class Deflate(
+      val keepsSending: Boolean,
+      val keepsReceiving: Boolean,
+      val answer: String,
+      val bits: Int = 15
+  )
 
   /** What a request or an answer says of extensions (`Sec-WebSocket-Extensions`): each with its name and what it is
     * said with, in order.
@@ -421,10 +430,11 @@ object WebSocket:
               (part.substring(0, equals).trim.toLowerCase, Some(bare))
         (parts.head.toLowerCase, said)
 
-  /** A server's answer to what a client offers of compressing: the first offer that can be met, or none. The window is
-    * the largest here, and no other size can be had: an offer that asks the server for a smaller one is not met.
+  /** A server's answer to what a client offers of compressing: the first offer that can be met, or none. An offer that
+    * asks the server for a smaller window is met where one can be had (`windows`, which the JDK has not), of 9 bits to
+    * 15: one of 8 is not, as zlib writes none.
     */
-  private[http] def agreed(request: HttpRequest[?]): Deflate | Null =
+  private[http] def agreed(request: HttpRequest[?], windows: Boolean = Zlib.windows): Deflate | Null =
     val met = extensions(request.headers).iterator
       .filter(_(0) == Extension)
       .flatMap: (_, said) =>
@@ -433,21 +443,25 @@ object WebSocket:
           case ("server_no_context_takeover" | "client_no_context_takeover", None) => true
           case ("client_max_window_bits", None)                                    => true
           case ("client_max_window_bits", Some(bits)) => bits.toIntOption.exists(b => b >= 8 && b <= 15)
-          case ("server_max_window_bits", Some("15")) => true
-          case _                                      => false
+          case ("server_max_window_bits", Some(bits)) =>
+            bits.toIntOption.exists(b => b == 15 || (windows && b >= 9 && b < 15))
+          case _ => false
         if !known || names.distinct.length != names.length then None
         else
           val serverResets = names.contains("server_no_context_takeover")
           val clientResets = names.contains("client_no_context_takeover")
+          val bits = said.collectFirst { case ("server_max_window_bits", Some(bits)) => bits.toInt }.getOrElse(15)
           val answer = Extension + (if serverResets then "; server_no_context_takeover" else "") +
-            (if clientResets then "; client_no_context_takeover" else "")
-          Some(new Deflate(keepsSending = !serverResets, keepsReceiving = !clientResets, answer))
+            (if clientResets then "; client_no_context_takeover" else "") +
+            (if bits < 15 then s"; server_max_window_bits=$bits" else "")
+          Some(new Deflate(keepsSending = !serverResets, keepsReceiving = !clientResets, answer, bits))
     if met.hasNext then met.next() else null
 
-  /** What a server's answer says of compressing, to a client that offered it plainly: none, or what it agreed to. An
-    * answer of anything that was not offered fails.
+  /** What a server's answer says of compressing, to a client that offered it: none, or what it agreed to. An answer of
+    * anything that was not offered fails. A window for the client is offered where one can be had (`windows`), and what
+    * the server then says it is to be is what it is, of 9 bits to 15.
     */
-  private[http] def answered(head: ResponseHead, offered: Boolean): Deflate | Null =
+  private[http] def answered(head: ResponseHead, offered: Boolean, windows: Boolean = Zlib.windows): Deflate | Null =
     def fail(what: String): Nothing =
       throw new HttpException(s"A web socket with an extension that was not asked for: `$what`", 502)
     extensions(head.headers) match
@@ -457,12 +471,15 @@ object WebSocket:
         said.foreach:
           case ("server_no_context_takeover" | "client_no_context_takeover", None)                       => ()
           case ("server_max_window_bits", Some(bits)) if bits.toIntOption.exists(b => b >= 8 && b <= 15) => ()
-          case (name, _)                                                                                 => fail(name)
+          case ("client_max_window_bits", Some(bits)) if windows && bits.toIntOption.exists(b => b >= 9 && b <= 15) =>
+            ()
+          case (name, _) => fail(name)
         if names.distinct.length != names.length then fail(Extension)
         new Deflate(
           keepsSending = !names.contains("client_no_context_takeover"),
           keepsReceiving = !names.contains("server_no_context_takeover"),
-          Extension
+          Extension,
+          said.collectFirst { case ("client_max_window_bits", Some(bits)) => bits.toInt }.getOrElse(15)
         )
       case other => fail(other.head(0))
 
@@ -561,7 +578,7 @@ object WebSocket:
     val key = java.util.Base64.getEncoder.encodeToString(nonce)
     val asking = headers ++ Seq(Header("Sec-WebSocket-Version", "13")) ++
       (if protocols.isEmpty then Nil else Seq(Header("Sec-WebSocket-Protocol", protocols.mkString(", ")))) ++
-      (if compress then Seq(Header("Sec-WebSocket-Extensions", Extension)) else Nil)
+      (if compress then Seq(Header("Sec-WebSocket-Extensions", offer(Zlib.windows))) else Nil)
     // The key is sent where the connection itself is to be the socket's, and nowhere else.
     val upgraded = client.upgrade(
       HttpRequest("GET", scheme, authority, target, asking, HttpBody.Empty),

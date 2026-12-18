@@ -111,9 +111,13 @@ private[http] object Zlib:
     new Streamed(() => if gzip then zlib.createGzip() else zlib.createDeflate())
 
   /** Writes deflate with no wrapping, each piece flushed (`Z_SYNC_FLUSH`), over one window for as long as it is used: a
-    * web socket's messages (RFC 7692). It is never ended, only closed.
+    * web socket's messages (RFC 7692). It is never ended, only closed. The window is of `bits` bits, 9 to 15.
     */
-  def rawCompressor(): Coder = new Streamed(() => zlib.createDeflateRaw())
+  def rawCompressor(bits: Int = 15): Coder =
+    new Streamed(() => zlib.createDeflateRaw(js.Dynamic.literal(windowBits = bits)))
+
+  /** Whether deflate can be written over a window smaller than the largest. */
+  val windows = true
 
   /** Reads deflate with no wrapping, a piece at a time, over one window for as long as it is used. A piece that ends
     * the stream (a final block) ends the window too: what follows begins anew, in a stream of Node's of its own, as

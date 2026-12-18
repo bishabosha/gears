@@ -236,6 +236,20 @@ class WebSocketSuite extends IoSuite:
         assertEquals(reader.receive(), Text(""))
         assertEquals(reader.receive(), Text(text))
         sending.await
+      // Over a smaller window, where the platform writes over one: read by an end whose own is the largest.
+      for bits <- (if Zlib.windows then List(9, 10, 12) else Nil); client <- List(false, true) do
+        val (near, far) = pair()
+        val sender = new WebSocket(near, client, None, 1 << 22, new WebSocket.Deflate(true, true, "", bits))
+        val reader = new WebSocket(far, !client, None, 1 << 22, deflating())
+        // Longer than the window, and repeating from further back than it reaches.
+        val noise = new scala.util.Random(bits)
+        val text = Seq.fill(3)(Seq.fill(3000)(noise.alphanumeric.head).mkString).mkString * 3
+        val sending = Future:
+          sender.sendText(text)
+          sender.sendText(text)
+        assertEquals(reader.receive(), Text(text), s"a window of $bits bits")
+        assertEquals(reader.receive(), Text(text), s"a window of $bits bits, again")
+        sending.await
       // What is written: marked and shorter than it was, the second shorter still, and a short one as it is.
       val (ours, theirs) = pair()
       val socket = new WebSocket(ours, client = false, None, 1 << 20, deflating())
@@ -271,10 +285,23 @@ class WebSocketSuite extends IoSuite:
   }
 
   test("compressing is agreed on by what is offered and what can be met, and by nothing that was not offered") {
-    def offered(extensions: String*): Option[(Boolean, Boolean, String)] =
+    def met(windows: Boolean, extensions: String*): Option[(Boolean, Boolean, String, Int)] =
       val headers = extensions.map(Header("Sec-WebSocket-Extensions", _))
-      val made = WebSocket.agreed(HttpRequest("GET", "http", "localhost", "/", headers, HttpBody.Empty))
-      Option(made).map(d => (d.keepsSending, d.keepsReceiving, d.answer))
+      val made = WebSocket.agreed(HttpRequest("GET", "http", "localhost", "/", headers, HttpBody.Empty), windows)
+      Option(made).map(d => (d.keepsSending, d.keepsReceiving, d.answer, d.bits))
+    def offered(extensions: String*): Option[(Boolean, Boolean, String)] =
+      met(windows = false, extensions*).map(d => (d(0), d(1), d(2)))
+    // Where a smaller window can be had the server is one that has it, of 9 bits to 15, and says so.
+    assertEquals(
+      met(true, "permessage-deflate; server_max_window_bits=10"),
+      Some((true, true, "permessage-deflate; server_max_window_bits=10", 10))
+    )
+    assertEquals(met(true, "permessage-deflate; server_max_window_bits=15").map(_(2)), Some("permessage-deflate"))
+    assertEquals(met(true, "permessage-deflate; server_max_window_bits=8"), None)
+    assertEquals(met(true, "permessage-deflate; server_max_window_bits=8", "permessage-deflate").map(_(3)), Some(15))
+    assertEquals(met(true, "permessage-deflate; client_max_window_bits=10").map(_(3)), Some(15))
+    assertEquals(WebSocket.offer(windows = true), "permessage-deflate; client_max_window_bits")
+    assertEquals(WebSocket.offer(windows = false), "permessage-deflate")
     assertEquals(offered(), None)
     assertEquals(offered("permessage-deflate"), Some((true, true, "permessage-deflate")))
     assertEquals(offered("x-other, permessage-deflate; client_max_window_bits").map(_(2)), Some("permessage-deflate"))
@@ -291,9 +318,17 @@ class WebSocketSuite extends IoSuite:
     assertEquals(offered("permessage-deflate; unknown"), None)
     assertEquals(offered("permessage-deflate; client_max_window_bits=7"), None)
     assertEquals(offered("permessage-deflate; server_no_context_takeover; server_no_context_takeover"), None)
+    def said(windows: Boolean, extensions: String*): Option[Int] =
+      val head = ResponseHead(101, extensions.map(Header("Sec-WebSocket-Extensions", _)))
+      Option(WebSocket.answered(head, offered = true, windows)).map(_.bits)
+    // A client that offered a window of the server's choosing sends over the one it is told, of 9 bits to 15.
+    assertEquals(said(true, "permessage-deflate; client_max_window_bits=10"), Some(10))
+    assertEquals(said(true, "permessage-deflate"), Some(15))
+    intercept[HttpException](said(true, "permessage-deflate; client_max_window_bits=8"))
+    intercept[HttpException](said(true, "permessage-deflate; client_max_window_bits"))
     def answered(offering: Boolean, extensions: String*): Option[(Boolean, Boolean)] =
       val head = ResponseHead(101, extensions.map(Header("Sec-WebSocket-Extensions", _)))
-      Option(WebSocket.answered(head, offering)).map(d => (d.keepsSending, d.keepsReceiving))
+      Option(WebSocket.answered(head, offering, windows = false)).map(d => (d.keepsSending, d.keepsReceiving))
     assertEquals(answered(true), None)
     assertEquals(answered(true, "permessage-deflate"), Some((true, true)))
     assertEquals(answered(true, "permessage-deflate; server_max_window_bits=12"), Some((true, true)))

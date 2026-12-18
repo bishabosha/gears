@@ -71,9 +71,15 @@ private[http] object Zlib:
       deflater.end()
 
   /** Writes deflate with no wrapping, each piece flushed (`Z_SYNC_FLUSH`), over one window for as long as it is used: a
-    * web socket's messages (RFC 7692). It is never ended, only closed.
+    * web socket's messages (RFC 7692). It is never ended, only closed. The window is of `bits` bits: 15, or where the
+    * platform can be asked for another (`windows`), 9 to 15.
     */
-  def rawCompressor(): Coder = new Coder:
+  def rawCompressor(bits: Int = 15): Coder = if bits != 15 then RawDeflate(bits) else whole()
+
+  /** Whether deflate can be written over a window smaller than the largest. */
+  def windows: Boolean = RawDeflate.windows
+
+  private def whole(): Coder = new Coder:
     private val deflater = new Deflater(Deflater.DEFAULT_COMPRESSION, true)
     private var closed = false
     private val buffer = new Array[Byte](8192)
