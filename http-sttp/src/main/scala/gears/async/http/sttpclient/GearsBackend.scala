@@ -57,7 +57,9 @@ import sttp.ws.WebSocketFrame
   * accepts compressed is left out, and left to the client under it, which asks for the response compressed and gives
   * its body as it was before (`HttpClient.send`). A body that is a file is read as it is sent, where a file is one of
   * the system's, and whole where it is one of JavaScript's; a body of several parts is sent whole, its parts being
-  * text, bytes that are at hand, or files. A response is not kept in a file yet (`asFile`), nor is its stream handed
+  * text, bytes that are at hand, or files. A response that is kept in a file (`asFile`) is written as it is read, where
+  * a file is one of the system's: the file is made, with the directories it is in, or emptied if it is there. Where it
+  * is one of JavaScript's it is made in memory, with the name of the one asked for. A response's stream is not handed
   * out to be read after `send` has returned (`asStreamUnsafe`).
   *
   * A request for a web socket (`asWebSocket`, `asWebSocketStream`) is opened with `WebSocket.connect`, and is the
@@ -71,6 +73,8 @@ final class GearsBackend private (client: HttpClient, compressSockets: Boolean)(
     Io[RegularFiles & BlockingOps],
     StreamApp.IoSupport
 ) extends WebSocketStreamBackend[Direct, GearsStreams]:
+
+  private val bodies = new GearsBackend.Bodies
 
   // What sttp says blocks is run as the backend runs what blocks.
   val monad: MonadError[Direct] = DirectMonad.onBackend
@@ -107,13 +111,13 @@ final class GearsBackend private (client: HttpClient, compressSockets: Boolean)(
           val status = GearsBackend.Opened
           val said = opened.protocol.map(Header("Sec-WebSocket-Protocol", _)).toList ++
             (if opened.compressed then List(Header("Sec-WebSocket-Extensions", "permessage-deflate")) else Nil)
-          val read = GearsBackend.Bodies(request.response, ResponseMetadata(status, "", said), Right(opened))
+          val read = bodies(request.response, ResponseMetadata(status, "", said), Right(opened))
           Response(read, status, "", said, Nil, request.onlyMetadata)
         case refused: Int =>
           // Not a socket: what the request makes of an answer that is none, which is given as its status alone.
           val status = StatusCode(refused)
           val nothing = Http1.bytes(Array.emptyByteArray)
-          val read = GearsBackend.Bodies(request.response, ResponseMetadata(status, "", Nil), Left(nothing))
+          val read = bodies(request.response, ResponseMetadata(status, "", Nil), Left(nothing))
           Response(read, status, "", Nil, Nil, request.onlyMetadata)
     }
 
@@ -142,7 +146,7 @@ final class GearsBackend private (client: HttpClient, compressSockets: Boolean)(
       val response = client.send(sent)
       val status = StatusCode(response.status)
       val answered = response.headers.map(header => Header(header.name, header.value))
-      val read = GearsBackend.Bodies(request.response, ResponseMetadata(status, "", answered), Left(response.body))
+      val read = bodies(request.response, ResponseMetadata(status, "", answered), Left(response.body))
       Response(read, status, "", answered, Nil, request.onlyMetadata)
     }
 
@@ -286,7 +290,7 @@ object GearsBackend:
         case Left(read)  => read.get
         case Right(sent) => sent.get
 
-  private object Bodies
+  private final class Bodies(using Io[RegularFiles & BlockingOps], StreamApp.IoSupport)
       extends BodyFromResponseAs[Direct, ByteSource, WebSocket, Stream[Chunk[Byte]]](using DirectMonad):
     protected def withReplayableBody(
         response: ByteSource,
@@ -294,12 +298,12 @@ object GearsBackend:
     ): Direct[ByteSource] =
       replayableBody match
         case Left(bytes) => Http1.bytes(bytes)
-        case Right(_)    => notYet("A response kept in a file")
+        case Right(file) => Http1.bytes(PlatformFiles.all(file))
     protected def regularIgnore(response: ByteSource): Direct[Unit] =
       while response.readOrNull() != null do ()
     protected def regularAsByteArray(response: ByteSource): Direct[Array[Byte]] = Http1.all(response)
     protected def regularAsFile(response: ByteSource, file: SttpFile): Direct[SttpFile] =
-      notYet("A response kept in a file")
+      PlatformFiles.kept(response, file)
     protected def regularAsStream(response: ByteSource): Direct[(Stream[Chunk[Byte]], () => Direct[Unit])] =
       (response.reads, () => ())
     protected def handleWS[T](

@@ -270,6 +270,24 @@ class SttpAndTapirSuite extends IoSuite:
             .response(asStreamAlways[Direct, Array[Byte], GearsStreams](GearsStreams)(collect))
             .send(backend)
           assert(java.util.Arrays.equals(returned.body, large))
+
+          // A response kept in a file, which is not there before, and one kept in it again, which is shorter.
+          for sent <- Seq(large, content) do
+            val kept = basicRequest
+              .post(uri"$base/stream")
+              .body(sent)
+              .response(asFile(TestFiles.fresh()))
+              .send(backend)
+            val (name, bytes) = TestFiles.read(kept.body.toOption.get)
+            assertEquals(name, "response.bin")
+            assert(java.util.Arrays.equals(bytes, sent), s"a response of ${sent.length} bytes, kept")
+          val again = TestFiles.fresh()
+          for sent <- Seq(large, content) do
+            val kept = basicRequest.post(uri"$base/stream").body(sent).response(asFile(again)).send(backend)
+            assert(java.util.Arrays.equals(TestFiles.read(kept.body.toOption.get)(1), sent), "kept over another")
+          // What is not well answered is not kept: its body is what the request makes of it.
+          val unkept = basicRequest.get(uri"$base/nowhere").response(asFile(TestFiles.fresh())).send(backend)
+          assert(unkept.body.isLeft, unkept.body)
         }
         serving.cancel()
       }
