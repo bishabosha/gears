@@ -3,6 +3,7 @@ package gears.async.http.tapirserver
 import gears.async.Async
 import gears.async.AsyncOperations
 import gears.async.Future
+import gears.async.http.ContentEncoding
 import gears.async.http.Header
 import gears.async.http.Http1
 import gears.async.http.HttpBody
@@ -613,6 +614,50 @@ class TapirServerSuite extends IoSuite:
         val first = described.start()
         val taken = Try(Scope(described.port(first.port).start().port))
         assert(taken.isFailure, taken)
+  }
+
+  test("a server told to compress does, both ways, and its streams and web sockets work as before") {
+    Io.run(using backend):
+      val echo: Served =
+        endpoint.post.in("echo").in(stringBody).out(stringBody).serverLogicSuccess[Direct](identity)
+      val described = TapirServer().port(0).addEndpoints(List(hello, echo, events, reversing))
+      Scope:
+        val plain = described.start()
+        val pressed = described.compressed(minimum = 16).start()
+        val long = "x" * 200
+        // Asked with a client that neither asks for compression nor undoes it.
+        val asIs = HttpClient(TlsFixtures.trusting, compressed = false)
+        def coding(port: Int, target: String): Option[String] = Scope:
+          val accepting = Seq(Header("Accept-Encoding", "gzip"))
+          asIs
+            .send(HttpRequest("GET", "http", s"localhost:$port", target, accepting, HttpBody.Empty))
+            .header(
+              "Content-Encoding"
+            )
+        assertEquals(coding(plain.port, s"/hello?name=$long"), None, "not asked to")
+        assertEquals(coding(pressed.port, s"/hello?name=$long"), Some("gzip"))
+        assertEquals(coding(pressed.port, "/hello?name=a"), None, "below the minimum")
+        val unasked = Scope(get(asIs, "http", pressed.port, s"/hello?name=$long").header("Content-Encoding"))
+        assertEquals(unasked, None, "a client that does not accept it")
+        // A client that undoes it reads what the endpoint answered.
+        val client = HttpClient(TlsFixtures.trusting)
+        assertEquals(Scope(text(get(client, "http", pressed.port, s"/hello?name=$long").body)), s"hello, $long")
+        // A request body sent compressed reaches the endpoint as it was.
+        val sent = ("y" * 500).getBytes(UTF_8)
+        val echoed = Scope:
+          val headers = Seq(Header("Content-Encoding", "gzip"), Header("Content-Type", "text/plain"))
+          val body = HttpBody.Bytes(ContentEncoding.encode("gzip", sent))
+          text(client.send(HttpRequest("POST", "http", s"localhost:${pressed.port}", "/echo", headers, body)).body)
+        assertEquals(echoed, "y" * 500)
+        // A stream is read as it was made, and a web socket is one.
+        val read = Scope(ServerSentEvents.events(get(client, "http", pressed.port, "/events?count=3")).runToList)
+        assertEquals(read.map(_.data), List("event 1", "event 2", "event 3"))
+        Scope:
+          val socket = WebSocket.connect(client, s"ws://localhost:${pressed.port}/reversing")
+          socket.sendText("abc")
+          assertEquals(socket.receive(), Text("cba"))
+          socket.close(1000, "done")
+          assertEquals(socket.receive(), null)
   }
 
   test("an endpoint is told of the connection its request came over, and how it is secured") {

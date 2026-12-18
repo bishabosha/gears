@@ -4,6 +4,7 @@ import gears.async.Async
 import gears.async.AsyncOperations
 import gears.async.BufferedChannel
 import gears.async.Future
+import gears.async.http.ContentEncoding
 import gears.async.http.Http1
 import gears.async.http.HttpBody
 import gears.async.http.HttpException
@@ -96,7 +97,8 @@ final case class TapirServer private (
     endpoints: Vector[ServerEndpoint[GearsStreams & WebSockets, Direct]],
     interceptors: List[Interceptor[Direct]],
     tls: TlsContext | Null,
-    settings: HttpServer.Settings
+    settings: HttpServer.Settings,
+    compression: Option[Int] = None
 ):
 
   /** The address it listens on: `IpAddress.IPv4Any` for every address the machine has. */
@@ -122,6 +124,11 @@ final case class TapirServer private (
   /** How long it waits on a client, and how much it takes from one (`HttpServer.Settings`). */
   def settings(settings: HttpServer.Settings): TapirServer = copy(settings = settings)
 
+  /** Compresses responses of at least `minimum` bytes for clients that accept it, and decompresses request bodies
+    * (`ContentEncoding.handler`). Off unless asked for.
+    */
+  def compressed(minimum: Int = 1024): TapirServer = copy(compression = Some(minimum))
+
   /** Starts it: it listens, and serves for as long as the scope, or until it is stopped (`Binding.stop`), and then
     * listens no more. What it could not listen on fails here.
     */
@@ -130,7 +137,8 @@ final case class TapirServer private (
       support: StreamApp.IoSupport
   )(using Scope, Async.Spawn): TapirServer.Binding =
     val shutdown = Shutdown()
-    val handler = TapirServer.handler(endpoints.toList, interceptors, shutdown)
+    val plain = TapirServer.handler(endpoints.toList, interceptors, shutdown)
+    val handler = compression.fold(plain)(minimum => ContentEncoding.handler(plain, minimum))
     // What it listens with is its own, and is closed when it stops serving, however it does: so it is made where it
     // serves, which says here where it listens, or that it could not.
     val bound = Future.Promise[IpSocketAddress]()
