@@ -43,13 +43,26 @@ private[tls] final class Secured(engine: Engine^, under: Connection^) extends Se
 
   private def feeding(arrived: ByteBuffer^): Unit = locked(engine.feed(arrived))
 
-  /** Sends what the engine has for the peer, if anything. */
+  // What was taken from the engine and has not all been sent: under `sending`.
+  private var unsent: ByteBuffer | Null = null
+
+  /** Sends what the engine has for the peer, if anything.
+    *
+    * What the engine gave is sent whole or kept: if the write is cancelled or fails, the rest is sent first by the next
+    * flush. A record that is dropped leaves every later one unreadable to the peer.
+    */
   private def flush()(using Async^): Unit =
     val turn = sending.acquire()
     try
+      val kept = unsent
+      if kept != null then
+        if kept.hasRemaining then under.writeBuffer(kept)
+        unsent = null
       var output = locked(engine.output())
       while output.hasRemaining do
+        unsent = output
         under.writeBuffer(output)
+        unsent = null
         output = locked(engine.output())
     finally turn.release()
 

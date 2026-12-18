@@ -59,9 +59,16 @@ trait ByteSink:
   /** Writes the bytes of `src` between its position and its limit, all of them, which leaves it at its limit: as
     * `write` otherwise, of which it is the write that copies nothing where the sink writes from buffers, as a
     * connection does, and `src` is one its platform writes from as it is (`StreamApp.IoSupport.buffers`). The buffer is
-    * the sink's until this returns.
+    * the sink's until this returns. If the write fails or is cancelled, `src` is left where it was, or where the sink
+    * knows it got to.
     */
-  private[async] def writeBuffer(src: ByteBuffer^)(using Async^): Unit = write(ByteChunk.fromBuffer(src))
+  private[async] def writeBuffer(src: ByteBuffer^)(using Async^): Unit =
+    val from = src.position()
+    try write(ByteChunk.fromBuffer(src))
+    catch
+      case e: Throwable =>
+        src.position(from)
+        throw e
 
   /** Writes a stream's chunks, in order, and emits nothing: `write` for a stream, which fails as a write does. The
     * output is not ended when the stream is.

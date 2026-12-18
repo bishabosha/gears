@@ -35,6 +35,60 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
     assert(Tls.library.nonEmpty)
   }
 
+  /** `under`, whose next write waits where it begins once `hold` is called, until whoever waits is cancelled. */
+  private final class Held(under: Connection) extends Connection:
+    @volatile private var holding: Future.Promise[Unit] | Null = null
+    val reached = Future.Promise[Unit]()
+    def hold(): Unit = holding = Future.Promise[Unit]()
+    def readOrNull()(using Async): Chunk[Byte] | Null = under.readOrNull()
+    def write(bytes: Chunk[Byte])(using Async): Unit =
+      val gate = holding
+      if gate != null then
+        holding = null
+        reached.complete(scala.util.Success(()))
+        gate.asFuture.await
+      under.write(bytes)
+    def endOfOutput()(using Async): Unit = under.endOfOutput()
+    def abandon(): Unit = under.abandon()
+    def reset(): Unit = under.reset()
+    def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = under.localAddress
+    def peerAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = under.peerAddress
+    def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = ()
+    def readUntil(nanoTime: Long): Unit = ()
+    def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = ()
+
+  test("a write that is cancelled before it is sent is not lost to those that follow it") {
+    Async.fromSync:
+      val (near, far) = pair()
+      Scope {
+        val server = Tls.server(localhost)
+        Scope {
+          val client = Tls.client(trusting)
+          val held = new Held(near)
+          val serving = Future {
+            Scope {
+              val connection = server.secure(far)
+              val heard = new StringBuilder
+              while heard.length < "first, second".length do heard ++= string(connection.readOrNull())
+              heard.toString
+            }
+          }
+          Scope {
+            val connection = client.secure(held, "localhost")
+            // Encrypted, and cancelled where it would be sent.
+            held.hold()
+            val first = Future(connection.write(text("first, ")))
+            held.reached.asFuture.await
+            first.cancel()
+            first.awaitResult
+            connection.write(text("second"))
+            val heard = serving.awaitResult
+            assertEquals(heard, scala.util.Success("first, second"))
+          }
+        }
+      }
+  }
+
   test("a client and a server shake hands, agree on a protocol, and exchange bytes both ways") {
     Async.fromSync:
       val (near, far) = pair()

@@ -172,6 +172,8 @@ private final class NodeSecured(
 
   // What Node wrote for the peer, each with what tells Node it has gone.
   private val outbox = mutable.Queue.empty[(Uint8Array, js.Function1[js.Any, Unit])]
+  // The first of the outbox, as far as it has been sent: under `sending`.
+  private var unsent: ByteBuffer | Null = null
   // What the peer wrote, as Node gave it.
   private val plain = mutable.Queue.empty[Uint8Array]
 
@@ -246,13 +248,19 @@ private final class NodeSecured(
     try
       var any = false
       while outbox.nonEmpty do
-        val (bytes, done) = outbox.dequeue()
-        try under.writeBuffer(NodeSecured.buffer(bytes))
+        // Sent whole or kept: a write that is cancelled leaves the rest for the next flush to send first, as a record
+        // that is dropped leaves every later one unreadable to the peer, and Node waiting to hear of it.
+        val (bytes, done) = outbox.head
+        if unsent == null then unsent = NodeSecured.buffer(bytes)
+        try
+          if unsent.nn.hasRemaining() then under.writeBuffer(unsent.nn)
+          unsent = null
+          outbox.dequeue()
         catch
           case failed: IOException =>
             // Node is told, of this and of all it wrote since, or it would wait on them.
             val error = new js.Error(String.valueOf(failed.getMessage))
-            done(error)
+            unsent = null
             outbox.dequeueAll(_ => true).foreach(_._2(error))
             throw failed
         done(null)
