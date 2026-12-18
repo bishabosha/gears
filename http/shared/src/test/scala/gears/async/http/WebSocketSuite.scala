@@ -72,6 +72,43 @@ class WebSocketSuite extends IoSuite:
       assertEquals(closing, "880703e9676f696e67")
   }
 
+  test("a frame whose writer is cancelled half way is the last: what is sent after it fails, and is not written") {
+    Io.run(using backend):
+      val (ours, theirs) = pair()
+      val reached = Future.Promise[Unit]()
+      // Half of the first frame is written, and the rest waits for ever.
+      val halved = new gears.async.streams.net.Connection:
+        @volatile private var first = true
+        def readOrNull()(using Async): gears.async.streams.Chunk[Byte] | Null = ours.readOrNull()
+        def write(bytes: gears.async.streams.Chunk[Byte])(using Async): Unit =
+          if first then
+            first = false
+            val all = bytes.toArray
+            ours.write(ByteChunk.wrap(all.take(all.length / 2)))
+            reached.complete(scala.util.Success(()))
+            Future.Promise[Unit]().asFuture.await
+          else ours.write(bytes)
+        def endOfOutput()(using Async): Unit = ours.endOfOutput()
+        def abandon(): Unit = ()
+        def reset(): Unit = ()
+        def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = ours.localAddress
+        def peerAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = ours.peerAddress
+        def readWithin(limit: FiniteDuration | Null): Unit = ()
+        def readUntil(nanoTime: Long): Unit = ()
+        def writeWithin(limit: FiniteDuration | Null): Unit = ()
+      val socket = new WebSocket(halved, client = false, None, 1 << 20)
+      val sending = Future(socket.sendText("a message that is cut in two"))
+      reached.asFuture.await
+      sending.cancel()
+      sending.awaitResult
+      val before = ours.written
+      val after = scala.util.Try(socket.sendText("after it"))
+      assert(after.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"what was sent after: $after")
+      val pinged = scala.util.Try(socket.ping())
+      assert(pinged.isFailure, s"a ping after: $pinged")
+      assertEquals(ours.written, before, "nothing was written after the frame that was cut")
+  }
+
   test("pings and pongs are given to whoever asks to see them, between messages and within one, answered or not") {
     Io.run(using backend):
       val (ours, theirs) = pair()

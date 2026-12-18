@@ -211,12 +211,24 @@ final class WebSocket private[http] (
       at = until
     out.toByteArray
 
-  /** Writes one frame, whole: of a message that is compressed first, with `squeezing`. */
+  // Under `writing`: why a frame was not written whole, if one was not.
+  private var cut: Throwable | Null = null
+
+  /** Writes one frame, whole: of a message that is compressed first, with `squeezing`. If the write fails or its writer
+    * is cancelled, the frame may be cut short, and the window moved on by a message that was not sent: every write
+    * after it fails.
+    */
   private def write(kind: Int, content: Array[Byte], squeezing: Boolean = false)(using Async^): Unit =
     val guard = writing.acquire()
     try
-      val payload = if squeezing then squeeze(content) else content
-      framed(kind, payload, squeezing)
+      if cut != null then throw new IOException("An earlier frame was not written whole: nothing can follow it", cut)
+      try
+        val payload = if squeezing then squeeze(content) else content
+        framed(kind, payload, squeezing)
+      catch
+        case e: Exception =>
+          cut = e
+          throw e
     finally guard.release()
 
   /** Writes one frame. With the turn to write. */
