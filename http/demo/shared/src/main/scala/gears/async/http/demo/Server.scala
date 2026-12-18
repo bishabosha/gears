@@ -26,6 +26,7 @@ import scala.concurrent.duration.*
   *   - `/hello` is answered at once
   *   - `/slow` after a second
   *   - `/events` with an event every 100 ms, for as long as the server runs
+  *   - `/echo` is a web socket that sends back what it is sent, compressed for a client that offers to
   *   - anything else with the file it leads to in the directory, where one is named
   *
   * With `--tls` it is asked over TLS (`https://`), as who the certificate says, by the key that is the certificate's:
@@ -58,6 +59,8 @@ object Server:
             sent += 1
             ServerSentEvent(s"tick $sent")
           })
+        case "/echo" =>
+          WebSocket.accept(request.head, compress = true)(socket => socket.messages.foreach(socket.send))
         case _ =>
           if files != null then files(request)
           else HttpResponse(404, Nil, HttpBody.text("nothing here\n"))
