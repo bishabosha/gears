@@ -2,9 +2,8 @@ package gears.async.http.tapirserver.demo
 
 import gears.async.Async
 import gears.async.http.direct.BlockingOps
-import gears.async.http.direct.Direct
 import gears.async.http.direct.GearsStreams
-import gears.async.http.tapirserver.GearsServer
+import gears.async.http.tapirserver.*
 import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpStreams
@@ -15,9 +14,7 @@ import gears.async.streams.StreamApp
 
 import scala.concurrent.duration.*
 
-import sttp.capabilities.WebSockets
 import sttp.tapir.*
-import sttp.tapir.server.ServerEndpoint
 
 /** Tapir's example of a web socket and a plain endpoint in one server (`WebSocketNettySyncServer`), as it is written
   * over gears: `ws://localhost:8080/ws` says back in capitals what it is sent, and
@@ -43,15 +40,15 @@ object WebSocketServer:
     Stream.merge(ticks, requestStream.filter(_ => false))
 
   // The WebSocket endpoint, builds the pipeline in serverLogicSuccess
-  val wsServerEndpoint: ServerEndpoint[GearsStreams & WebSockets, Direct] =
-    wsEndpoint.serverLogicSuccess[Direct](_ => wsPipe)
+  val wsServerEndpoint: GearsServer.Endpoint =
+    wsEndpoint.gearsLogicSuccess(_ => wsPipe)
 
   // A regular /GET endpoint
   val helloWorldEndpoint =
     endpoint.get.in("hello").in(query[String]("name")).out(stringBody)
 
-  val helloWorldServerEndpoint: ServerEndpoint[GearsStreams & WebSockets, Direct] =
-    helloWorldEndpoint.serverLogicSuccess[Direct](name => s"Hello, $name!")
+  val helloWorldServerEndpoint: GearsServer.Endpoint =
+    helloWorldEndpoint.gearsLogicSuccess(name => s"Hello, $name!")
 
   def run()(using
       io: Io[IpStreams & Resolving & RegularFiles & BlockingOps],

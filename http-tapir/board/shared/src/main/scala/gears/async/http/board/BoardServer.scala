@@ -75,7 +75,7 @@ final class BoardServer(platform: String, scope: Scope)(using
     )
 
   private val login: Served =
-    Api.login.in(GearsServer.connection).logic { (asked, connection) =>
+    Api.login.in(GearsServer.connection).gearsLogic { (asked, connection) =>
       sessions.open(asked.name) match
         case Left(why)      => Left(refusal(StatusCode.BadRequest, why))
         case Right(session) => Right((session, cookie(session.token, connection.tls.isDefined, 7 * 24 * 3600)))
@@ -83,17 +83,17 @@ final class BoardServer(platform: String, scope: Scope)(using
 
   private val logout: Served =
     Api.logout
-      .securityLogic(said => Right(known(said).map(_(1))))
-      .serverLogicSuccess { token => _ =>
+      .gearsSecurityLogic(said => Right(known(said).map(_(1))))
+      .gearsLogicSuccess { token => _ =>
         token.foreach(sessions.close)
         cookie("", secure = false, forSeconds = 0)
       }
 
   private val me: Served =
-    Api.me.securityLogic(letIn).serverLogicSuccess(name => _ => Who(name))
+    Api.me.gearsSecurityLogic(letIn).gearsLogicSuccess(name => _ => Who(name))
 
   private val info: Served =
-    Api.info.in(GearsServer.connection).logicSuccess { connection =>
+    Api.info.in(GearsServer.connection).gearsLogicSuccess { connection =>
       Info(
         platform,
         connection.version,
@@ -107,22 +107,22 @@ final class BoardServer(platform: String, scope: Scope)(using
     }
 
   private val notes: Served =
-    Api.notes.logicSuccess(author => board.all.filter(note => author.forall(_ == note.author)))
+    Api.notes.gearsLogicSuccess(author => board.all.filter(note => author.forall(_ == note.author)))
 
   private val create: Served =
-    Api.create.securityLogic(letIn).serverLogic { name => asked =>
+    Api.create.gearsSecurityLogic(letIn).gearsLogic { name => asked =>
       board.create(name, asked).left.map(refusal(StatusCode.UnprocessableEntity, _))
     }
 
   private val change: Served =
-    Api.change.securityLogic(letIn).serverLogic { name => (id, asked) =>
+    Api.change.gearsSecurityLogic(letIn).gearsLogic { name => (id, asked) =>
       board.change(id, name, asked) match
         case None          => Left(missing(id))
         case Some(changed) => changed.left.map(refusal(StatusCode.UnprocessableEntity, _))
     }
 
   private val remove: Served =
-    Api.remove.securityLogic(letIn).serverLogic { name => id =>
+    Api.remove.gearsSecurityLogic(letIn).gearsLogic { name => id =>
       if board.remove(id, name) then Right(()) else Left(missing(id))
     }
 
@@ -154,19 +154,19 @@ final class BoardServer(platform: String, scope: Scope)(using
         board.attach(id, by, said, path).toRight(missing(id))
 
   private val attach: Served =
-    Api.attach.securityLogic(letIn).serverLogic { by => (id, name, kind, bytes) =>
+    Api.attach.gearsSecurityLogic(letIn).gearsLogic { by => (id, name, kind, bytes) =>
       keep(id, by, name, kind, bytes)
     }
 
   private val attachForm: Served =
-    Api.attachForm.securityLogic(letIn).serverLogic { by => (id, form) =>
+    Api.attachForm.gearsSecurityLogic(letIn).gearsLogic { by => (id, form) =>
       val part = form.file
       val name = part.fileName.getOrElse("file")
       keep(id, by, name, part.contentType.map(_.toString), Stream.of(ByteChunk.wrap(part.body): Chunk[Byte]))
     }
 
   private val attachment: Served =
-    Api.attachment.logic { id =>
+    Api.attachment.gearsLogic { id =>
       board.pinned(id) match
         case None                 => Left(refusal(StatusCode.NotFound, s"Nothing is pinned to a note $id"))
         case Some((pinned, path)) =>
@@ -176,7 +176,7 @@ final class BoardServer(platform: String, scope: Scope)(using
     }
 
   private val exported: Served =
-    Api.exported.logicSuccess { _ =>
+    Api.exported.gearsLogicSuccess { _ =>
       Stream(board.all*).map(note => ByteChunk.wrap((write(note) + "\n").getBytes(UTF_8)): Chunk[Byte])
     }
 
@@ -184,7 +184,7 @@ final class BoardServer(platform: String, scope: Scope)(using
     * between from taking a quiet connection for a dead one.
     */
   private val events: Served =
-    Api.events.securityLogic(said => Right(known(said).map(_(0)))).serverLogicSuccess { who => _ =>
+    Api.events.gearsSecurityLogic(said => Right(known(said).map(_(0)))).gearsLogicSuccess { who => _ =>
       Stream.scoped:
         val watching = board.watch(who)
         val ended = Shutdown()
@@ -199,8 +199,8 @@ final class BoardServer(platform: String, scope: Scope)(using
     */
   private val live: Served =
     Api.live
-      .securityLogic(said => Right(known(said).map(_(0))))
-      .serverLogicSuccess { who => _ => (said: Stream[WatcherSays]) =>
+      .gearsSecurityLogic(said => Right(known(said).map(_(0))))
+      .gearsLogicSuccess { who => _ => (said: Stream[WatcherSays]) =>
         Stream.scoped:
           val watching = board.watch(who)
           watching.events.concurrently(said.evalSink {
@@ -221,7 +221,7 @@ final class BoardServer(platform: String, scope: Scope)(using
       .out(header[String]("ETag"))
       .out(header("Cache-Control", "no-cache"))
       .out(stringBodyAnyFormat(Codec.string.format(Kind(kind)), UTF_8))
-      .logicSuccess { has =>
+      .gearsLogicSuccess { has =>
         // Any of the tags the browser has, each as it is or as one of what was sent compressed is marked (`W/`).
         val same = has.exists(_.split(',').map(_.trim.stripPrefix("W/")).exists(had => had == tag || had == "*"))
         if same then (StatusCode.NotModified, tag, "") else (StatusCode.Ok, tag, content)
