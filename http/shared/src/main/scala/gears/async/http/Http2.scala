@@ -1073,17 +1073,7 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
       yield
         // What a stream that is to be another protocol's carries is that protocol's, and no body of the request.
         val whole = if protocol.isEmpty then body(flow) else Http1.Empty
-        val limited =
-          if maxBody == Long.MaxValue then whole
-          else
-            new ByteSource:
-              private var read = 0L
-              def readOrNull()(using Async^): Chunk[Byte] | Null =
-                val chunk = whole.readOrNull()
-                if chunk != null then
-                  read += chunk.size
-                  if read > maxBody then throw new HttpException(s"A body of more than $maxBody bytes", 413)
-                chunk
+        val limited = if maxBody == Long.MaxValue then whole else ReceivedBody.limited(whole, maxBody)
         // A cookie may come in pieces, which are one header to whoever reads it.
         val cookies = head.filter(_.name == "cookie").map(_.value)
         // And the protocol asked for is told as it is over HTTP/1.1, by the header that asks for it there.

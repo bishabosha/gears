@@ -58,6 +58,24 @@ object ReceivedBody:
     case received: ReceivedBody => received.trailers
     case _                      => Nil
 
+  /** `body`, of `most` bytes at the most: a read that takes it past that fails, with an `HttpException` that says the
+    * body is too long (413). What trailed `body` trails it. It is `HttpBody.limit`, of a body that is read and not run:
+    * both count with the one `HttpBody.Limit`.
+    */
+  def limited(body: ByteSource^, most: Long): Limited^{body} = new Limited(body, most)
+
+  final class Limited private[ReceivedBody] (body: ByteSource^, most: Long) extends ReceivedBody:
+    private val limit = new HttpBody.Limit(most)
+
+    /** Whether more was read than there may be. */
+    def exceeded: Boolean = limit.exceeded
+
+    def readOrNull()(using Async^): Chunk[Byte] | Null =
+      val chunk = body.readOrNull()
+      if chunk == null then null else limit(chunk)
+
+    def trailers: Seq[Header] = ReceivedBody.trailers(body)
+
   /** What is read from `source`, with what trailed `from`: for a body that is `from` read some other way. */
   def apply(source: ByteSource^, from: ByteSource^): ReceivedBody^{source, from} = new ReceivedBody:
     def readOrNull()(using Async^): Chunk[Byte] | Null = source.readOrNull()
@@ -258,6 +276,32 @@ sealed trait HttpBody:
 object HttpBody:
   /** How much of a body that is made as it is written may wait to be written at once. */
   private[http] inline val AtOnce = 64 * 1024
+
+  /** The count of a body that may be of `most` bytes: given each chunk as it comes, which it gives back, and failing at
+    * the one that takes the body past that, with an `HttpException` that says so (413).
+    */
+  private[http] final class Limit(most: Long):
+    private var read = 0L
+    @volatile var exceeded = false
+
+    def apply(chunk: Chunk[Byte]): Chunk[Byte] =
+      read += chunk.size
+      if read > most then
+        exceeded = true
+        throw new HttpException(s"A body of more than $most bytes", 413)
+      chunk
+
+  /** The stage that lets `most` bytes by, and fails at the chunk that takes what passed it beyond that, with an
+    * `HttpException` that says the body is too long (413): for a body that is not to be more than so much, a request's
+    * as it is read (`body.reads.through(HttpBody.limit(most))`), or one made as it is written
+    * (`body.through(HttpBody.limit(most))`). Each run of it counts anew. What a server reads of a request is so limited
+    * (`HttpServer.Settings.maxBody`).
+    */
+  def limit(most: Long): Pipe[Chunk[Byte], Chunk[Byte], {}] = upstream =>
+    Stream.withEmitter[Chunk[Byte]] { emit =>
+      val count = new Limit(most)
+      upstream.foreach(chunk => emit(count(chunk)))
+    }
 
   // What `pipe` makes of bytes that are at hand, at hand.
   private def at[C^](bytes: Chunk[Byte], pipe: Pipe[Chunk[Byte], Chunk[Byte], C])(using Async^): HttpBody =

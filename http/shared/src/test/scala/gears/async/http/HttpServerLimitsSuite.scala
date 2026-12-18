@@ -126,6 +126,24 @@ class HttpServerLimitsSuite extends IoSuite:
       }
   }
 
+  test("the limit of a body is a stage: so many bytes pass it, each run counted anew, and one more fails it") {
+    Io.run(using backend):
+      def pieces(count: Int) = Stream(Seq.fill(count)(ByteChunk.wrap(new Array[Byte](300)))*)
+      val within = pieces(3).through(HttpBody.limit(1000))
+      // Run twice, and counted from nothing each time.
+      val first = within.runToList.map(_.size).sum
+      val second = within.runToList.map(_.size).sum
+      assertEquals((first, second), (900, 900))
+      var passed = 0
+      val failure = intercept[HttpException]:
+        pieces(4).through(HttpBody.limit(1000)).foreach(chunk => passed += chunk.size)
+      assertEquals(failure.status, 413)
+      assertEquals(passed, 900) // what was within it was let by before the piece that was not
+      // And of a body that is made as it is written.
+      val body = HttpBody.Streamed(pieces(4)).through(HttpBody.limit(1000))
+      intercept[HttpException](body.chunks.foreachDrop)
+  }
+
   test("a server asked to stop answers what it was asked, closes what waits, and returns when that is done") {
     Io.run(using backend):
       Scope {

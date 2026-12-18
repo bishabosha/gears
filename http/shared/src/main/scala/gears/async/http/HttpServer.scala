@@ -111,6 +111,35 @@ object HttpServer:
       due = System.nanoTime() + Never
       alarm.moveTo(due)
 
+    /** Something of the connection is being answered: it is waited on for as long as that takes. */
+    def busy(): Unit =
+      idle = false
+      unlimited()
+
+    /** Nothing of the connection is under way: it is kept for `limit`, or not at all if the server is stopping. */
+    def quiet(limit: FiniteDuration, shutdown: Shutdown): Unit =
+      idle = true
+      if shutdown.requested then alarm.moveTo(System.nanoTime()) else within(limit)
+
+    /** The stage of a connection's requests, answered one at a time, that says what the connection waits for: idle
+      * while the next is waited for, within `limit` of the one before it having been answered, and busy, for as long as
+      * it takes, while downstream has one. The first is waited for within what the session was given before. When the
+      * stream is over, however it is, the session waits for nothing more.
+      */
+    def waits[A](limit: FiniteDuration)(upstream: Stream[A]^): Stream[A]^{upstream, this} =
+      Stream.withEmitter[A] { emit =>
+        idle = true
+        try
+          upstream.foreach { request =>
+            busy()
+            emit(request)
+            // Said first, and looked at after by what reads the next: so that a server that is stopping finds it.
+            idle = true
+            within(limit)
+          }
+        finally busy()
+      }
+
   /** The requests of one connection that are being answered at once: which of them is the newest, and how many. */
   private final class Pipeline(shutdown: Shutdown):
     private var newest: Turn | Null = null
@@ -313,16 +342,7 @@ object HttpServer:
         ConnectionInfo.of(connection, "HTTP/2"),
         handler,
         settings.maxBody,
-        busy =>
-          if session != null then
-            if busy then
-              session.idle = false
-              session.unlimited()
-            else
-              session.idle = true
-              // Nothing under way: the time a connection is kept for, or none of it if the server is stopping.
-              if shutdown.requested then session.alarm.moveTo(System.nanoTime())
-              else session.within(settings.idleTimeout)
+        busy => if session != null then if busy then session.busy() else session.quiet(settings.idleTimeout, shutdown)
       )
 
   private def serve1[C^](
@@ -340,24 +360,17 @@ object HttpServer:
     // The requests of the connection, each as its head comes: no more once the client has ended it, or the server is
     // stopping. Waiting for one is where a server that is stopping leaves a connection: said first, and looked at
     // after, so that either this or the session's watch finds the other.
-    val heads = Stream.untilNull[RequestHead]:
-      if session != null then session.idle = true
-      val head = if shutdown.requested then null else http.readRequestHead()
-      if session != null then
-        session.idle = false
-        session.unlimited()
-      head
-    heads
+    val heads = Stream.untilNull[RequestHead](if shutdown.requested then null else http.readRequestHead())
+    // What the connection waits for, and how long, is the session's to say of them.
+    val waited = if session == null then heads else heads.through(session.waits(settings.idleTimeout))
+    waited
       .map(head => answer(http, head, secure, handler, settings, shutdown, connection, info, null))
       // Each is answered before the next is read, for as long as an answer keeps the connection.
-      .takeWhile: kept =>
-        if kept && session != null then session.within(settings.idleTimeout)
-        kept
+      .takeWhile(kept => kept)
       .handleErrorWith:
         case refused: HttpException =>
           // What could not be read is answered, and nothing more is read after it.
           Stream.evalSink:
-            if session != null then session.unlimited()
             val response = HttpResponse(refused.status, Nil, HttpBody.text(refused.getMessage))
             try write(http, response, "GET", "HTTP/1.1", kept = false): Unit
             catch case e: IOException => ()
@@ -427,9 +440,7 @@ object HttpServer:
         val taken = pipeline.synchronized {
           pipeline.reading = false
           if turn != null && pipeline.take(turn) then
-            if session != null then
-              session.idle = false
-              session.unlimited()
+            if session != null then session.busy()
             true
           else false
         }
@@ -489,10 +500,7 @@ object HttpServer:
           if pipeline.synchronized {
               pipeline.flying -= 1
               if pipeline.flying == 0 && pipeline.reading && session != null then
-                session.idle = true
-                // Nothing under way: the time a connection is kept for, or none of it if the server is stopping.
-                if shutdown.requested then session.alarm.moveTo(System.nanoTime())
-                else session.within(settings.idleTimeout)
+                session.quiet(settings.idleTimeout, shutdown)
               pipeline.flying == 0 && pipeline.over
             }
           then quiet.request()
@@ -528,32 +536,24 @@ object HttpServer:
     val declared = Http1.framed(head.headers) match
       case Http1.Framing.Length(length) => Some(length)
       case _                            => None
-    var exceeded = false
-    val framed =
-      val whole = http.requestBody(head)
-      if settings.maxBody == Long.MaxValue then whole
-      else
-        new ByteSource:
-          private var read = 0L
-          def readOrNull()(using Async^): Chunk[Byte] | Null =
-            val chunk = whole.readOrNull()
-            if chunk != null then
-              read += chunk.size
-              if read > settings.maxBody then
-                exceeded = true
-                throw new HttpException(s"A body of more than ${settings.maxBody} bytes", 413)
-            chunk
+    val whole = http.requestBody(head)
+    val limited = if settings.maxBody == Long.MaxValue then null else ReceivedBody.limited(whole, settings.maxBody)
+    val framed: ReceivedBody^{whole} = if limited == null then whole else limited
     // A client that waits to be told before it sends its body is told as the body is first read.
     var waiting = head.header("Expect").exists(_.equalsIgnoreCase("100-continue"))
     val body =
       if !waiting then framed
       else
-        new ByteSource:
-          def readOrNull()(using Async^): Chunk[Byte] | Null =
-            if waiting then
-              waiting = false
-              http.writeResponseHead(ResponseHead(100, Nil))
-            framed.readOrNull()
+        ReceivedBody(
+          new ByteSource:
+            def readOrNull()(using Async^): Chunk[Byte] | Null =
+              if waiting then
+                waiting = false
+                http.writeResponseHead(ResponseHead(100, Nil))
+              framed.readOrNull()
+          ,
+          framed
+        )
     // One of a connection's that are read ahead of their answers says when its body has been read to its end, or at
     // once if it has none: the next request is read from there, which is also how a client that has gone is seen.
     var told = turn == null
@@ -611,7 +611,8 @@ object HttpServer:
         val stopping = if turn == null then shutdown.requested else turn.of.last(turn)
         // A body that was never asked for is not on its way: the connection is not read further.
         // And neither is one cut off for its length.
-        val kept = !waiting && !exceeded && !stopping && Http1.keptAlive(head.version, head.headers)
+        val kept =
+          !waiting && (limited == null || !limited.exceeded) && !stopping && Http1.keptAlive(head.version, head.headers)
         try write(http, response, head.method, head.version, kept)
         catch
           case e: Throwable =>

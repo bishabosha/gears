@@ -47,9 +47,14 @@ class HttpTrailersSuite extends IoSuite:
   private def versions(body: (HttpClient, String) => (Scope, Async.Spawn) ?=> Unit)(using
       Io[backend.Interface],
       Async.Spawn
+  ): Unit = versions(HttpServer.Settings())(body)
+
+  private def versions(served: HttpServer.Settings)(body: (HttpClient, String) => (Scope, Async.Spawn) ?=> Unit)(using
+      Io[backend.Interface],
+      Async.Spawn
   ): Unit = Scope:
     val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
-    val serving = Future(HttpServer.serve(listener, handler))
+    val serving = Future(HttpServer.serve(listener, handler, settings = served))
     val authority = s"localhost:${listener.address.asInstanceOf[IpSocketAddress].port}"
     try
       for settings <- Seq(HttpClient.Settings(), HttpClient.Settings(priorKnowledge = true)) do
@@ -85,6 +90,19 @@ class HttpTrailersSuite extends IoSuite:
           val request = HttpRequest("POST", "http", authority, "/trailed", Nil, HttpBody.text("hello"))
           new String(Http1.all(client.send(request).body), "UTF-8")
         assertEquals(plain, "0 5 ")
+      }
+  }
+
+  test("a body that a server reads only so much of keeps what trails it") {
+    Io.run(using backend):
+      versions(HttpServer.Settings(maxBody = 1000)) { (client, authority) =>
+        val body = HttpBody.Trailed(HttpBody.Streamed(parts(2)), () => Seq(Header("X-Check", "abc")))
+        val told = Scope:
+          new String(
+            Http1.all(client.send(HttpRequest("POST", "http", authority, "/trailed", Nil, body)).body),
+            "UTF-8"
+          )
+        assertEquals(told, "0 14 x-check=abc")
       }
   }
 
