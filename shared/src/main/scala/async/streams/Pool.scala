@@ -266,12 +266,12 @@ object Pool:
       kept: Int,
       capacity: R -> Int = (_: R) => 1,
       awaited: K -> Boolean = (_: K) => false
-  )[C^](
-      open: K ->{C} (s: Scope^, a: Async^) ?->{C} R^{s, a, C}
+  )(
+      open: K => (s: Scope^, a: Async^) ?=> R^
   )(using
       s: Scope^,
       a: Async^
-  ): Pool[K, R]^{s, C} =
+  ): Pool[K, R]^{s} =
     require(kept >= 0, "negative pool size")
     // Unchecked: resources are owned by the pool with their scopes, and `open` is held as long as the pool.
     val opening = unsafeAssumePure(open).asInstanceOf[K -> (Scope^, Async^) ?-> R]
