@@ -72,6 +72,41 @@ class WebSocketSuite extends IoSuite:
       assertEquals(closing, "880703e9676f696e67")
   }
 
+  test("the frames of a socket are a stream of them as they came, and its messages are made of that stream") {
+    Io.run(using backend):
+      // A message in two pieces with a ping between them, a whole one, cut anywhere, and then the connection's end.
+      val sent = hex("01 83 00000000 48656c") ++ hex("89 81 00000000 21") ++ hex("80 82 00000000 6c6f") ++
+        hex("82 81 00000000 07")
+      locally:
+        val (ours, theirs) = pair()
+        val socket = new WebSocket(ours, client = false, None, 1 << 20)
+        sent.grouped(5).foreach(piece => theirs.write(ByteChunk.wrap(piece)))
+        theirs.endOfOutput()
+        val frames = socket.frames.map(frame => (frame.last, frame.kind, shown(frame.payload))).runToList
+        assertEquals(frames, List((false, 1, "48656c"), (true, 9, "21"), (true, 0, "6c6f"), (true, 2, "07")))
+      locally:
+        val (ours, theirs) = pair()
+        val socket = new WebSocket(ours, client = false, None, 1 << 20)
+        sent.grouped(3).foreach(piece => theirs.write(ByteChunk.wrap(piece)))
+        theirs.write(ByteChunk.wrap(hex("88 82 00000000 03e8")))
+        val messages = socket.messages.runToList
+        assertEquals(messages.size, 2)
+        assertEquals(messages.head, Text("Hello"))
+        assert(java.util.Arrays.equals(messages(1).asInstanceOf[Binary].bytes, Array[Byte](7)))
+        assertEquals(socket.closedWith, Some((1000, "")))
+        // The ping was answered, and the close.
+        val answered = shown(theirs.readOrNull().nn.toArray) + shown(theirs.readOrNull().nn.toArray)
+        assert(answered.startsWith("8a0121"), answered)
+      locally:
+        // A connection that ends with no close fails the stream of messages.
+        val (ours, theirs) = pair()
+        val socket = new WebSocket(ours, client = false, None, 1 << 20)
+        theirs.write(ByteChunk.wrap(hex("82 81 00000000 07")))
+        theirs.endOfOutput()
+        val failure = intercept[WebSocketException](socket.messages.runToList)
+        assertEquals(failure.code, 1006)
+  }
+
   test("a frame whose writer is cancelled half way is the last: what is sent after it fails, and is not written") {
     Io.run(using backend):
       val (ours, theirs) = pair()

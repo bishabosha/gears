@@ -3,7 +3,6 @@ package gears.async.http
 import gears.async.Async
 import gears.async.Semaphore
 import gears.async.streams.ByteChunk
-import gears.async.streams.ByteReader
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
 import gears.async.streams.Scope
@@ -64,8 +63,8 @@ final class WebSocket private[http] (
 ):
   import WebSocket.*
 
-  // What was read from the connection and not yet taken.
-  private val reader = ByteReader(connection)
+  // What has come of the connection and is not yet a whole frame: the reader's.
+  private var held = Chunk.empty[Byte]
 
   private val writing = Semaphore(1) // one frame at a time, whoever writes it
   private val masks = new java.util.Random()
@@ -91,55 +90,93 @@ final class WebSocket private[http] (
   /** The code and the reason the other end closed with, once it has: 1005 where it gave no code. */
   def closedWith: Option[(Int, String)] = peerClose
 
-  /** The next `count` bytes, which a frame that was begun has. */
-  private def take(count: Int)(using Async^): Chunk[Byte] =
-    if !reader.need(count) then throw new WebSocketException("The connection ended within a frame", 1006)
-    reader.take(count)
-
   /** Ends the socket for what the other end did, telling it why, and fails. */
   private def refuse(code: Int, why: String)(using Async^): Nothing =
     try close(code, why.take(120)) // what is said here is plain, a byte a letter
     catch case _: IOException => ()
     throw new WebSocketException(why, code)
 
-  /** One frame: whether it is the last of its message, what kind it is, and what it carries, unmasked. `null` if the
-    * connection ended where a frame would begin.
+  /** The frame that what is held begins with, taken from it and unmasked: `null` where it has not all come. What is not
+    * a frame the other end may send ends the socket, as soon as enough of it has come to tell.
     */
-  private def frame()(using Async^): (Boolean, Int, Array[Byte]) | Null =
-    if !reader.need(2) then
-      if reader.available > 0 then throw new WebSocketException("The connection ended within a frame", 1006)
-      null
+  private def parsed()(using Async^): Frame | Null =
+    if held.size < 2 then null
     else
-      val first = reader(0) & 0xff
-      val second = reader(1) & 0xff
-      reader.skip(2)
+      val first = held(0) & 0xff
+      val second = held(1) & 0xff
       val last = (first & 0x80) != 0
       val kind = first & 0x0f
       // The first of the three spare bits says that a message is compressed, on the frame that begins it.
       val marked = (first & 0x40) != 0
       if (first & 0x30) != 0 || (marked && (deflate == null || (kind != Text && kind != Binary))) then
         refuse(1002, "A frame with bits set that nothing here gives a meaning to")
-      if kind == Text || kind == Binary then squeezed = marked
       val masked = (second & 0x80) != 0
       // A client masks what it sends, and a server does not: either is told by what the other must do.
       if masked == client then refuse(1002, if client then "A server's frame is masked" else "A client's frame is not")
-      val length: Long = (second & 0x7f) match
-        case 126 =>
-          val bytes = take(2)
-          ((bytes(0) & 0xffL) << 8) | (bytes(1) & 0xffL)
-        case 127 =>
-          val bytes = take(8)
-          if bytes(0) < 0 then refuse(1002, "A frame of a length that is not one")
-          var sum = 0L
-          bytes.foreach(b => sum = (sum << 8) | (b & 0xffL))
-          sum
-        case short => short.toLong
-      if kind >= 8 && (length > 125 || !last) then refuse(1002, "A control frame that is long, or in pieces")
-      if length > maxMessage then refuse(1009, s"A frame of $length bytes, where $maxMessage is the most")
-      val mask = if masked then take(4) else null
-      val payload = take(length.toInt).toArray
-      if mask != null then xor(payload, 0, payload, 0, payload.length, mask(0), mask(1), mask(2), mask(3))
-      (last, kind, payload)
+      val short = second & 0x7f
+      val extended = if short == 126 then 2 else if short == 127 then 8 else 0
+      val head = 2 + extended + (if masked then 4 else 0)
+      if held.size < head then null
+      else
+        var length = short.toLong
+        if extended != 0 then
+          if held(2) < 0 && extended == 8 then refuse(1002, "A frame of a length that is not one")
+          length = 0L
+          var i = 0
+          while i < extended do
+            length = (length << 8) | (held(2 + i) & 0xffL)
+            i += 1
+        if kind >= 8 && (length > 125 || !last) then refuse(1002, "A control frame that is long, or in pieces")
+        if length > maxMessage then refuse(1009, s"A frame of $length bytes, where $maxMessage is the most")
+        if held.size < head + length then null
+        else
+          val (frame, rest) = held.splitAt(head + length.toInt)
+          val payload = frame.drop(head).toArray
+          if masked then
+            xor(
+              payload,
+              0,
+              payload,
+              0,
+              payload.length,
+              frame(head - 4),
+              frame(head - 3),
+              frame(head - 2),
+              frame(head - 1)
+            )
+          held = rest
+          new Frame(last, kind, payload, marked)
+
+  /** The next frame, read from the connection: `null` if the connection ended where a frame would begin. */
+  private def frame()(using Async^): Frame | Null =
+    var next = parsed()
+    var ended = false
+    while next == null && !ended do
+      val chunk = connection.readOrNull()
+      if chunk == null then ended = true
+      else
+        held = held ++ chunk
+        next = parsed()
+    if next == null && held.nonEmpty then throw new WebSocketException("The connection ended within a frame", 1006)
+    next
+
+  /** The frames received, as they come: what the connection reads, cut into frames, each unmasked and as it was sent
+    * otherwise, a message that came in pieces in its pieces and one that is compressed compressed. Nothing is answered
+    * or put together here, which `messages` does of these: it is for whoever is to see the frames themselves, in place
+    * of receiving messages.
+    */
+  def frames: Stream[Frame]^{this} = Stream.withEmitter[Frame] { emit =>
+    def whole()(using Async^): Unit =
+      var next = parsed()
+      while next != null do
+        emit(next)
+        next = parsed()
+    whole()
+    for chunk <- connection.reads do
+      held = held ++ chunk
+      whole()
+    if held.nonEmpty then throw new WebSocketException("The connection ended within a frame", 1006)
+  }
 
   /** `payload` compressed, as a message's is: flushed, and without the four bytes every flush ends with. The writer's,
     * in the order the messages are sent.
@@ -263,44 +300,64 @@ final class WebSocket private[http] (
     while message == null && peerClose.isEmpty do
       val next = frame()
       if next == null then throw new WebSocketException("The connection ended, and the socket was not closed", 1006)
-      val (last, opcode, payload) = next
-      opcode match
-        case Continuation | Text | Binary =>
-          if opcode == Continuation then { if pieces == null then refuse(1002, "More of a message that never began") }
-          else if pieces != null then refuse(1002, "A message begun within another")
-          else kind = opcode
-          if last && pieces == null then message = whole(kind, payload)
-          else
-            val so = if pieces == null then Chunk.empty[Byte] else pieces.nn
-            if so.size.toLong + payload.length > maxMessage then
-              refuse(1009, s"A message of more than $maxMessage bytes")
-            pieces = so ++ ByteChunk.wrap(payload)
-            if last then
-              val all = pieces.nn
-              pieces = null
-              message = whole(kind, all.toArray)
-        case Ping =>
-          if answerPings then write(Pong, payload)
-          message = WebSocketControl.Ping(payload)
-        case Pong  => message = WebSocketControl.Pong(payload)
-        case Close =>
-          if payload.length == 1 then refuse(1002, "A close with half a code")
-          val code = if payload.isEmpty then 1005 else ((payload(0) & 0xff) << 8) | (payload(1) & 0xff)
-          val reason = if payload.length > 2 then text(payload.drop(2)) else ""
-          peerClose = Some((code, reason))
-          // Answered in kind, with its code and its reason, unless this end closed first and this is the answer.
-          try close(if payload.isEmpty then 1000 else code, reason)
-          catch case _: IOException => ()
-        case other => refuse(1002, s"A frame of a kind that is not known: $other")
+      message = taken(next, answerPings)
     message
+
+  /** What a frame that was received comes to: a message, where it is the last of one, a ping or a pong, or `null`,
+    * where it is a piece of a message that is not yet whole, or the other end's close, which is answered here.
+    */
+  private def taken(frame: Frame, answerPings: Boolean)(using Async^): WebSocketMessage | WebSocketControl | Null =
+    val payload = frame.payload
+    frame.kind match
+      case Continuation | Text | Binary =>
+        if frame.kind == Continuation then { if pieces == null then refuse(1002, "More of a message that never began") }
+        else if pieces != null then refuse(1002, "A message begun within another")
+        else
+          kind = frame.kind
+          squeezed = frame.compressed
+        if frame.last && pieces == null then whole(kind, payload)
+        else
+          val so = if pieces == null then Chunk.empty[Byte] else pieces.nn
+          if so.size.toLong + payload.length > maxMessage then refuse(1009, s"A message of more than $maxMessage bytes")
+          pieces = so ++ ByteChunk.wrap(payload)
+          if !frame.last then null
+          else
+            val all = pieces.nn
+            pieces = null
+            whole(kind, all.toArray)
+      case Ping =>
+        if answerPings then write(Pong, payload)
+        WebSocketControl.Ping(payload)
+      case Pong  => WebSocketControl.Pong(payload)
+      case Close =>
+        if payload.length == 1 then refuse(1002, "A close with half a code")
+        val code = if payload.isEmpty then 1005 else ((payload(0) & 0xff) << 8) | (payload(1) & 0xff)
+        val reason = if payload.length > 2 then text(payload.drop(2)) else ""
+        peerClose = Some((code, reason))
+        // Answered in kind, with its code and its reason, unless this end closed first and this is the answer.
+        try close(if payload.isEmpty then 1000 else code, reason)
+        catch case _: IOException => ()
+        null
+      case other => refuse(1002, s"A frame of a kind that is not known: $other")
 
   private def whole(kind: Int, received: Array[Byte])(using Async^): WebSocketMessage =
     val payload = if squeezed then unsqueeze(received) else received
     squeezed = false
     if kind == Text then WebSocketMessage.Text(text(payload)) else WebSocketMessage.Binary(payload)
 
-  /** The messages received, until the other end closes the socket. */
-  def messages: Stream[WebSocketMessage]^{this} = Stream.untilNull(receive())
+  /** The messages received, until the other end closes the socket: the frames, each taken for what it is, pings
+    * answered and pongs passed over, to the other end's close. A connection that ends without one fails it.
+    */
+  def messages: Stream[WebSocketMessage]^{this} =
+    val received = frames
+      .map(frame => taken(frame, answerPings = true))
+      .takeWhile(_ => peerClose.isEmpty)
+      .filter(_.isInstanceOf[WebSocketMessage])
+      .map(_.asInstanceOf[WebSocketMessage])
+    received ++ Stream.evalSink {
+      if peerClose.isEmpty then
+        throw new WebSocketException("The connection ended, and the socket was not closed", 1006)
+    }
 
   /** Sends `message`, whole. After the socket was closed from this end, it fails. */
   def send(message: WebSocketMessage)(using Async^): Unit =
@@ -348,6 +405,12 @@ final class WebSocket private[http] (
       write(Close, payload)
 
 object WebSocket:
+
+  /** A frame as it was received, unmasked: whether it is the `last` of its message, its `kind` as the protocol numbers
+    * them (0 more of a message, 1 text, 2 bytes, 8 a close, 9 a ping, 10 a pong), what it carries, and whether it
+    * begins a message that is `compressed`.
+    */
+  final class Frame private[http] (val last: Boolean, val kind: Int, val payload: Array[Byte], val compressed: Boolean)
 
   /** The `length` bytes of `from` at `at`, each with its byte of the mask, put in `into` at `to`: four at a time. */
   private def xor(
