@@ -417,6 +417,35 @@ lazy val httpAdapter = Seq(
   testFrameworks += MUnitFramework
 )
 
+// What HTTP costs: a server and a client of `http` in one program, over the loopback, each scenario timed
+// (`http/bench`): `httpBenchJVM/run`, `httpBenchNative/run`, and for Node.js `httpBenchJS/fullLinkJS` and
+// `node --wasm-stack-switching-stack-size=6144 <linked>/main.js`.
+lazy val httpBench =
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+    .crossType(CrossType.Full)
+    .in(file("http/bench"))
+    .settings(
+      publish / skip := true,
+      Compile / mainClass := Some("gears.async.http.bench.BenchMain")
+    )
+    .jsSettings(jsWasmSettings)
+    .jsSettings(scalaJSUseMainModuleInitializer := true)
+    .jvmSettings(
+      scalacOptions += "-release:21",
+      run / fork := true,
+      run / javaOptions ++= Seq("-Xms1g", "-Xmx1g")
+    )
+    .nativeSettings(
+      scalacOptions += "-release:21",
+      tlsNativeLinking,
+      nativeConfig ~= { config =>
+        config
+          .withMode(scala.scalanative.build.Mode.releaseFast)
+          .withLinkingOptions(config.linkingOptions ++ Seq("-lssl", "-lcrypto"))
+      }
+    )
+    .dependsOn(http, ioPoller, ioTestkit)
+
 lazy val httpDirect =
   crossProject(JSPlatform, JVMPlatform, NativePlatform)
     .crossType(CrossType.Pure)
