@@ -152,6 +152,38 @@ final class GearsBackend private (client: HttpClient, compressSockets: Boolean)(
 
 object GearsBackend:
 
+  /** What a `GearsBackend` is to sttp: a backend of the effect `Direct`, with gears' streams and web sockets. */
+  type Backend = WebSocketStreamBackend[Direct, GearsStreams]
+
+  // sttp's ways of reading a response as a stream or a web socket, with the effect and the kind of stream said once,
+  // here: what uses the stream or the socket is gears code, which may suspend, and has it for as long as it runs.
+
+  /** The response's body as a stream, for as long as `use` reads it; or as text, where the request was refused. */
+  def asStream[T](
+      use: Stream[Chunk[Byte]] => Async ?=> T
+  ): StreamResponseAs[Either[String, T], GearsStreams & Effect[Direct]] =
+    sttp.client4.asStream[Direct, T, GearsStreams](GearsStreams)(use)
+
+  /** The response's body as a stream, whatever its status. */
+  def asStreamAlways[T](use: Stream[Chunk[Byte]] => Async ?=> T): StreamResponseAs[T, GearsStreams & Effect[Direct]] =
+    sttp.client4.asStreamAlways[Direct, T, GearsStreams](GearsStreams)(use)
+
+  /** As `asStream`, with `use` told the response's status and headers. */
+  def asStreamWithMetadata[T](
+      use: (Stream[Chunk[Byte]], ResponseMetadata) => Async ?=> T
+  ): StreamResponseAs[Either[String, T], GearsStreams & Effect[Direct]] =
+    sttp.client4.asStreamWithMetadata[Direct, T, GearsStreams](GearsStreams)(use)
+
+  /** The response as a web socket, for as long as `use` runs; or text, where the request was refused. */
+  def asWebSocket[T](use: sttp.ws.WebSocket[Direct] => Async ?=> T): WebSocketResponseAs[Direct, Either[String, T]] =
+    sttp.client4.ws.async.asWebSocket[Direct, T](use)
+
+  /** As `asWebSocket`, with `use` told the response's status and headers. */
+  def asWebSocketWithMetadata[T](
+      use: (sttp.ws.WebSocket[Direct], ResponseMetadata) => Async ?=> T
+  ): WebSocketResponseAs[Direct, Either[String, T]] =
+    sttp.client4.ws.async.asWebSocketWithMetadata[Direct, T](use)
+
   /** A backend over `client`, which follows redirects as sttp's backends do. */
   def apply(client: HttpClient, compressSockets: Boolean)(using
       Io[RegularFiles & BlockingOps],

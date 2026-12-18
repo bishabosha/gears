@@ -7,7 +7,7 @@ import gears.async.http.HttpServer
 import gears.async.http.IoSuite
 import gears.async.http.direct.Direct
 import gears.async.http.direct.GearsStreams
-import gears.async.http.tapirserver.TapirServer
+import gears.async.http.tapirserver.GearsServer
 import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
@@ -101,7 +101,7 @@ class SttpAndTapirSuite extends IoSuite:
       val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
       Scope {
         val context = if second then TlsFixtures.localhost.protocols("h2", "http/1.1") else TlsFixtures.localhost
-        val handler = TapirServer.handler(List(hello, reversing), compressSockets = true)
+        val handler = GearsServer.handler(List(hello, reversing), compressSockets = true)
         val serving = Future(HttpServer.serve(listener, handler, if secure then Tls.server(context) else null))
         val port = listener.address.asInstanceOf[IpSocketAddress].port
         val base = uri"${if secure then "wss" else "ws"}://localhost:$port"
@@ -204,7 +204,7 @@ class SttpAndTapirSuite extends IoSuite:
       val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
       Scope {
         val tls = Tls.server(TlsFixtures.localhost)
-        val handler = TapirServer.handler(List(hello, moved, echo, streamed, parted, sized))
+        val handler = GearsServer.handler(List(hello, moved, echo, streamed, parted, sized))
         val serving = Future(HttpServer.serve(listener, handler, if secure then tls else null))
         val port = listener.address.asInstanceOf[IpSocketAddress].port
         val base = uri"${if secure then "https" else "http"}://localhost:$port"

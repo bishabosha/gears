@@ -6,9 +6,7 @@ import gears.async.http.HttpServer
 import gears.async.http.ServerSentEvent
 import gears.async.http.ServerSentEvents
 import gears.async.http.direct.BlockingOps
-import gears.async.http.direct.Direct
-import gears.async.http.direct.GearsStreams
-import gears.async.http.tapirserver.TapirServer
+import gears.async.http.tapirserver.*
 import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpStreams
@@ -26,15 +24,11 @@ import gears.async.tls.TlsContext
 import java.nio.charset.StandardCharsets.UTF_8
 import scala.concurrent.duration.*
 
-import sttp.capabilities.WebSockets
 import sttp.model.MediaType
 import sttp.model.StatusCode
 import sttp.model.headers.Cookie
 import sttp.model.headers.CookieValueWithMeta
 import sttp.tapir.*
-import sttp.tapir.server.ServerEndpoint
-import sttp.tapir.server.interceptor.CustomiseInterceptors
-import sttp.tapir.server.interceptor.log.DefaultServerLog
 import upickle.default.write
 
 /** The board's server: the logic of each of `Api`'s endpoints, and the page that a browser is given to use them with.
@@ -48,7 +42,7 @@ final class BoardServer(platform: String, scope: Scope)(using
 ):
   import BoardServer.*
 
-  private type Served = ServerEndpoint[GearsStreams & WebSockets, Direct]
+  private type Served = GearsServer.Endpoint
   private type Refusal = (StatusCode, Refused)
 
   val board = new Board
@@ -81,7 +75,7 @@ final class BoardServer(platform: String, scope: Scope)(using
     )
 
   private val login: Served =
-    Api.login.in(TapirServer.connection).serverLogic[Direct] { (asked, connection) =>
+    Api.login.in(GearsServer.connection).logic { (asked, connection) =>
       sessions.open(asked.name) match
         case Left(why)      => Left(refusal(StatusCode.BadRequest, why))
         case Right(session) => Right((session, cookie(session.token, connection.tls.isDefined, 7 * 24 * 3600)))
@@ -89,17 +83,17 @@ final class BoardServer(platform: String, scope: Scope)(using
 
   private val logout: Served =
     Api.logout
-      .serverSecurityLogic[Option[String], Direct](said => Right(known(said).map(_(1))))
+      .securityLogic(said => Right(known(said).map(_(1))))
       .serverLogicSuccess { token => _ =>
         token.foreach(sessions.close)
         cookie("", secure = false, forSeconds = 0)
       }
 
   private val me: Served =
-    Api.me.serverSecurityLogic[String, Direct](letIn).serverLogicSuccess(name => _ => Who(name))
+    Api.me.securityLogic(letIn).serverLogicSuccess(name => _ => Who(name))
 
   private val info: Served =
-    Api.info.in(TapirServer.connection).serverLogicSuccess[Direct] { connection =>
+    Api.info.in(GearsServer.connection).logicSuccess { connection =>
       Info(
         platform,
         connection.version,
@@ -113,22 +107,22 @@ final class BoardServer(platform: String, scope: Scope)(using
     }
 
   private val notes: Served =
-    Api.notes.serverLogicSuccess[Direct](author => board.all.filter(note => author.forall(_ == note.author)))
+    Api.notes.logicSuccess(author => board.all.filter(note => author.forall(_ == note.author)))
 
   private val create: Served =
-    Api.create.serverSecurityLogic[String, Direct](letIn).serverLogic { name => asked =>
+    Api.create.securityLogic(letIn).serverLogic { name => asked =>
       board.create(name, asked).left.map(refusal(StatusCode.UnprocessableEntity, _))
     }
 
   private val change: Served =
-    Api.change.serverSecurityLogic[String, Direct](letIn).serverLogic { name => (id, asked) =>
+    Api.change.securityLogic(letIn).serverLogic { name => (id, asked) =>
       board.change(id, name, asked) match
         case None          => Left(missing(id))
         case Some(changed) => changed.left.map(refusal(StatusCode.UnprocessableEntity, _))
     }
 
   private val remove: Served =
-    Api.remove.serverSecurityLogic[String, Direct](letIn).serverLogic { name => id =>
+    Api.remove.securityLogic(letIn).serverLogic { name => id =>
       if board.remove(id, name) then Right(()) else Left(missing(id))
     }
 
@@ -160,19 +154,19 @@ final class BoardServer(platform: String, scope: Scope)(using
         board.attach(id, by, said, path).toRight(missing(id))
 
   private val attach: Served =
-    Api.attach.serverSecurityLogic[String, Direct](letIn).serverLogic { by => (id, name, kind, bytes) =>
+    Api.attach.securityLogic(letIn).serverLogic { by => (id, name, kind, bytes) =>
       keep(id, by, name, kind, bytes)
     }
 
   private val attachForm: Served =
-    Api.attachForm.serverSecurityLogic[String, Direct](letIn).serverLogic { by => (id, form) =>
+    Api.attachForm.securityLogic(letIn).serverLogic { by => (id, form) =>
       val part = form.file
       val name = part.fileName.getOrElse("file")
       keep(id, by, name, part.contentType.map(_.toString), Stream.of(ByteChunk.wrap(part.body): Chunk[Byte]))
     }
 
   private val attachment: Served =
-    Api.attachment.serverLogic[Direct] { id =>
+    Api.attachment.logic { id =>
       board.pinned(id) match
         case None                 => Left(refusal(StatusCode.NotFound, s"Nothing is pinned to a note $id"))
         case Some((pinned, path)) =>
@@ -182,7 +176,7 @@ final class BoardServer(platform: String, scope: Scope)(using
     }
 
   private val exported: Served =
-    Api.exported.serverLogicSuccess[Direct] { _ =>
+    Api.exported.logicSuccess { _ =>
       Stream(board.all*).map(note => ByteChunk.wrap((write(note) + "\n").getBytes(UTF_8)): Chunk[Byte])
     }
 
@@ -190,15 +184,14 @@ final class BoardServer(platform: String, scope: Scope)(using
     * between from taking a quiet connection for a dead one.
     */
   private val events: Served =
-    Api.events.serverSecurityLogic[Option[String], Direct](said => Right(known(said).map(_(0)))).serverLogicSuccess {
-      who => _ =>
-        Stream.scoped:
-          val watching = board.watch(who)
-          val ended = Shutdown()
-          val told = watching.events.map { event =>
-            ServerSentEvents.encoded(ServerSentEvent(write(event), Some(event.kind), Some(event.seq.toString)))
-          } ++ Stream.evalSink(ended.request())
-          Stream.merge(told, Stream.ticks(Beat).map(_ => StillThere).until(ended))
+    Api.events.securityLogic(said => Right(known(said).map(_(0)))).serverLogicSuccess { who => _ =>
+      Stream.scoped:
+        val watching = board.watch(who)
+        val ended = Shutdown()
+        val told = watching.events.map { event =>
+          ServerSentEvents.encoded(ServerSentEvent(write(event), Some(event.kind), Some(event.seq.toString)))
+        } ++ Stream.evalSink(ended.request())
+        Stream.merge(told, Stream.ticks(Beat).map(_ => StillThere).until(ended))
     }
 
   /** The board's events to a watcher, and what the watcher is doing to the others: until either end closes the socket,
@@ -206,7 +199,7 @@ final class BoardServer(platform: String, scope: Scope)(using
     */
   private val live: Served =
     Api.live
-      .serverSecurityLogic[Option[String], Direct](said => Right(known(said).map(_(0))))
+      .securityLogic(said => Right(known(said).map(_(0))))
       .serverLogicSuccess { who => _ => (said: Stream[WatcherSays]) =>
         Stream.scoped:
           val watching = board.watch(who)
@@ -228,7 +221,7 @@ final class BoardServer(platform: String, scope: Scope)(using
       .out(header[String]("ETag"))
       .out(header("Cache-Control", "no-cache"))
       .out(stringBodyAnyFormat(Codec.string.format(Kind(kind)), UTF_8))
-      .serverLogicSuccess[Direct] { has =>
+      .logicSuccess { has =>
         // Any of the tags the browser has, each as it is or as one of what was sent compressed is marked (`W/`).
         val same = has.exists(_.split(',').map(_.trim.stripPrefix("W/")).exists(had => had == tag || had == "*"))
         if same then (StatusCode.NotModified, tag, "") else (StatusCode.Ok, tag, content)
@@ -291,21 +284,18 @@ object BoardServer:
   def described(options: Options, platform: String, context: TlsContext | Null)(using
       io: Io[IpStreams & Resolving & RegularFiles & BlockingOps],
       support: StreamApp.IoSupport
-  )(using Scope): TapirServer =
+  )(using Scope): GearsServer =
     val server = new BoardServer(platform, summon[Scope])
     // Tapir's own log of what was asked and how it was answered, said on the console.
-    val log = DefaultServerLog[Direct](
-      doLogWhenReceived = _ => (),
-      doLogWhenHandled = (said, _) => if !options.quiet then support.console.printLine(said),
-      doLogAllDecodeFailures = (_, _) => (),
-      doLogExceptions = (said, failure) => support.console.printLine(s"$said: $failure"),
-      noLog = ()
+    val log = GearsServer.log(
+      said => if !options.quiet then support.console.printLine(said),
+      (said, failure) => support.console.printLine(s"$said: $failure")
     )
-    val plain = TapirServer()
+    val plain = GearsServer()
       .host(if options.everywhere then IpAddress.IPv4Any else IpAddress.IPv4Loopback)
       .port(options.port)
       .addEndpoints(server.endpoints)
-      .interceptors(new CustomiseInterceptors[Direct, Any](_ => ()).serverLog(log).interceptors)
+      .interceptors(GearsServer.customise.serverLog(log).interceptors)
       // A watcher whose client has gone is found out then, and not when it is next told something.
       .settings(HttpServer.Settings(maxBody = MaxFile + (1 << 20), grace = 5.seconds, stopWhenGone = true))
       .compressed() // responses, and web sockets' messages, for the clients that ask

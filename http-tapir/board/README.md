@@ -6,7 +6,7 @@ Node.js from the same sources.
 
 It is here to show `gears.async.http` at work under the libraries most programs would use it through:
 
-- the server is [tapir](https://tapir.softwaremill.com) endpoints served by `TapirServer`;
+- the server is [tapir](https://tapir.softwaremill.com) endpoints served by `GearsServer`;
 - the client is [sttp](https://sttp.softwaremill.com) over `GearsBackend`, its requests made by tapir from the same
   endpoint descriptions the server serves;
 - a browser is given a page of the server's own, which asks the same `/api`.

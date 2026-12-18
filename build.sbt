@@ -630,7 +630,7 @@ lazy val streamsReactive =
     )
     .dependsOn(root.jvm)
 
-// A board of notes that those who look at it share (`http-tapir/board`): tapir's endpoints served by `TapirServer`,
+// A board of notes that those who look at it share (`http-tapir/board`): tapir's endpoints served by `GearsServer`,
 // asked by sttp's client over `GearsBackend`, and by a page of the server's own in a browser. One program, a server
 // or a client of one: `httpBoardJVM/run serve`, `httpBoardNative/run serve`, and for Node.js `httpBoardJS/fastLinkJS`
 // and `node <linked>/main.js serve`. See `http-tapir/board/README.md`.

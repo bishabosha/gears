@@ -4,7 +4,7 @@ import gears.async.Async
 import gears.async.http.direct.BlockingOps
 import gears.async.http.direct.Direct
 import gears.async.http.direct.GearsStreams
-import gears.async.http.tapirserver.TapirServer
+import gears.async.http.tapirserver.GearsServer
 import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpStreams
@@ -58,7 +58,7 @@ object WebSocketServer:
       support: StreamApp.IoSupport,
       spawn: Async.Spawn
   ): Unit =
-    TapirServer()
+    GearsServer()
       .host(IpAddress.IPv4Any)
       .port(8080)
       .addEndpoints(List(wsServerEndpoint, helloWorldServerEndpoint))

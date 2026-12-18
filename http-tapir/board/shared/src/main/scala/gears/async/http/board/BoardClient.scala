@@ -1,8 +1,10 @@
 package gears.async.http.board
 
+import gears.async.Async
 import gears.async.http.ServerSentEvents
 import gears.async.http.direct.Direct
 import gears.async.http.direct.GearsStreams
+import gears.async.http.sttpclient.GearsBackend
 import gears.async.streams.Chunk
 import gears.async.streams.Stream
 import gears.async.streams.Text
@@ -10,7 +12,6 @@ import gears.async.streams.Text
 import java.nio.charset.StandardCharsets.UTF_8
 
 import sttp.client4.*
-import sttp.client4.ws.async.*
 import sttp.model.MediaType
 import sttp.model.Part
 import sttp.model.StatusCode
@@ -31,7 +32,7 @@ final class BoardRefused(val status: Int, val why: String) extends Exception(s"$
   *
   * It is whoever it last signed in as (`login`), until it signs out.
   */
-final class BoardClient(base: Uri, backend: WebSocketStreamBackend[Direct, GearsStreams]):
+final class BoardClient(base: Uri, backend: GearsBackend.Backend):
   private val plain = SttpClientInterpreter()
   private val streamed = StreamSttpClientInterpreter()
 
@@ -46,7 +47,7 @@ final class BoardClient(base: Uri, backend: WebSocketStreamBackend[Direct, Gears
 
   /** Sends a request that tapir made of an endpoint, and gives what it was answered with, or fails as it was refused.
     */
-  private def ask[O](request: Request[Either[(StatusCode, Refused), O]]): Direct[O] =
+  private def ask[O](request: Request[Either[(StatusCode, Refused), O]])(using Async): O =
     val response = request.send(backend)
     answer(response)
 
@@ -56,33 +57,33 @@ final class BoardClient(base: Uri, backend: WebSocketStreamBackend[Direct, Gears
       catch case _: Exception => said
     new BoardRefused(response.code.code, why)
 
-  def login(name: String): Direct[Session] =
+  def login(name: String)(using Async): Session =
     val (opened, _) = ask(plain.toRequestThrowDecodeFailures(Api.login, Some(base))(Login(name)))
     session = Some(opened)
     opened
 
-  def logout(): Direct[Unit] =
+  def logout()(using Async): Unit =
     ask(plain.toSecureRequestThrowDecodeFailures(Api.logout, Some(base))(who)(()))
     session = None
 
-  def me(): Direct[Who] = ask(plain.toSecureRequestThrowDecodeFailures(Api.me, Some(base))(who)(()))
+  def me()(using Async): Who = ask(plain.toSecureRequestThrowDecodeFailures(Api.me, Some(base))(who)(()))
 
-  def info(): Direct[Info] = ask(plain.toRequestThrowDecodeFailures(Api.info, Some(base))(()))
+  def info()(using Async): Info = ask(plain.toRequestThrowDecodeFailures(Api.info, Some(base))(()))
 
-  def notes(author: Option[String] = None): Direct[List[Note]] =
+  def notes(author: Option[String] = None)(using Async): List[Note] =
     ask(plain.toRequestThrowDecodeFailures(Api.notes, Some(base))(author))
 
-  def create(note: NewNote): Direct[Note] =
+  def create(note: NewNote)(using Async): Note =
     ask(plain.toSecureRequestThrowDecodeFailures(Api.create, Some(base))(who)(note))
 
-  def change(id: Long, change: NoteChange): Direct[Note] =
+  def change(id: Long, change: NoteChange)(using Async): Note =
     ask(plain.toSecureRequestThrowDecodeFailures(Api.change, Some(base))(who)((id, change)))
 
-  def remove(id: Long): Direct[Unit] =
+  def remove(id: Long)(using Async): Unit =
     ask(plain.toSecureRequestThrowDecodeFailures(Api.remove, Some(base))(who)(id))
 
   /** Pins to a note what `bytes` emits, sent as it is emitted. */
-  def attach(id: Long, name: String, kind: String, bytes: Stream[Chunk[Byte]]): Direct[Note] =
+  def attach(id: Long, name: String, kind: String, bytes: Stream[Chunk[Byte]])(using Async): Note =
     // The kind of stream is said outright: it is not worked out from the endpoint, which may be asked of less.
     val asking = streamed.toSecureRequestThrowDecodeFailures[
       (Option[String], Option[String]),
@@ -95,38 +96,36 @@ final class BoardClient(base: Uri, backend: WebSocketStreamBackend[Direct, Gears
     answer(response)
 
   /** Pins to a note a file that is at hand, as a form sends one. */
-  def attachForm(id: Long, name: String, kind: MediaType, bytes: Array[Byte]): Direct[Note] =
+  def attachForm(id: Long, name: String, kind: MediaType, bytes: Array[Byte])(using Async): Note =
     val form = Upload(Part("file", bytes, fileName = Some(name), contentType = Some(kind)))
     ask(plain.toSecureRequestThrowDecodeFailures(Api.attachForm, Some(base))(who)((id, form)))
 
   /** What is pinned to a note, read as it arrives by `use`, which is told what kind it says it is. */
-  def attachment[T](id: Long)(use: (String, Stream[Chunk[Byte]]) => Direct[T]): Direct[T] =
+  def attachment[T](id: Long)(use: (String, Stream[Chunk[Byte]]) => Async ?=> T)(using Async): T =
     val response = basicRequest
       .get(uri"$base/api/notes/$id/attachment")
       .response(
-        asStreamWithMetadata[Direct, T, GearsStreams](GearsStreams)((bytes, said) =>
-          use(said.contentType.getOrElse(""), bytes)
-        )
+        GearsBackend.asStreamWithMetadata((bytes, said) => use(said.contentType.getOrElse(""), bytes))
       )
       .send(backend)
     response.body.fold(said => throw refused(response, said), identity)
 
   /** The whole board, read a line at a time as it arrives. */
-  def exported(): Direct[List[Note]] =
+  def exported()(using Async): List[Note] =
     val response = basicRequest
       .get(uri"$base/api/export")
-      .response(asStream[Direct, List[Note], GearsStreams](GearsStreams) { bytes =>
+      .response(GearsBackend.asStream { bytes =>
         bytes.through(Text.decoding(UTF_8)).through(Text.lines).filter(_.nonEmpty).map(read[Note](_)).runToList
       })
       .send(backend)
     response.body.fold(said => throw refused(response, said), identity)
 
   /** What happens on the board, as the events of a response that stays open, for as long as `use` reads them. */
-  def events[T](use: Stream[BoardEvent] => Direct[T]): Direct[T] =
+  def events[T](use: Stream[BoardEvent] => Async ?=> T)(using Async): T =
     val asking = basicRequest.get(uri"$base/api/events")
     val response = session
       .fold(asking)(session => asking.auth.bearer(session.token))
-      .response(asStream[Direct, T, GearsStreams](GearsStreams) { bytes =>
+      .response(GearsBackend.asStream { bytes =>
         use(ServerSentEvents.decode(bytes).map(event => read[BoardEvent](event.data)))
       })
       .send(backend)
@@ -135,12 +134,12 @@ final class BoardClient(base: Uri, backend: WebSocketStreamBackend[Direct, Gears
   /** What happens on the board, over a web socket, for as long as `use` runs: which is told whether the socket's
     * messages are compressed.
     */
-  def live[T](use: BoardClient.Live => Direct[T]): Direct[T] =
+  def live[T](use: BoardClient.Live => Async ?=> T)(using Async): T =
     val at = base.scheme(if base.scheme.contains("https") then "wss" else "ws")
     val asking = basicRequest.get(uri"$at/api/live")
     val response = session
       .fold(asking)(session => asking.auth.bearer(session.token))
-      .response(asWebSocketWithMetadata[Direct, T] { (socket, said) =>
+      .response(GearsBackend.asWebSocketWithMetadata { (socket, said) =>
         val compressed = said.header("Sec-WebSocket-Extensions").exists(_.contains("permessage-deflate"))
         try use(new BoardClient.Live(socket, compressed))
         finally socket.close()
@@ -154,10 +153,10 @@ object BoardClient:
   final class Live private[BoardClient] (socket: sttp.ws.WebSocket[Direct], val compressed: Boolean):
 
     /** The next thing that happened, or none once the server has closed the socket. */
-    def next(): Direct[Option[BoardEvent]] =
+    def next()(using Async): Option[BoardEvent] =
       try Some(read[BoardEvent](socket.receiveText()))
       catch case _: WebSocketClosed => None
 
     /** Says that a note is being dragged about, which the other watchers are told. */
-    def moving(id: Long, x: Int, y: Int): Direct[Unit] =
+    def moving(id: Long, x: Int, y: Int)(using Async): Unit =
       socket.sendText(write(WatcherSays("moving", Some(id), Some(x), Some(y))))

@@ -340,7 +340,7 @@ It differs from the spike in three things.
 - **A handler is a trait, made from the function.** As the function's type itself (`type HttpHandlerOf[C^] = (a:
   Async^) ?->{C} ...`) it compiled, and passed on the JVM, and the tapir suite died on Native ("the boundary does not
   enclose the caller"). A value of a context function's type, named where there is an `Async` already
-  (`val handler = TapirServer.handler(...)`), is given that `Async` there and then, and is from then on a plain
+  (`val handler = GearsServer.handler(...)`), is given that `Async` there and then, and is from then on a plain
   function that runs with it: here the test's, in a future of the server's. Nothing rejects it, checked or not. A
   trait's method is asked with the `Async` of whoever asks. The function is still what is written, as the argument
   of `HttpHandler(...)`, where it is never a value on its own.

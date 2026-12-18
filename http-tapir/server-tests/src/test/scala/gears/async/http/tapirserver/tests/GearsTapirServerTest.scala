@@ -7,7 +7,7 @@ import gears.async.http.HttpServer
 import gears.async.http.direct.Direct
 import gears.async.http.direct.DirectMonad
 import gears.async.http.direct.GearsStreams
-import gears.async.http.tapirserver.TapirServer
+import gears.async.http.tapirserver.GearsServer
 import gears.async.io.Io
 import gears.async.io.nio.NioBackend
 import gears.async.streams.ByteChunk
@@ -38,10 +38,10 @@ import sttp.tapir.server.tests.*
 import sttp.tapir.tests.Port
 import sttp.tapir.tests.Test
 
-/** A server of tapir's suite: one `TapirServer`, in a program of its own (`Io.run`) on a thread of its own, since the
+/** A server of tapir's suite: one `GearsServer`, in a program of its own (`Io.run`) on a thread of its own, since the
   * suite is not gears' and waits as cats-effect does.
   */
-final class Running(server: TapirServer) extends TlsTestSupport:
+final class Running(server: GearsServer) extends TlsTestSupport:
   private val bound = new CompletableFuture[Int]
   private val stopped = new CompletableFuture[Unit]
   private val stopAsked = Future.Promise[Unit]()
@@ -90,15 +90,15 @@ object Running:
   /** That server's backend, for what an endpoint of the suite's says blocks. */
   @volatile var io: Io[gears.async.io.Blocking] | Null = null
 
-class GearsTestServerInterpreter extends TestServerInterpreter[Direct, GearsStreams & WebSockets, Unit, TapirServer]:
-  def route(es: List[ServerEndpoint[GearsStreams & WebSockets, Direct]], interceptors: Interceptors): TapirServer =
-    TapirServer()
+class GearsTestServerInterpreter extends TestServerInterpreter[Direct, GearsStreams & WebSockets, Unit, GearsServer]:
+  def route(es: List[ServerEndpoint[GearsStreams & WebSockets, Direct]], interceptors: Interceptors): GearsServer =
+    GearsServer()
       .port(0)
       .addEndpoints(es)
       .interceptors(interceptors(new CustomiseInterceptors[Direct, Unit](_ => ())).interceptors)
 
   override def serverWithStop(
-      route: TapirServer,
+      route: GearsServer,
       gracefulShutdownTimeout: Option[FiniteDuration]
   ): Resource[IO, (Port, IO[Unit])] =
     // A request whose client has gone is given up, and requests sent one after another are answered at once, as the
@@ -111,10 +111,10 @@ class GearsTestServerInterpreter extends TestServerInterpreter[Direct, GearsStre
       )
       .map(running => (running.port, IO.blocking(running.stop())))
 
-  def server(route: TapirServer, gracefulShutdownTimeout: Option[FiniteDuration]): Resource[IO, Port] =
+  def server(route: GearsServer, gracefulShutdownTimeout: Option[FiniteDuration]): Resource[IO, Port] =
     serverWithStop(route, gracefulShutdownTimeout).map(_(0))
 
-/** Tapir's suite for its servers, against `TapirServer`. Some of it alone, by a part of the tests' names:
+/** Tapir's suite for its servers, against `GearsServer`. Some of it alone, by a part of the tests' names:
   * `httpTapirServerTests/testOnly *GearsTapirServerTest -- -z "web socket"`.
   */
 class GearsTapirServerTest extends AsyncFunSuite with BeforeAndAfterAll:
@@ -140,7 +140,7 @@ class GearsTapirServerTest extends AsyncFunSuite with BeforeAndAfterAll:
     // not run as it is: this is the first of its two, as tapir's own server that blocks has it. The second is of a
     // client that goes having sent a part of a body that the logic does not read, which this server does not find
     // out: it looks for a client's going once the body has been read (`HttpServer.Settings.stopWhenGone`).
-    def cancellation(create: CreateServerTest[Direct, Any, Unit, TapirServer]): Test =
+    def cancellation(create: CreateServerTest[Direct, Any, Unit, GearsServer]): Test =
       val started = new CountDownLatch(1)
       val interrupted = new CountDownLatch(1)
       create.testServerLogic(
@@ -171,7 +171,7 @@ class GearsTapirServerTest extends AsyncFunSuite with BeforeAndAfterAll:
     // What the suite does not ask of a client that goes: a body that the logic reads as it comes fails the read
     // that finds it cut short, and a body that is written as it is made is made no more once it cannot be written.
     // Neither is of what the server is told to look for: reading and writing find a client gone themselves.
-    def cutShort(create: CreateServerTest[Direct, GearsStreams, Unit, TapirServer]): List[Test] =
+    def cutShort(create: CreateServerTest[Direct, GearsStreams, Unit, GearsServer]): List[Test] =
       val reading = new CountDownLatch(1)
       val failed = new CountDownLatch(1)
       val made = new AtomicInteger(0)

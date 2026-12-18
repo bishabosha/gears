@@ -47,10 +47,10 @@ import sttp.tapir.generic.auto.*
 import sttp.tapir.server.ServerEndpoint
 import sttp.ws.WebSocketFrame
 
-/** Tapir's endpoints served by `TapirServer`, and asked by this module's own client: what the suite of sttp's client
+/** Tapir's endpoints served by `GearsServer`, and asked by this module's own client: what the suite of sttp's client
   * does not ask, which is whatever tapir and sttp do not both have a word for.
   */
-class TapirServerSuite extends IoSuite:
+class GearsServerSuite extends IoSuite:
   import sttp.tapir.*
 
   private type Served = ServerEndpoint[GearsStreams & sttp.capabilities.WebSockets, Direct]
@@ -168,14 +168,14 @@ class TapirServerSuite extends IoSuite:
   private val filed: Served =
     endpoint.post
       .in("filed")
-      .in(multipartBody[TapirServerSuite.Filed])
+      .in(multipartBody[GearsServerSuite.Filed])
       .out(stringBody)
       .serverLogicSuccess[Direct](filed => s"${filed.title} ${filed.count} ${filed.data.length}")
 
   private val whoami: Served =
     endpoint.get
       .in("whoami")
-      .in(TapirServer.connection)
+      .in(GearsServer.connection)
       .out(stringBody)
       .serverLogicSuccess[Direct] { connection =>
         val peer = connection.peerAddress.asInstanceOf[IpSocketAddress]
@@ -189,8 +189,8 @@ class TapirServerSuite extends IoSuite:
     endpoint.post
       .in("trailed")
       .in(streamBinaryBody(GearsStreams)(CodecFormat.OctetStream()))
-      .in(TapirServer.requestTrailers)
-      .in(TapirServer.responseTrailers)
+      .in(GearsServer.requestTrailers)
+      .in(GearsServer.responseTrailers)
       .out(streamBinaryBody(GearsStreams)(CodecFormat.OctetStream()))
       .serverLogicSuccess[Direct] { (body, received, sent) =>
         val before = received().size
@@ -235,8 +235,8 @@ class TapirServerSuite extends IoSuite:
   private val uploaded: Served =
     endpoint.post
       .in("uploaded")
-      .in(multipartBody[TapirServerSuite.Upload])
-      .out(multipartBody[TapirServerSuite.Upload])
+      .in(multipartBody[GearsServerSuite.Upload])
+      .out(multipartBody[GearsServerSuite.Upload])
       .serverLogicSuccess[Direct](upload => upload.copy(title = upload.title.toUpperCase))
 
   private def endpoints(using AsyncOperations, Io[RegularFiles], StreamApp.IoSupport) =
@@ -268,7 +268,7 @@ class TapirServerSuite extends IoSuite:
   ): T = Scope:
     val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
     val tls = if secure then Tls.server(TlsFixtures.localhost.protocols("h2", "http/1.1")) else null
-    val served = Future(HttpServer.serve(listener, TapirServer.handler(endpoints), tls))
+    val served = Future(HttpServer.serve(listener, GearsServer.handler(endpoints), tls))
     try body(listener.address.asInstanceOf[IpSocketAddress].port)
     finally served.cancel()
 
@@ -582,8 +582,8 @@ class TapirServerSuite extends IoSuite:
 
   test("a server is said a thing at a time, started, and stopped") {
     Io.run(using backend):
-      val described = TapirServer().port(0).addEndpoint(hello).addEndpoints(List(version))
-      assertEquals((TapirServer().port, TapirServer().host), (8080, IpAddress.IPv4Loopback))
+      val described = GearsServer().port(0).addEndpoint(hello).addEndpoints(List(version))
+      assertEquals((GearsServer().port, GearsServer().host), (8080, IpAddress.IPv4Loopback))
       // For as long as a scope, on a port of the system's, and over HTTP/2 where it is secured and its context says.
       val (plain, secured) = Scope:
         val plain = described.start()
@@ -620,7 +620,7 @@ class TapirServerSuite extends IoSuite:
     Io.run(using backend):
       val echo: Served =
         endpoint.post.in("echo").in(stringBody).out(stringBody).serverLogicSuccess[Direct](identity)
-      val described = TapirServer().port(0).addEndpoints(List(hello, echo, events, reversing))
+      val described = GearsServer().port(0).addEndpoints(List(hello, echo, events, reversing))
       Scope:
         val plain = described.start()
         val pressed = described.compressed(minimum = 16).start()
@@ -707,7 +707,7 @@ class TapirServerSuite extends IoSuite:
       }
   }
 
-object TapirServerSuite:
+object GearsServerSuite:
   /** What an endpoint reads the parts of a body as. */
   final case class Filed(title: String, count: Int, data: Array[Byte])
 
