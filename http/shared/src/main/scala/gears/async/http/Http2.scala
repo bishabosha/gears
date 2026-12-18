@@ -1164,13 +1164,13 @@ private[http] object Http2:
 
   /** What a server answered a request with, over a connection that speaks HTTP/2. */
   final class Answer(val status: Int, val headers: Seq[Header], lent: ReceivedBody^, val stream: Int):
-    // Trusted: the body is the answer's, which is the connection's.
-    val body: ReceivedBody = unsafeAssumePure(lent)
+    /** Its body, which is the answer's as the answer is the connection's. */
+    def body: ReceivedBody^{this} = lent
 
   /** What a server answered a request for a stream to be another protocol's with, and the stream. */
   final class Tunnelled(val status: Int, val headers: Seq[Header], lent: Connection^, val stream: Int):
-    // Trusted: the stream is the connection's.
-    val connection: Connection = unsafeAssumePure(lent)
+    /** The stream, as a connection: the answer's, as the answer is the connection's. */
+    def connection: Connection^{this} = lent
 
   /** What a client sends first, before any frame. */
   val Preface: Array[Byte] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(ISO_8859_1)
