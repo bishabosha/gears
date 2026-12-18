@@ -20,7 +20,6 @@ import java.io.IOException
 import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeoutException
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.*
 import scala.util.Failure
@@ -28,7 +27,6 @@ import scala.util.Success
 import scala.util.control.NonFatal
 
 import language.experimental.captureChecking
-import caps.unsafe.unsafeAssumePure
 
 /** A server of HTTP over the streams' connections. */
 object HttpServer:
@@ -113,16 +111,6 @@ object HttpServer:
     def unlimited(): Unit =
       due = System.nanoTime() + Never
       alarm.moveTo(due)
-
-    // What tells the client that the server is stopping, where the connection has a way to say so while it is used.
-    @volatile var leave: (Async^ -> Unit) | Null = null
-    private val left = AtomicBoolean(false)
-
-    def leaving()(using async: Async^): Unit =
-      val tell = leave
-      if tell != null && left.compareAndSet(false, true) then
-        try tell(async)
-        catch case _: IOException => ()
 
   /** The requests of one connection that are being answered at once: which of them is the newest, and how many. */
   private final class Pipeline(shutdown: Shutdown):
@@ -237,9 +225,7 @@ object HttpServer:
                 if shutdown.requested && session.idle then throw new Stopped
                 else if System.nanoTime() - session.due >= 0 then
                   throw new TimeoutException("The client was waited on for too long")
-                else
-                  if shutdown.requested then session.leaving()
-                  session.alarm.moveTo(session.due)
+                else session.alarm.moveTo(session.due)
               }
               served.concurrently(watch).handleErrorWith {
                 // A client that is given up on is not heard to its end.
@@ -309,10 +295,19 @@ object HttpServer:
       http2.sendingWithin(settings.writeTimeout)
       http2.limiting(settings.http2Limits)
       http2.tunnelling(settings.http2Protocols)
-      if session != null then
-        session.idle = true
-        // Trusted: the session is this connection's, and is done with when it is.
-        session.leave = unsafeAssumePure((async: Async^) => http2.goAway()(using async))
+      if session != null then session.idle = true
+      Async.group:
+        // Beside the serving of it: the client is told when the server is stopping, HTTP/2 having a way to say so
+        // while the connection is used, and goes on with nothing it began after that.
+        Future:
+          shutdown.join()
+          try http2.goAway()
+          catch case _: IOException => ()
+        served2(http2)
+      connection.endOfOutput()
+    else serve1(new Http1(connection, settings.maxHead, seen), secure, handler, settings, shutdown, session, connection)
+
+    def served2(http2: Http2^)(using Async^): Unit =
       http2.serve(
         secure,
         ConnectionInfo.of(connection, "HTTP/2"),
@@ -329,8 +324,6 @@ object HttpServer:
               if shutdown.requested then session.alarm.moveTo(System.nanoTime())
               else session.within(settings.idleTimeout)
       )
-      connection.endOfOutput()
-    else serve1(new Http1(connection, settings.maxHead, seen), secure, handler, settings, shutdown, session, connection)
 
   private def serve1[C^](
       http: Http1^,
