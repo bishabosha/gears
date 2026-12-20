@@ -225,8 +225,8 @@ private[http] final class Lent(body: ByteSource^) extends ReceivedBody:
 
 private[http] object Lent:
   /** `body`, for as long as the scope: the scope of the one request. */
-  def apply(body: ByteSource^)(using s: Scope^, a: Async^): ByteSource^{s} =
-    Scope.bracket(new Lent(body))(_.end())
+  def apply(body: ByteSource^)(using s: Scope^, a: Async^): ByteSource^{s, body} =
+    Scope.borrowing(body)(new Lent(body))(_.end())
 
 /** The body of a message that is to be written: bytes, as a stream of them (`chunks`), and what is known of them before
   * they are written. Each kind of body says what it is itself, so that what one is made of stays what it is of.
