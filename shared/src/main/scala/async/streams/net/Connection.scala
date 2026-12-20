@@ -86,7 +86,7 @@ object Connection:
     */
   private[net] def opened(using
       io: Io[StreamSockets]
-  )(buffers: Buffers^)(open: => io.ops.Connection^)(using s: Scope^, a: Async^): Connection^{s} =
+  )(buffers: Buffers^)(open: => io.ops.Connection)(using s: Scope^, a: Async^): Connection^{s} =
     Scope.extend:
       // The socket first, so that it is closed whatever becomes of the rest, and after the buffers are given back.
       // How it is to be closed: 0 as one whose peer is told its end and heard to its own, 1 at once, 2 with a reset.
