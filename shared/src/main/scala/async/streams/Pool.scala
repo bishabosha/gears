@@ -167,7 +167,7 @@ final class Pool[K, R] private (
 
   /** Opens a resource for `key` in a scope of its own. */
   private def make(key: K, told: Future.Promise[Unit] | Null)(using Async^): Entry =
-    val scope = new Scope.Of[caps.CapSet^{}]()
+    val scope = Scope.alone()
     val entry =
       try new Entry(open(key)(using scope), scope)
       catch
