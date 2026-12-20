@@ -25,31 +25,35 @@ sealed abstract class Scope private[streams] ():
   /** What the releases of this scope may use, besides what was opened in it: what whoever began the scope may use, and
     * so what is still there when the scope ends.
     */
-  type C >: caps.CapSet <: caps.CapSet^
+  type C^
 
   /** What releases an `A` opened in this scope: it may use the `A`, what else was opened in the scope, and `C`. */
-  type Release[A] = Scope.Releasing[A^{this}, C, caps.CapSet^{this}]
+  type Release[A] = Scope.Releasing[A^{this}, C, {this}]
 
   /** What may be opened in this scope: an `A` made of what was opened in the scope, and of `C`. So nothing that ends
     * before the scope does is held by what the scope says lasts as long as it.
     */
-  type Made[A] = Scope.Making[A, C, caps.CapSet^{this}]
+  type Made[A] = Scope.Making[A, C, {this}, {}]
+
+  /** As `Made` and `Release`, of what is made of `X` too: see `Scope.borrowing`. */
+  type MadeOf[A, X^] = Scope.Making[A, C, {this}, X]
+  type ReleaseOf[A, X^] = Scope.Releasing[A^{this, X}, C, {this}]
 
   /** Something to do when this scope ends, that opens nothing: it may use what was opened in the scope, and `C`. */
-  type Deferred = Scope.Deferring[C, caps.CapSet^{this}]
+  type Deferred = Scope.Deferring[C, {this}]
 
   // The releases of what was opened, the last added first. Under its own lock.
-  private var releases: List[Scope.Ending[C, caps.CapSet^{this}]] = Nil
+  private var releases: List[() ->{C, this} (a: Async^) ?->{C, this} Unit] = Nil
   private var closed = false
 
   /** Has `release` performed when this is released, before what was added earlier. */
-  private[streams] def add(release: Scope.Ending[C, caps.CapSet^{this}]): Unit = synchronized {
+  private[streams] def add(release: () ->{C, this} (a: Async^) ?->{C, this} Unit): Unit = synchronized {
     if closed then throw IllegalStateException("Opened in a scope that has ended: there is nothing to close it")
     releases = release :: releases
   }
 
   /** A scope whose releases may use what this one's may, and this one. */
-  private[streams] def nested(): Scope.Within[C, caps.CapSet^{this}] = new Scope.Of[Scope.Both[C, caps.CapSet^{this}]]()
+  private[streams] def nested(): Scope.Of[{C, this}]^{C, this} = new Scope.Of[{C, this}]()
 
   /** Has `close` release what `make` opens. */
   private[streams] def opened[A](make: => Made[A])(close: Release[A]): A^{this} =
@@ -59,11 +63,9 @@ sealed abstract class Scope private[streams] ():
     made
 
   /** As `opened`, of what is made of `X` too: see `Scope.borrowing`. */
-  private[streams] def openedOf[A, X^](make: => Scope.Borrowing[A, C, caps.CapSet^{this}, X])(
-      close: Scope.Releasing[A^{this, X}, C, caps.CapSet^{this}]
-  ): A^{this, X} =
+  private[streams] def openedOf[A, X^](make: => MadeOf[A, X])(close: ReleaseOf[A, X]): A^{this, X} =
     val made: A = unsafeAssumePure(make) // unchecked: owned by this scope, and still said to be made of `X`
-    val closing: Scope.Releasing[A^{this, X}, C, caps.CapSet^{this}] = close
+    val closing: ReleaseOf[A, X] = close
     add(() => (releasing: Async^) ?=> closing(using releasing)(made))
     made
 
@@ -93,33 +95,23 @@ sealed abstract class Scope private[streams] ():
 
 object Scope:
 
-  /** A release of an `A` that may use `S1` and `S2`. A scope's `Release` is this, of what the scope allows: the scope's
-    * capture member is given as an argument here, and not written in a capture set of a signature, which the compiler
-    * (3.10.1) cannot read before it has checked the scope's class.
-    */
+  // What a scope's `Release`, `Made` and `Deferred` are, of what the scope allows: the scope's capture member is given
+  // as an argument here, and not written in a capture set there, which the compiler (3.10.1) cannot read where a
+  // signature that names one of them is checked before the scope's class is.
   type Releasing[A, S1^, S2^] = (a: Async^) ?->{S1, S2} A ->{a, S1, S2} Unit
-
-  /** An `A` made of `S1` and `S2` (see `Releasing`). */
-  type Making[A, S1^, S2^] = A^{S1, S2}
-
-  /** An `A` made of `S1`, `S2` and `X`. */
-  type Borrowing[A, S1^, S2^, X^] = A^{S1, S2, X}
-
-  /** Something done at a scope's end that may use `S1` and `S2` (see `Releasing`). */
+  type Making[A, S1^, S2^, X^] = A^{S1, S2, X}
   type Deferring[S1^, S2^] = (a: Async^) ?->{S1, S2} Unit
-
-  // The same for what the scope keeps of them, and for a scope nested in one: all so that the capture member is never
-  // written in braces, here because the formatter cannot read `type C^`, which the braces need.
-  private[streams] type Ending[S1^, S2^] = () ->{S1, S2} (a: Async^) ?->{S1, S2} Unit
-  private[streams] type Both[S1^, S2^] = caps.CapSet^{S1, S2}
-  private[streams] type Within[S1^, S2^] = Of[Both[S1, S2]]^{S1, S2}
 
   /** A scope whose releases may use `C0`. */
   final class Of[C0^] private[streams] () extends Scope:
     type C = C0
 
+  /** A scope that is no body's: whoever makes it releases it, and its releases use nothing but what is opened in it. */
+  private[streams] def alone(): Of[{}] = new Of[{}]()
+
   /** Runs `body` in a new scope, released when `body` completes or throws. What the scope's releases may use is what
-    * `body` may: say it (`Scope[R, caps.CapSet^{io}]`) where a release uses something from outside the scope.
+    * `body` may: say it (`Scope.allowing[{io}]`, or `Scope[R, {io}]`) where a release uses something from outside the
+    * scope.
     */
   def apply[R, C0^](body: Of[C0]^ ?->{C0} R)(using async: Async^): R =
     val scope: Of[C0]^{C0} = new Of[C0]()
@@ -133,33 +125,16 @@ object Scope:
     scope.close()
     result
 
-  /** As `apply`, of a scope whose releases may use `allowed` (and what the scope is begun with, `async`), and what is
-    * opened in it may be made of it: for what comes from outside the scope and is used by what is opened in it, which
-    * `apply` does not work out.
+  /** As `apply`, of a scope whose releases may use `C0` (and what the scope is begun with), and what is opened in it
+    * may be made of it: for what comes from outside the scope and is used by what is opened in it, which `apply` does
+    * not work out.
     * {{{
-    * Scope.allowing(plain):
+    * Scope.allowing[{plain}]:
     *   val secure = Scope.bracket(new Wrapped(plain))(_.close())
     * }}}
     */
-  def allowing[R](allowed: AnyRef^)(using
-      async: Async^
-  )(
-      body: Of[caps.CapSet^{allowed, async}]^ ?->{allowed, async} R
-  ): R = apply[R, caps.CapSet^{allowed, async}](body)
-
-  /** As `allowing`, of two. */
-  def allowing[R](one: AnyRef^, other: AnyRef^)(using
-      async: Async^
-  )(
-      body: Of[caps.CapSet^{one, other, async}]^ ?->{one, other, async} R
-  ): R = apply[R, caps.CapSet^{one, other, async}](body)
-
-  /** As `allowing`, of three. */
-  def allowing[R](one: AnyRef^, other: AnyRef^, third: AnyRef^)(using
-      async: Async^
-  )(
-      body: Of[caps.CapSet^{one, other, third, async}]^ ?->{one, other, third, async} R
-  ): R = apply[R, caps.CapSet^{one, other, third, async}](body)
+  def allowing[C0^](using async: Async^)[R](body: Of[{C0, async}]^ ?->{C0, async} R): R =
+    Scope.apply[R, {C0, async}](body)
 
   /** Runs `body` in an inner scope and transfers its resources to the outer scope on success. If `body` throws, the
     * inner scope is released immediately. For acquiring several resources atomically.
@@ -194,9 +169,7 @@ object Scope:
     * to be made of `from`, so it goes no further than `from` does. But `close` is given it when `s` ends, which may be
     * after `from` has: use this only where `close` can do without `from`, or bears its having ended.
     */
-  def borrowing[A](using
-      s: Scope^
-  )(from: AnyRef^)(make: => Borrowing[A, s.C, caps.CapSet^{s}, caps.CapSet^{from}])(
-      close: Releasing[A^{s, from}, s.C, caps.CapSet^{s}]
-  )(using a: Async^): A^{s, from} =
-    s.openedOf[A, caps.CapSet^{from}](make)(close)
+  def borrowing[A](using s: Scope^)(from: AnyRef^)(make: => s.MadeOf[A, {from}])(close: s.ReleaseOf[A, {from}])(using
+      a: Async^
+  ): A^{s, from} =
+    s.openedOf[A, {from}](make)(close)

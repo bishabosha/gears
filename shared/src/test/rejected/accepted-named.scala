@@ -20,10 +20,10 @@ def test(outside: Connection^)(using outer: Scope^, a: Async^): Unit =
   val mine = open()
   println(Scope.bracket(Framed(mine))(f => { mine.read(); f.close() }).read())
   // Made of, and released with, what the scope names.
-  Scope.allowing(outside):
+  Scope.allowing[{outside}]:
     println(Scope.bracket(Framed(outside))(_ => outside.close()).read())
   // An outer scope's, named by an inner one.
-  Scope.allowing(mine):
+  Scope.allowing[{mine}]:
     println(Scope.bracket(Framed(mine))(_.close()).read())
   // Borrowed, and said to be.
   def framed(theirs: Connection^)(using s: Scope^, a: Async^): Framed^{s, theirs} =
