@@ -678,7 +678,7 @@ object WebSocket:
       Seq(Header("Sec-WebSocket-Key", key))
     )
     val head = upgraded.head
-    val connection = upgraded.connection
+    val connection: Connection^{upgraded} = upgraded.connection
     if head.status != 101 then
       throw new HttpException(s"A web socket was asked for, and the answer was ${head.status}", head.status)
     if !upgraded.stream && !head.header("Sec-WebSocket-Accept").exists(_.trim == acceptKey(key)) then
@@ -687,7 +687,7 @@ object WebSocket:
     if protocol.exists(p => !protocols.contains(p)) then
       throw new HttpException(s"A web socket of a protocol that was not asked for: `${protocol.get}`", 502)
     val deflate = answered(head, compress)
-    Scope.bracket(new WebSocket(connection, client = true, protocol, maxMessage, deflate)) { socket =>
+    Scope.borrowing(upgraded)(new WebSocket(connection, client = true, protocol, maxMessage, deflate)) { socket =>
       try socket.close()
       catch case _: IOException => ()
       finally socket.release()

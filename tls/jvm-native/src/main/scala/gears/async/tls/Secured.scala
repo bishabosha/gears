@@ -220,6 +220,7 @@ private[tls] object Secured:
   )(using s: Scope^, a: Async^): SecureConnection^{s, under, pool} = Scope.extend:
     // Trusted: the engine's for as long as the connection is, which is bracketed after them in the same scope.
     val buffers = IndexedSeq.fill(count)(unsafeAssumePure(pool.borrow()))
-    val secured = Scope.bracket(new Secured(engine(buffers), under))(_.release())
+    // Made of `under`, which may end before the scope: `release` bears that, a peer it cannot tell is not told.
+    val secured = Scope.borrowing(under)(new Secured(engine(buffers), under))(_.release())
     secured.handshake()
     secured
