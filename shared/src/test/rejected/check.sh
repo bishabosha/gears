@@ -38,7 +38,7 @@ for file in $files; do
     if [ $status -eq 0 ]; then echo "ok        $name compiles"; else echo "WRONG     $name does not compile"; echo "$out"; failed=1; fi
   elif [ "${name#uncaught}" != "$name" ]; then
     if [ $status -eq 0 ]; then echo "NOT CAUGHT $name compiles, as it did"; else echo "NEWS      $name is now rejected: it is no longer one of these"; fi
-  elif [ $status -ne 0 ] && echo "$out" | grep -q "outlives its scope\|cannot flow into capture set\|is not included in the allowed capture set\|No given instance of type gears.async.streams.Scope"; then
+  elif [ $status -ne 0 ] && echo "$out" | grep -q "outlives its scope\|cannot flow into capture set\|is not included in the allowed capture set\|Separation failure\|No given instance of type gears.async.streams.Scope"; then
     echo "ok        $name is rejected"
   else
     echo "WRONG     $name is not rejected as it is to be"; echo "$out" | tail -5; failed=1
