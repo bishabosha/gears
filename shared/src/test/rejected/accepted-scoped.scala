@@ -40,3 +40,12 @@ def shared(using Async^): Int = Async.group:
     val one = Future(a.read())
     val two = Future(a.read())
     one.await + two.await
+
+def lent(theirs: Session^)(using Async^): Int =
+  Scope {
+    val over = Scoped.borrowing(theirs)(new Over(theirs))
+    over.read()
+  } + theirs.read()
+
+def layered(theirs: Session^)(using s: Scope^, a: Async^): Over^{s, theirs} =
+  Scoped.borrowing(theirs)(new Over(theirs))
