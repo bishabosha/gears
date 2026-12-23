@@ -58,21 +58,32 @@ sealed abstract class Scope private[streams] ():
     releases = release :: releases
   }
 
+  /** As `add`, of the release of something that is open already: in a scope that has ended, as one that ends while it is
+    * being opened, it is performed at once, since nothing else will, and then this fails.
+    */
+  private[streams] def addOr(release: () ->{C, this} (a: Async^) ?->{C, this} Unit)(using Async^): Unit =
+    try add(release)
+    catch
+      case ended: IllegalStateException =>
+        try uninterruptible(release())
+        catch case NonFatal(e) => ended.addSuppressed(e)
+        throw ended
+
   /** A scope whose releases may use what this one's may, and this one. */
   private[streams] def nested(): Scope.Of[{C, this}]^{C, this} = new Scope.Of[{C, this}]()
 
   /** Has `close` release what `make` opens. */
-  private[streams] def opened[A](make: => Made[A])(close: Release[A]): A^{this} =
+  private[streams] def opened[A](make: => Made[A])(close: Release[A])(using Async^): A^{this} =
     val made: A = unsafeAssumePure(make) // unchecked: owned by this scope
     val closing: Release[A] = close
-    add(() => (releasing: Async^) ?=> closing(using releasing)(made))
+    addOr(() => (releasing: Async^) ?=> closing(using releasing)(made))
     made
 
   /** As `opened`, of what is made of `X` too: see `Scope.borrowing`. */
-  private[streams] def openedOf[A, X^](make: => MadeOf[A, X])(close: ReleaseOf[A, X]): A^{this, X} =
+  private[streams] def openedOf[A, X^](make: => MadeOf[A, X])(close: ReleaseOf[A, X])(using Async^): A^{this, X} =
     val made: A = unsafeAssumePure(make) // unchecked: owned by this scope, and still said to be made of `X`
     val closing: ReleaseOf[A, X] = close
-    add(() => (releasing: Async^) ?=> closing(using releasing)(made))
+    addOr(() => (releasing: Async^) ?=> closing(using releasing)(made))
     made
 
   /** Has what `make` makes released when this is, by the one token that releases it. In a scope that has ended it is
@@ -87,12 +98,7 @@ sealed abstract class Scope private[streams] ():
           opening.ends(null)
           throw e
     if !opening.ends(it) then throw IllegalStateException("Scoped.open was given what it did not make")
-    try add(() => (releasing: Async^) ?=> it.release()(using new it.Ending(), releasing))
-    catch
-      case ended: IllegalStateException =>
-        try uninterruptible(it.release()(using new it.Ending()))
-        catch case NonFatal(e) => ended.addSuppressed(e)
-        throw ended
+    addOr(() => (releasing: Async^) ?=> it.release()(using new it.Ending(), releasing))
     it
 
   /** Has `last` done when this is released. */
@@ -175,7 +181,7 @@ object Scope:
           try own.close()
           catch case NonFatal(released) => if released ne e then e.addSuppressed(released)
           throw e
-    outer.add(() => own.close())
+    outer.addOr(() => own.close())
     value
 
   /** Acquires a resource with `make` and registers `close` as its release. The only way to register a release: the

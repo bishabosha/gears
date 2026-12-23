@@ -1,4 +1,5 @@
 import gears.async.Async
+import gears.async.Future
 import gears.async.default.given
 import gears.async.streams.Opening
 import gears.async.streams.Scope
@@ -186,5 +187,36 @@ class StreamScopeBehavior extends munit.FunSuite {
       )
       assertEquals(e.getMessage, "boom")
       assertEquals(log.drop(7), Vector("open", "close"))
+  }
+
+  test("what is opened as its scope ends is closed at once, as there is nothing else to close it") {
+    Async.fromSync:
+      // Opened by a future that began in the scope, and is opening still when the scope has ended.
+      def late(opening: (Log, Future[Unit]) => (Scope, Async) ?=> String): Vector[String] =
+        val log = Log()
+        val begun = Future.Promise[Unit]()
+        val ended = Future.Promise[Unit]()
+        val opened = Scope: s ?=>
+          val opened = Future { begun.complete(scala.util.Success(())); opening(log, ended.asFuture) }
+          begun.asFuture.await
+          opened
+        ended.complete(scala.util.Success(()))
+        val outcome = opened.awaitResult
+        assert(outcome.failed.toOption.exists(_.isInstanceOf[IllegalStateException]), outcome.toString)
+        log.entries
+      val one = late { (log, ended) =>
+        ended.await
+        log.open("one")
+      }
+      assertEquals(one, Vector("open one", "close one"))
+      val both = late { (log, ended) =>
+        Scope.extend {
+          log.open("a")
+          log.open("b")
+          ended.await
+          "both"
+        }
+      }
+      assertEquals(both, Vector("open a", "open b", "close b", "close a"))
   }
 }
