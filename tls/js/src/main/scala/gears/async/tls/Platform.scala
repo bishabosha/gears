@@ -111,7 +111,7 @@ private[tls] object Platform:
     if protocols.nonEmpty then options.ALPNProtocols = js.Array(protocols*)
     options
 
-  def clientContext(context: TlsContext, pool: Buffers | Null): Context =
+  def clientContext(context: TlsContext, pool: Buffers | Null)(using Opening): Context =
     val nodeContext = secured(context)
     new Context:
       def secure(under: Connection, serverName: String | Null)(using Scope, Async): SecureConnection =
@@ -124,9 +124,9 @@ private[tls] object Platform:
           if NodeNet.isIP(serverName.nn) == 0 then connecting.servername = serverName.nn
           NodeTls.connect(connecting.asInstanceOf[js.Object])
         }
-      def free(): Unit = ()
+      def release()(using Ending, Async): Unit = ()
 
-  def serverContext(context: TlsContext, pool: Buffers | Null): Context =
+  def serverContext(context: TlsContext, pool: Buffers | Null)(using Opening): Context =
     // One of the application's own may say who the server is, for all that is known.
     if context.own == null && context.identified.isEmpty then
       throw new TlsException("A server needs a certificate and its key: the context has none")
@@ -152,7 +152,7 @@ private[tls] object Platform:
             accepting.rejectUnauthorized = true
           js.Dynamic.newInstance(NodeTls.TLSSocket)(stream, accepting)
         }
-      def free(): Unit = ()
+      def release()(using Ending, Async): Unit = ()
 
 /** A connection secured by a TLS socket of Node's, over another connection.
   *
