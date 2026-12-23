@@ -466,7 +466,7 @@ class DemoCommands(backends: DemoBackends) {
       def charset: java.nio.charset.Charset = java.nio.charset.StandardCharsets.UTF_8
     }
     def buffers()(using Scope, Async): Int => ByteBuffer = {
-      Scope.bracket(BufferArena.open())(_.close()).allocate
+      BufferArena.open().allocate
     }
   }
 

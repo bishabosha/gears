@@ -25,33 +25,32 @@ object GearsServerSocket {
     * gracefully, so that the client reads the whole reply however the request ended.
     */
   private def serve(io: Io[StreamSockets], client: io.ops.Connection)(using Async): Unit = {
-    val arena = BufferArena.open()
-    try {
-      val buf = arena.allocate(8192)
-      // One repeatable op per direction for the whole connection; the buffer's limit says how much each read takes.
-      val read = io.ops.read(client, buf)
-      val write = io.ops.write(client, buf)
+    BufferArena.scoped { arena =>
+      try {
+        val buf = arena.allocate(8192)
+        // One repeatable op per direction for the whole connection; the buffer's limit says how much each read takes.
+        val read = io.ops.read(client, buf)
+        val write = io.ops.write(client, buf)
 
-      // The request, read exactly to its frame's end: whatever the client sent after it stays unread.
-      val reader = new FrameReader(buf)
-      var request: String | Null = null
-      while request == null do {
-        val before = buf.position()
-        io.perform(read)
-        if buf.position() == before then throw new EOFException("Unexpected EOF") // a read that adds nothing
-        request = reader.advance()
-      }
-      StreamProtocol.frame(Response, buf) // framed, so that the client knows when it has all of it
-      while buf.hasRemaining() do io.perform(write)
-    } catch {
-      case invalid: InvalidFrame => println(s"Invalid message size from client socket $client: ${invalid.length}")
-      case _: EOFException       => println(s"Unexpected EOF from client socket $client.")
-      case e: IOException        =>
-        // One misbehaving client must not take the server down.
-        println(s"Client socket $client failed: ${e.getMessage}")
-    } finally
-      try SimpleIO.closeGracefully(using io)(client, arena.allocate(256))
-      finally arena.close()
+        // The request, read exactly to its frame's end: whatever the client sent after it stays unread.
+        val reader = new FrameReader(buf)
+        var request: String | Null = null
+        while request == null do {
+          val before = buf.position()
+          io.perform(read)
+          if buf.position() == before then throw new EOFException("Unexpected EOF") // a read that adds nothing
+          request = reader.advance()
+        }
+        StreamProtocol.frame(Response, buf) // framed, so that the client knows when it has all of it
+        while buf.hasRemaining() do io.perform(write)
+      } catch {
+        case invalid: InvalidFrame => println(s"Invalid message size from client socket $client: ${invalid.length}")
+        case _: EOFException       => println(s"Unexpected EOF from client socket $client.")
+        case e: IOException        =>
+          // One misbehaving client must not take the server down.
+          println(s"Client socket $client failed: ${e.getMessage}")
+      } finally SimpleIO.closeGracefully(using io)(client, arena.allocate(256))
+    }
   }
 
   def run(sock: String)(using io: Io[UnixStreams & IpStreams], async: Async.Spawn): Unit = run(UnixAddress(sock))

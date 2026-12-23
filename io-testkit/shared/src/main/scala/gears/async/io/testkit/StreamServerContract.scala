@@ -40,7 +40,7 @@ trait StreamServerContract extends ContractSuite {
       def charset: java.nio.charset.Charset = java.nio.charset.StandardCharsets.UTF_8
     // The server's buffers are an arena of its own, freed when the server is released.
     def buffers()(using Scope, Async): Int => ByteBuffer =
-      Scope.bracket(BufferArena.open())(_.close()).allocate
+      BufferArena.open().allocate
 
   /** Replies to each frame with the same frame, until the client ends or misbehaves: then the connection is closed. */
   private def echo(client: Connection): Stream[Nothing] =

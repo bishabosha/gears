@@ -26,7 +26,7 @@ object ChatMain:
       val input: Stream[Chunk[Byte]] = StandardInput.reads()
       def charset: Charset = StandardInput.charset
     def buffers()(using Scope, Async): Int => ByteBuffer =
-      Scope.bracket(BufferArena.open())(_.close()).allocate
+      BufferArena.open().allocate
 
   def main(args: Array[String]): Unit =
     Io.run(using EventPollingBackend)(Chat.run(args.toSeq)(using summon, support))

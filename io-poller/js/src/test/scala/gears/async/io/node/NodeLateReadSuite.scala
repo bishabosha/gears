@@ -32,7 +32,7 @@ class NodeLateReadSuite extends munit.FunSuite {
       def charset: java.nio.charset.Charset = java.nio.charset.StandardCharsets.UTF_8
     }
     def buffers()(using Scope, Async): Int => ByteBuffer =
-      Scope.bracket(BufferArena.open())(_.close()).allocate
+      BufferArena.open().allocate
   }
 
   // Node hands a socket's bytes over in chunks of up to 64 KiB, and the end with the last of them: a size whose last

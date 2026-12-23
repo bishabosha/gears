@@ -37,10 +37,10 @@ trait ContractSuite extends FunSuite {
     super.test(if knownFailures(options.name) then options.fail else options)(body)
 
   // The buffers of every check, which its futures share across threads.
-  private var openedArena: BufferArena | Null = null
+  private var openedArena: OwnedArena | Null = null
 
   protected def arena: BufferArena = synchronized {
-    if openedArena == null then openedArena = BufferArena.open()
+    if openedArena == null then openedArena = PlatformArena.open()
     openedArena.nn
   }
 
@@ -48,7 +48,7 @@ trait ContractSuite extends FunSuite {
   protected def allocate(capacity: Int): ByteBuffer = arena.allocate(capacity)
 
   override def afterAll(): Unit = {
-    if openedArena != null then openedArena.nn.close()
+    if openedArena != null then openedArena.nn.free()
     super.afterAll()
   }
 
