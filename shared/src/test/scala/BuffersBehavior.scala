@@ -66,4 +66,21 @@ class BuffersBehavior extends munit.FunSuite {
       holder.await
       assertEquals(Scope(buffers.borrow().capacity()), 16)
   }
+
+  test("a buffer that could not be made is not out: the next borrower makes it") {
+    Async.fromSync:
+      var failing = true
+      val buffers = Buffers(16, 1) { capacity =>
+        if failing then throw new IllegalStateException("no memory")
+        ByteBuffer.allocate(capacity)
+      }
+      val failed = scala.util.Try(Scope(buffers.borrow().capacity()))
+      assertEquals(failed.failed.map(_.getMessage), Success("no memory"))
+      failing = false
+      val next = Future(Scope(buffers.borrow().capacity()))
+      for _ <- 1 to 100 if next.poll().isEmpty do sleep(10)
+      val made = next.poll()
+      next.cancel()
+      assertEquals(made, Some(Success(16)))
+  }
 }

@@ -23,13 +23,23 @@ final class Buffers(val bufferSize: Int, val count: Int)(allocate: Int => ByteBu
   private val free = ConcurrentLinkedQueue[ByteBuffer]()
   private val out = Semaphore(count) // a permit for each buffer that may be out
 
+  /** A buffer for whoever has `permit`, which is given back if there is none to be had, as where there is no memory. */
+  private def take(permit: Semaphore.Guard): ByteBuffer =
+    val pooled = free.poll()
+    if pooled != null then pooled
+    else
+      try allocate(bufferSize)
+      catch
+        case e: Throwable =>
+          permit.release()
+          throw e
+
   /** One of the buffers, cleared, for as long as `f` takes: what `borrow` gives, for a borrowing as short as one read
     * or one write, with nothing made for it but the buffer the first time. Waits while all of them are out.
     */
   private[streams] inline def lend[A](inline f: ByteBuffer^ => A)(using Async): A =
     val permit = out.acquire()
-    val pooled = free.poll()
-    val buffer = if pooled != null then pooled else allocate(bufferSize)
+    val buffer = take(permit)
     try f(buffer)
     finally
       buffer.clear()
@@ -39,8 +49,7 @@ final class Buffers(val bufferSize: Int, val count: Int)(allocate: Int => ByteBu
   /** One of the buffers, cleared, until the scope ends. Waits while all of them are out. */
   def borrow()(using o: Scope^, a: Async^): ByteBuffer^{o} =
     val permit = out.acquire()
-    val pooled = free.poll()
-    Scope.bracket(if pooled != null then pooled else allocate(bufferSize)) { buffer =>
+    Scope.bracket(take(permit)) { buffer =>
       buffer.clear()
       free.add(buffer)
       permit.release()
