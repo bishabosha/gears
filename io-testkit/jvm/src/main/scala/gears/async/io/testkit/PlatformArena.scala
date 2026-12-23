@@ -10,7 +10,7 @@ import java.nio.ByteBuffer
 private[testkit] object PlatformArena extends Allocator {
   // The JVM's arenas: off-heap memory using a shared foreign memory arena.
   // Arenas are thread safe to allocate/close.
-  def open(): BufferArena = new BufferArena {
+  def open(): OwnedArena = new OwnedArena {
     private val arena = Arena.ofShared()
 
     def allocate(capacity: Int): ByteBuffer = {
@@ -18,6 +18,6 @@ private[testkit] object PlatformArena extends Allocator {
       arena.allocate(capacity.toLong).asByteBuffer()
     }
 
-    def close(): Unit = arena.close()
+    def free(): Unit = arena.close()
   }
 }

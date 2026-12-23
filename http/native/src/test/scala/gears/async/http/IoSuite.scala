@@ -29,6 +29,6 @@ abstract class IoSuite extends munit.FunSuite with TlsTestSupport:
       def input: gears.async.streams.Stream[gears.async.streams.Chunk[Byte]] = gears.async.streams.Stream.empty
       def charset: java.nio.charset.Charset = java.nio.charset.StandardCharsets.UTF_8
     def buffers()(using Scope, Async): Int => ByteBuffer =
-      Scope.bracket(BufferArena.open())(_.close()).allocate
+      BufferArena.open().allocate
     override def temporaryFile()(using Scope, Async): String = TemporaryFiles.make()
     override def fileStatus(path: String)(using Async): StreamApp.FileStatus | Null = FileStatuses.of(path)

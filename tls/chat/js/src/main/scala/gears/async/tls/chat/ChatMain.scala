@@ -27,7 +27,7 @@ object ChatMain:
       val input: Stream[Chunk[Byte]] = StandardInput.reads()
       def charset: Charset = StandardInput.charset
     def buffers()(using Scope, Async): Int => ByteBuffer =
-      Scope.bracket(BufferArena.open())(_.close()).allocate
+      BufferArena.open().allocate
 
   def main(args: Array[String]): Unit =
     val arguments = process.argv.asInstanceOf[js.Array[String]].toSeq.drop(2)

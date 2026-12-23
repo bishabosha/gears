@@ -27,7 +27,7 @@ trait UnixStreamServerContract extends FileSystemFixture {
       def input: gears.async.streams.Stream[gears.async.streams.Chunk[Byte]] = gears.async.streams.Stream.empty
       def charset: java.nio.charset.Charset = java.nio.charset.StandardCharsets.UTF_8
     def buffers()(using Scope, Async): Int => ByteBuffer =
-      Scope.bracket(BufferArena.open())(_.close()).allocate
+      BufferArena.open().allocate
 
   /** Replies to each frame with the same frame, until the client ends. */
   private def echo(client: Connection): Stream[Nothing] =

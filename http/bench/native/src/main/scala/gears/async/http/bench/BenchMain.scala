@@ -25,7 +25,7 @@ object BenchMain:
       def input: Stream[Chunk[Byte]] = Stream.empty
       def charset: Charset = StandardInput.charset
     def buffers()(using Scope, Async): Int => ByteBuffer =
-      Scope.bracket(BufferArena.open())(_.close()).allocate
+      BufferArena.open().allocate
     override def temporaryFile()(using Scope, Async): String = gears.async.io.testkit.TemporaryFiles.make()
     override def fileStatus(path: String)(using Async): StreamApp.FileStatus | Null =
       gears.async.io.testkit.FileStatuses.of(path)

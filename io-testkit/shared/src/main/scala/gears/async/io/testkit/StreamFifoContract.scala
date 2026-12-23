@@ -28,7 +28,7 @@ trait StreamFifoContract extends FileSystemFixture {
       def input: gears.async.streams.Stream[gears.async.streams.Chunk[Byte]] = gears.async.streams.Stream.empty
       def charset: java.nio.charset.Charset = java.nio.charset.StandardCharsets.UTF_8
     def buffers()(using Scope, Async): Int => ByteBuffer =
-      Scope.bracket(BufferArena.open())(_.close()).allocate
+      BufferArena.open().allocate
 
   private def encoded(text: String): Chunk[Byte] = Text.encode(text, StandardCharsets.UTF_8)
   private def decoded(chunks: List[Chunk[Byte]]): String =

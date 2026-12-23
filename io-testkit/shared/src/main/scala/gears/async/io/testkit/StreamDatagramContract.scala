@@ -36,7 +36,7 @@ trait StreamDatagramContract extends ContractSuite {
       def input: gears.async.streams.Stream[gears.async.streams.Chunk[Byte]] = gears.async.streams.Stream.empty
       def charset: java.nio.charset.Charset = java.nio.charset.StandardCharsets.UTF_8
     def buffers()(using Scope, Async): Int => ByteBuffer =
-      Scope.bracket(BufferArena.open())(_.close()).allocate
+      BufferArena.open().allocate
 
   private val loopback = IpSocketAddress(IpAddress.IPv4Loopback, 0)
 

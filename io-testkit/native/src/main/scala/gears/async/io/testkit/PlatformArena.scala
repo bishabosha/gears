@@ -13,7 +13,7 @@ private[testkit] object PlatformArena extends Allocator {
   // accessed through `PointerBuffer` (`ByteBuffer.allocateDirect` is heap-backed on Scala Native).
   // Zone is not thread-safe, so allocations/close are synchronized.
 
-  def open(): BufferArena = new BufferArena {
+  def open(): OwnedArena = new OwnedArena {
     private val zone = Zone.open()
 
     def allocate(capacity: Int): ByteBuffer = {
@@ -21,6 +21,6 @@ private[testkit] object PlatformArena extends Allocator {
       synchronized(PointerBuffer.wrap(alloc[Byte](capacity)(using zone), capacity))
     }
 
-    def close(): Unit = synchronized(zone.close())
+    def free(): Unit = synchronized(zone.close())
   }
 }

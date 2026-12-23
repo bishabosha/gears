@@ -118,21 +118,21 @@ object GearsKeyValue {
 
   /** One client connection: reading and writing run at the same time on the same socket. */
   private def session(io: Io[StreamSockets], fd: io.ops.Connection, store: Store)(using Async): Unit = {
-    val arena = BufferArena.open()
     try {
-      val inbox = arena.allocate(BufferSize)
-      val outbox = arena.allocate(BufferSize)
-      val replies = BufferedChannel[Array[Byte]](Backlog)
-      Async.group {
-        Seq(
-          Future(readCommands(io, fd, inbox, store, replies)),
-          Future(writeReplies(io, fd, outbox, replies))
-        ).awaitAllOrCancel
+      BufferArena.scoped { arena =>
+        val inbox = arena.allocate(BufferSize)
+        val outbox = arena.allocate(BufferSize)
+        val replies = BufferedChannel[Array[Byte]](Backlog)
+        Async.group {
+          Seq(
+            Future(readCommands(io, fd, inbox, store, replies)),
+            Future(writeReplies(io, fd, outbox, replies))
+          ).awaitAllOrCancel
+        }
       }
     } catch {
       case e: IOException => println(s"Client socket $fd failed: ${e.getMessage}")
     } finally {
-      arena.close()
       io.perform(io.ops.close(fd))
       println(s"Closed client socket: $fd")
     }
