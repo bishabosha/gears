@@ -6,7 +6,6 @@ import gears.async.streams.BufferBytes
 import gears.async.streams.Buffers
 import gears.async.streams.ByteChunk
 import gears.async.streams.Chunk
-import gears.async.streams.Ending
 import gears.async.streams.Opening
 import gears.async.streams.Scope
 import gears.async.streams.Scoped
@@ -411,7 +410,7 @@ private final class NodeSecured(
     finally turn.release()
 
   /** Ends the output, if that was not done, without waiting for the peer, and gives Node's socket back. */
-  def release()(using Ending[this.type], Async): Unit =
+  def release()(using Ending, Async): Unit =
     if !released then
       try
         // Its notice only: the connection underneath is its opener's to end.

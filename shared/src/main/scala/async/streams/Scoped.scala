@@ -24,29 +24,31 @@ final class Opening private[streams] () extends caps.ExclusiveCapability:
     resource != null && (made eq resource)
   }
 
-/** What a scope calls the `release` of `A` with, and no one else can: only a scope makes one, for the one resource it
-  * is releasing, once its turn has come. So it releases nothing early, and nothing else. Under capture checking it is
-  * lent for as long as that takes, and not kept beyond the call but as an `Any`, which is of no use without a cast.
-  */
-final class Ending[A] private[streams] () extends caps.ExclusiveCapability
-
 /** A resource that lives as long as the scope it is opened in: for a value with state that is to be released.
   * {{{
   * class Session(using Opening^) extends Scoped:
   *   def send(text: String): Unit = ...
-  *   def release()(using Ending[this.type]^, Async^): Unit = ... // called when the scope ends
+  *   def release()(using Ending^, Async^): Unit = ... // called when the scope ends
   *
   * def session()(using s: Scope^, a: Async^): Session^{s} = Scoped.open(new Session)
   * }}}
   * It is made in `Scoped.open` and nowhere else, as that takes an [[Opening]], so there is none that is not released.
-  * It is not released before the scope ends, as that takes an [[Ending]]. Both hold whether captures are checked or
+  * It is not released before the scope ends, as that takes an `Ending`. Both hold whether captures are checked or
   * not. Where they are, it does not escape the scope either.
   */
 abstract class Scoped(using private val opening: Opening^):
   opening.makes(this)
 
+  /** What a scope calls `release` with, and no one else can: only a scope makes one, for this resource alone, once its
+    * turn has come. So it releases nothing early, and nothing else. Under capture checking it is lent for as long as
+    * that takes. A `release` that still gets it out, as an `Any` to be cast back or in a future of a group that
+    * outlives the call, could be called again with it: that is for whoever writes the `release` not to do, and nothing
+    * checks it as the program runs.
+    */
+  final class Ending private[streams] () extends caps.ExclusiveCapability
+
   /** Releases it. Called once, when the scope ends, after what was opened later has been released. */
-  def release()(using Ending[this.type]^, Async^): Unit
+  def release()(using Ending^, Async^): Unit
 
 object Scoped:
 

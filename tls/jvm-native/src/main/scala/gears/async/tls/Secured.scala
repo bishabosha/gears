@@ -5,7 +5,6 @@ import gears.async.Semaphore
 import gears.async.streams.Buffers
 import gears.async.streams.ByteChunk
 import gears.async.streams.Chunk
-import gears.async.streams.Ending
 import gears.async.streams.Opening
 import gears.async.streams.Scope
 import gears.async.streams.Scoped
@@ -182,7 +181,7 @@ private[tls] final class Secured(engine: Engine^, under: Connection^)(using Open
     finally turn.release()
 
   /** Ends the output, if that was not done, without waiting for the peer, and gives the engine back. */
-  def release()(using Ending[this.type]^, Async^): Unit =
+  def release()(using Ending^, Async^): Unit =
     try
       val unended = engine.synchronized(!freed && !outputEnded)
       // Its notice only: the connection underneath is its opener's to end.

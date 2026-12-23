@@ -26,6 +26,7 @@ if [ -d "$http" ]; then
 fi
 root=$(pwd)
 classpath=$(echo "$classes" | sed "s|^|$root/|; s|:|:$root/|g")
+esc=$(printf '\033')
 failed=0
 for file in $files; do
   name=$(basename "$file" .scala)
@@ -33,12 +34,13 @@ for file in $files; do
   cp "$file" "$work/case.scala"
   out=$(cd "$work" && scala-cli compile . --server=false --classpath "$classpath" 2>&1)
   status=$?
+  out=$(echo "$out" | sed "s/$esc\[[0-9;]*m//g") # what it says is coloured in the middle of a type
   rm -rf "$work"
   if [ "${name#accepted}" != "$name" ]; then
     if [ $status -eq 0 ]; then echo "ok        $name compiles"; else echo "WRONG     $name does not compile"; echo "$out"; failed=1; fi
   elif [ "${name#uncaught}" != "$name" ]; then
     if [ $status -eq 0 ]; then echo "NOT CAUGHT $name compiles, as it did"; else echo "NEWS      $name is now rejected: it is no longer one of these"; fi
-  elif [ $status -ne 0 ] && echo "$out" | grep -q "outlives its scope\|cannot flow into capture set\|is not included in the allowed capture set\|No given instance of type gears.async.streams.\(Scope\|Ending\|Opening\)\|cannot be accessed as a member of gears.async.streams.\(Ending\|Opening\)\|Required: gears.async.streams.Ending"; then
+  elif [ $status -ne 0 ] && echo "$out" | grep -q "outlives its scope\|cannot flow into capture set\|is not included in the allowed capture set\|No given instance of type \(gears.async.streams.\(Scope\|Opening\)\|[A-Za-z.]*[.]Ending\)\|cannot be accessed as a member of \(gears.async.streams.Opening\|[A-Za-z.]*[.]Ending\)\|Required: [A-Za-z.]*[.]Ending"; then
     echo "ok        $name is rejected"
   else
     echo "WRONG     $name is not rejected as it is to be"; echo "$out" | tail -5; failed=1
