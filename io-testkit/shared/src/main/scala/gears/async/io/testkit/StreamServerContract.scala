@@ -802,6 +802,13 @@ trait StreamServerContract extends ContractSuite {
     }
   }
 
+  /** What `reading` came to, once it has, which is not to take longer than the limit. */
+  private def settled[T](io: Io[backend.Interface], reading: Future[T])(using Async): scala.util.Try[T] = {
+    val until = System.nanoTime() + Limit.toNanos
+    while reading.poll().isEmpty && System.nanoTime() < until do io.sleep(10)
+    reading.poll().getOrElse(Failure(new AssertionError(s"nothing came of it in $Limit")))
+  }
+
   test("a connection used after its scope has ended is not one that another's bytes are touched by") {
     running { io ?=>
       Scope {
@@ -847,6 +854,35 @@ trait StreamServerContract extends ContractSuite {
         writing.await
         val heard = peer.await
         assertEquals(heard, (message.length, -1), "how much came, and where it was first wrong")
+      }
+    }
+  }
+
+  test("a connection that is being read as its scope ends is closed as any other, and the read ends") {
+    running { io ?=>
+      Scope {
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))(using io)
+        val address = listener.address.asInstanceOf[IpSocketAddress]
+        val peer = Future(Scope {
+          val connection = listener.accept()
+          val end = connection.readOrNull() // waits for the end that closing tells it of
+          connection.write(gears.async.streams.ByteChunk.wrap("bye".getBytes(StandardCharsets.UTF_8)))
+          end == null
+        })
+        var reading: Future[Chunk[Byte] | Null] | Null = null
+        val outcome = scala.util.Try(Scope {
+          val connection = tcp.connect(address)(using io)
+          reading = Future(connection.readOrNull())
+          io.sleep(100)
+          "ended"
+        })
+        assertEquals(outcome, Success("ended"))
+        val ended = settled(io, peer)
+        assertEquals(ended, Success(true))
+        settled(io, reading.nn) match {
+          case Success(_) | Failure(_: IOException) => ()
+          case other                                => fail(s"the read: $other")
+        }
       }
     }
   }
