@@ -5,7 +5,10 @@ import gears.async.Semaphore
 import gears.async.streams.Buffers
 import gears.async.streams.ByteChunk
 import gears.async.streams.Chunk
+import gears.async.streams.Ending
+import gears.async.streams.Opening
 import gears.async.streams.Scope
+import gears.async.streams.Scoped
 import gears.async.streams.net.Connection
 
 import java.io.IOException
@@ -24,7 +27,9 @@ import caps.unsafe.unsafeAssumePure
   * Bytes pass in buffers: what the connection underneath read is fed to the engine from the buffer it was read into,
   * and what the engine has for the peer is written from the engine's own.
   */
-private[tls] final class Secured(engine: Engine^, under: Connection^) extends SecureConnection:
+private[tls] final class Secured(engine: Engine^, under: Connection^)(using Opening^)
+    extends Scoped
+    with SecureConnection:
   private val receiving = Semaphore(1) // what is read from underneath is fed in the order it came
   private val writing = Semaphore(1) // a chunk goes out whole, after the one before
   private val sending = Semaphore(1) // the engine's output is taken and sent as one step
@@ -177,7 +182,7 @@ private[tls] final class Secured(engine: Engine^, under: Connection^) extends Se
     finally turn.release()
 
   /** Ends the output, if that was not done, without waiting for the peer, and gives the engine back. */
-  def release()(using Async^): Unit =
+  def release()(using Ending[this.type]^, Async^): Unit =
     try
       val unended = engine.synchronized(!freed && !outputEnded)
       // Its notice only: the connection underneath is its opener's to end.
@@ -218,9 +223,9 @@ private[tls] object Secured:
   def opened(under: Connection^, pool: Buffers^, count: Int)(
       engine: IndexedSeq[ByteBuffer] => Engine
   )(using s: Scope^, a: Async^): SecureConnection^{s, under, pool} = Scope.extend:
-    // Trusted: the engine's for as long as the connection is, which is bracketed after them in the same scope.
+    // Trusted: the engine's for as long as the connection is, which is opened after them in the same scope.
     val buffers = IndexedSeq.fill(count)(unsafeAssumePure(pool.borrow()))
     // Made of `under`, which may end before the scope: `release` bears that, a peer it cannot tell is not told.
-    val secured = Scope.borrowing(under)(new Secured(engine(buffers), under))(_.release())
+    val secured = Scoped.borrowing(under)(new Secured(engine(buffers), under))
     secured.handshake()
     secured
