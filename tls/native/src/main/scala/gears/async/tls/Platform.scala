@@ -1,6 +1,8 @@
 package gears.async.tls
 
+import gears.async.Async
 import gears.async.streams.Buffers
+import gears.async.streams.Opening
 
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
@@ -105,7 +107,7 @@ private[tls] object Platform:
 
   private def context(server: Boolean, names: Seq[String], pool: Buffers | Null)(
       configure: Ptr[Byte] => Unit
-  ): Context =
+  )(using Opening): Context =
     checked
     val protocols = Tls.wire(names)
     val context = gears_tls_context_new(if server then 1 else 0)
@@ -125,7 +127,7 @@ private[tls] object Platform:
         }
         if tls == null then throw failure("A TLS connection could not be made")
         new OpenSslEngine(tls, buffers(0), buffers(1))
-      def free(): Unit = gears_tls_context_free(context)
+      def release()(using Ending, Async): Unit = gears_tls_context_free(context)
 
   /** Has `context` trust what `settings` says to: the library's default, if it says nothing. */
   private def trust(context: Ptr[Byte], settings: TlsContext): Unit =
@@ -145,14 +147,14 @@ private[tls] object Platform:
       gears_tls_context_identity(context, chain.at(0), chain.length, key.at(0), key.length) < 0
     then throw failure("The certificate and its key were not accepted")
 
-  def clientContext(settings: TlsContext, pool: Buffers | Null): Context =
+  def clientContext(settings: TlsContext, pool: Buffers | Null)(using Opening): Context =
     context(server = false, settings.offered, pool) { context =>
       trust(context, settings)
       settings.identified.foreach(identify(context, _))
       if settings.older && gears_tls_context_older_only(context) < 0 then throw failure("TLS 1.2 could not be set")
     }
 
-  def serverContext(settings: TlsContext, pool: Buffers | Null): Context =
+  def serverContext(settings: TlsContext, pool: Buffers | Null)(using Opening): Context =
     context(server = true, settings.offered, pool) { context =>
       identify(
         context,

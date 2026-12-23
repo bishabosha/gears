@@ -6,6 +6,7 @@ import gears.async.io.IpStreams
 import gears.async.io.Resolving
 import gears.async.streams.Buffers
 import gears.async.streams.Scope
+import gears.async.streams.Scoped
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.net.Connection
@@ -131,7 +132,8 @@ object Tls:
   def client(context: TlsContext = TlsContext.system, connections: Int = 32)(using
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): TlsClient^{s} = Scope.extend:
-    val made = Scope.bracket(Platform.clientContext(context, pool(connections)))(_.free())
+    val buffers = pool(connections)
+    val made = Scoped.open(Platform.clientContext(context, buffers))
     new TlsClient:
       private val context: Context^{made} = made
       def secure(connection: Connection^, serverName: String)(using
@@ -151,7 +153,8 @@ object Tls:
   def server(context: TlsContext, connections: Int = 32)(using
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): TlsServer^{s} = Scope.extend:
-    val made = Scope.bracket(Platform.serverContext(context, pool(connections)))(_.free())
+    val buffers = pool(connections)
+    val made = Scoped.open(Platform.serverContext(context, buffers))
     new TlsServer:
       private val context: Context^{made} = made
       def secure(connection: Connection^)(using s: Scope^, a: Async^): SecureConnection^{s, connection, this} =

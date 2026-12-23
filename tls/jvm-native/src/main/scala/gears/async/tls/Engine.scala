@@ -2,6 +2,7 @@ package gears.async.tls
 
 import gears.async.Async
 import gears.async.streams.Buffers
+import gears.async.streams.Opening
 import gears.async.streams.Scope
 import gears.async.streams.net.Connection
 
@@ -72,7 +73,7 @@ private[tls] object Engine:
     case Ended
 
 /** A context whose connections are each an engine's, driven by `Secured`, with `buffers` of the pool each. */
-private[tls] abstract class EngineContext(pool: Buffers^, buffers: Int) extends Context:
+private[tls] abstract class EngineContext(pool: Buffers^, buffers: Int)(using Opening^) extends Context:
 
   /** A connection's engine, over `buffers` that are its own for as long as it is used: a client's to the server
     * `serverName`, a server's with none.

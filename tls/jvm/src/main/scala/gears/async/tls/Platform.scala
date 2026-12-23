@@ -1,6 +1,8 @@
 package gears.async.tls
 
+import gears.async.Async
 import gears.async.streams.Buffers
+import gears.async.streams.Opening
 
 import java.nio.ByteBuffer
 import java.security.cert.CertificateException
@@ -36,7 +38,9 @@ private[tls] object Platform:
   /** A context of the platform's own: an `SSLContext`. */
   type Own = SSLContext
 
-  private def context(server: Boolean, settings: TlsContext, ssl: SSLContext, pool: Buffers | Null): Context =
+  private def context(server: Boolean, settings: TlsContext, ssl: SSLContext, pool: Buffers | Null)(using
+      Opening
+  ): Context =
     val protocols = settings.offered
     val versions = if settings.older then Set("TLSv1.2") else Versions
     new EngineContext(pool.nn, BuffersEach):
@@ -55,16 +59,16 @@ private[tls] object Platform:
         if protocols.nonEmpty then parameters.setApplicationProtocols(protocols.toArray)
         engine.setSSLParameters(parameters)
         new JsseEngine(engine, buffers)
-      def free(): Unit = ()
+      def release()(using Ending, Async): Unit = ()
 
-  def clientContext(settings: TlsContext, pool: Buffers | Null): Context =
+  def clientContext(settings: TlsContext, pool: Buffers | Null)(using Opening): Context =
     val ssl =
       if settings.own != null then settings.own.nn
       else if settings.trusted.isEmpty && settings.identified.isEmpty then SSLContext.getDefault
       else Pem.context(settings)
     context(server = false, settings, ssl, pool)
 
-  def serverContext(settings: TlsContext, pool: Buffers | Null): Context =
+  def serverContext(settings: TlsContext, pool: Buffers | Null)(using Opening): Context =
     val ssl =
       if settings.own != null then settings.own.nn
       else if settings.identified.isEmpty then
