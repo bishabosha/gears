@@ -48,6 +48,29 @@ class StreamScopeBehavior extends munit.FunSuite {
       assertEquals(log2.entries, Vector("open a", "close a"))
   }
 
+  private class Own(log: Log, name: String) extends Scope.Owned:
+    log.entries :+= s"open $name"
+    def close()(using Async): Unit = log.entries :+= s"close $name"
+
+  test("what a scope is given is closed when it ends, in its turn, and at once where the scope has ended") {
+    Async.fromSync:
+      val log = Log()
+      var kept: Scope | Null = null
+      Scope: s ?=>
+        kept = s
+        log.open("a")
+        Scope.own(Own(log, "b"))
+        log.open("c")
+        Scope.extend(Scope.own(Own(log, "d")))
+        log.entries :+= "use"
+      assertEquals(
+        log.entries,
+        Vector("open a", "open b", "open c", "open d", "use", "close d", "close c", "close b", "close a")
+      )
+      intercept[IllegalStateException](Scope.own(using kept.nn)(Own(log, "late")))
+      assertEquals(log.entries.drop(9), Vector("open late", "close late"))
+  }
+
   test("what is made of several things fails with what it had opened closed at once, not when the scope ends") {
     Async.fromSync:
       val log = Log()

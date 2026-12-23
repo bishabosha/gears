@@ -18,5 +18,5 @@ def open()(using s: Scope^, a: Async^): Connection^{s} = Scope.bracket(Connectio
 def test(using outer: Scope^, a: Async^): Unit =
   val kept = Scope:
     val short = open()
-    Scope.borrowing(using outer)(short)(Framed(short))(_ => ())
+    Scope.borrowing(short)(using outer)(Framed(short))(_ => ())
   println(kept.read())
