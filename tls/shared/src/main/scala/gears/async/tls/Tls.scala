@@ -168,7 +168,7 @@ object Tls:
   )(using support: StreamApp.IoSupport, s: Scope^, a: Async^): (Buffers | Null)^{s} =
     require(connections > 0, s"A client or a server secures connections: $connections")
     if Platform.BuffersEach == 0 then null
-    else new Buffers(Platform.BufferSize, connections * Platform.BuffersEach)(Platform.allocator(support.buffers()))
+    else Buffers.within(Platform.BufferSize, connections * Platform.BuffersEach)(Platform.allocator(support.buffers()))
 
   /** The TLS library in use, as it describes itself. */
   def library: String = Platform.library

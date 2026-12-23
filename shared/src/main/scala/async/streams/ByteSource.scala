@@ -1,7 +1,6 @@
 package gears.async.streams
 
 import gears.async.Async
-import gears.async.Semaphore
 import gears.async.io.ByteStreams
 import gears.async.io.Io
 
@@ -91,20 +90,21 @@ object ByteSource:
       */
     def until(nanoTime: Long): Unit
 
-  /** What is read from `handle` into `buf`, which is this source's for as long as it is used: one read op, performed by
-    * one reader at a time. With `endsOnce` the end, once read, is the end from then on; without, each read asks again,
-    * for what may have an end and then more, as a FIFO has between its writers.
+  /** What is read from `handle` into the buffer that is `held`: one read op, performed by one reader at a time. A read
+    * once that has ended fails, with a `ClosedChannelException`, unless the end had been read. With `endsOnce` the end,
+    * once read, is the end from then on; without, each read asks again, for what may have an end and then more, as a
+    * FIFO has between its writers.
     */
   private[streams] def reading(using
       io: Io[ByteStreams]
   )(
       handle: io.ops.Readable^,
-      buf: ByteBuffer^,
+      held: Held^, // its turn is that to read: the op and its buffer are one reader's at a time
       endsOnce: Boolean
-  ): Timed^{handle, buf} =
+  ): Timed^{handle, held} =
+    val buf = held.buffer
     val readOp = io.ops.read(handle, buf)
-    val reading = Semaphore(1) // the op and its buffer are one reader's at a time
-    var atEnd = false // under `reading`
+    var atEnd = false // with the turn
     @volatile var limit: FiniteDuration | Null = null
     @volatile var by = 0L // when the reads are to be done by, or 0 where each has its own time, or none
     def readSome()(using Async^): Unit =
@@ -123,10 +123,10 @@ object ByteSource:
       def until(nanoTime: Long): Unit = by = if nanoTime == 0L then 1L else nanoTime
 
       def readOrNull()(using Async^): Chunk[Byte] | Null =
-        val turn = reading.acquire()
-        try
+        held.turns.taking:
           if atEnd then null
           else
+            held.check()
             buf.clear()
             readSome()
             buf.flip()
@@ -134,13 +134,12 @@ object ByteSource:
             else // a read that adds nothing is the end
               atEnd = endsOnce
               null
-        finally turn.release()
 
       override private[async] def readBuffer(f: ByteBuffer^ => Unit)(using Async^): Boolean =
-        val turn = reading.acquire()
-        try
+        held.turns.taking:
           if atEnd then false
           else
+            held.check()
             buf.clear()
             readSome()
             buf.flip()
@@ -150,7 +149,6 @@ object ByteSource:
             else
               atEnd = endsOnce
               false
-        finally turn.release()
 
 object ByteSink:
 
@@ -167,18 +165,19 @@ object ByteSink:
       */
     def within(limit: FiniteDuration | Null): Unit
 
-  /** What is written to `handle` from `buf`, which is this sink's for as long as it is used: one write op, performed by
-    * one writer at a time, a buffer's worth at a time.
+  /** What is written to `handle` from the buffer that is `held`: one write op, performed by one writer at a time, a
+    * buffer's worth at a time. A write once that has ended fails, with a `ClosedChannelException`.
     */
   private[streams] def writing(using
       io: Io[ByteStreams]
-  )(handle: io.ops.Writable^, buf: ByteBuffer^): Turns^{handle, buf} =
+  )(handle: io.ops.Writable^, held: Held^): Turns^{handle, held} =
+    // The turn that comes with what is held is that to write: the op and its buffer are one writer's at a time.
+    val buf = held.buffer
     val writeOp = io.ops.write(handle, buf)
-    val writing = Semaphore(1) // the op and its buffer are one writer's at a time: whoever holds the turn
-    var broken: IOException | Null = null // under `writing`: a write did not finish, so nothing can follow it
-    var done = false // under `writing`
+    var broken: IOException | Null = null // with the turn: a write did not finish, so nothing can follow it
+    var done = false // with the turn
     // The op that writes from a buffer of a caller's, kept for as long as the caller writes from the same one, as one
-    // that writes from a buffer of its own does: under `writing`.
+    // that writes from a buffer of its own does: with the turn.
     var lentFrom: ByteBuffer | Null = null
     var lentOp: (io.ops.Op & gears.async.io.Repeatable) | Null = null
     @volatile var limit: FiniteDuration | Null = null
@@ -189,10 +188,10 @@ object ByteSink:
       def within(limit0: FiniteDuration | Null): Unit = limit = limit0
 
       def write(bytes: Chunk[Byte])(using Async^): Unit =
-        val turn = writing.acquire()
-        try
+        held.turns.taking:
           val failed = broken
           if failed != null then throw failed
+          held.check()
           var rest = bytes
           try
             while rest.nonEmpty do // a chunk of any size, a buffer's worth at a time
@@ -209,13 +208,12 @@ object ByteSink:
                 case io: IOException => io
                 case other           => new IOException("An earlier write did not finish", other)
               throw e
-        finally turn.release()
 
       override private[async] def writeBuffer(src: ByteBuffer^)(using Async^): Unit =
-        val turn = writing.acquire()
-        try
+        held.turns.taking:
           val failed = broken
           if failed != null then throw failed
+          held.check()
           if lentFrom ne src then
             lentOp = io.ops.write(handle, src)
             lentFrom = unsafeAssumePure(src) // kept to tell whether the next write is from the same one
@@ -227,12 +225,9 @@ object ByteSink:
                 case io: IOException => io
                 case other           => new IOException("An earlier write did not finish", other)
               throw e
-        finally turn.release()
 
       def once(body: Async^ ?=> Unit)(using Async^): Unit =
-        val turn = writing.acquire()
-        try
+        held.turns.taking:
           if !done then
             done = true
             body
-        finally turn.release()

@@ -67,7 +67,7 @@ object file:
       io: Io[RegularFiles],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): RegularFile^{s} = Scope.extend:
-    val pool = Buffers(bufferSize, concurrency)(support.buffers()) // first, so that it is freed last
+    val pool = Buffers.within(bufferSize, concurrency)(support.buffers()) // first, so that it is freed last
     val handle = Scope.bracket {
       val slot = Slot[io.ops.File]()
       io.perform(io.ops.open(path, write, slot))

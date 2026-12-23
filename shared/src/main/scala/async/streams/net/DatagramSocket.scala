@@ -1,13 +1,13 @@
 package gears.async.streams.net
 
 import gears.async.Async
-import gears.async.Semaphore
 import gears.async.io.Handles
 import gears.async.io.Io
 import gears.async.io.Slot
 import gears.async.streams.Buffers
 import gears.async.streams.ByteChunk
 import gears.async.streams.Chunk
+import gears.async.streams.Held
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -114,7 +114,7 @@ private[net] object DatagramSocket:
   )(using s: Scope^, a: Async^): Buffers^{s} =
     require(sockets > 0, s"A pool has room for a socket: $sockets")
     require(senders > 0, s"A socket has room for a sender: $senders")
-    Buffers(maxPacketSize, sockets * (1 + senders))(support.buffers())
+    Buffers.within(maxPacketSize, sockets * (1 + senders))(support.buffers())
 
   /** How a client's sockets are made, of its buffers: what differs between one kind of datagram socket and another. */
   trait Connecting[Address]:
@@ -143,8 +143,16 @@ private[net] object DatagramSocket:
     * pool's, borrowed for that send alone: sends from several futures then take their turns in the backend, which
     * queues a datagram socket's callers, and need none of the socket's own before that.
     */
-  private final class Parts[H](val socket: H^, val incoming: ByteBuffer^, buffers: Buffers^):
-    val receiving = Semaphore(1) // `incoming` and the receive op are one receiver's at a time
+  private final class Parts[H](val socket: H^, held: Held^, buffers: Buffers^):
+    def incoming: ByteBuffer = held.buffer
+
+    /** Does `receive`, which leaves a packet in `incoming`, and gives what `made` makes of it: one receiver at a time.
+      */
+    inline def receiving[A](inline receive: Unit)(inline made: A)(using Async^): A =
+      held.turns.taking:
+        held.check()
+        receive
+        made
 
     /** Sends `bytes` as `send` sends a buffer: one of the pool's, holding them, for as long as that takes. */
     inline def sending(bytes: Chunk[Byte])(inline send: ByteBuffer^ => Unit)(using Async^): Unit =
@@ -171,7 +179,7 @@ private[net] object DatagramSocket:
       io.perform(open(slot))
       slot.clear()
     }(h => io.perform(close(h)))
-    Parts(socket, buffers.borrow(), buffers)
+    Parts(socket, buffers.hold(), buffers)
 
   /** A bound socket, of the ops that differ between one kind of datagram socket and another. */
   def bound[Address <: AnyRef, H <: AnyRef](using
@@ -190,11 +198,7 @@ private[net] object DatagramSocket:
       val address: Address = local(its.socket)
       def maxPacketSize: Int = buffers.bufferSize
       def receive()(using Async^): Datagram[Address] =
-        val turn = its.receiving.acquire()
-        try
-          io.perform(receiveNext)
-          Datagram(sender.clear(), its.received())
-        finally turn.release()
+        its.receiving(io.perform(receiveNext))(Datagram(sender.clear(), its.received()))
       def send(datagram: Datagram[Address])(using Async^): Unit =
         its.sending(datagram.bytes)(buf => io.perform(sendOp(its.socket, buf, datagram.remote))) // an op each
 
@@ -216,10 +220,6 @@ private[net] object DatagramSocket:
       val peer: Address = remote(its.socket)
       def maxPacketSize: Int = buffers.bufferSize
       def receive()(using Async^): Chunk[Byte] =
-        val turn = its.receiving.acquire()
-        try
-          io.perform(receiveNext)
-          its.received()
-        finally turn.release()
+        its.receiving(io.perform(receiveNext))(its.received())
       def send(bytes: Chunk[Byte])(using Async^): Unit =
         its.sending(bytes)(buf => io.perform(sendOp(its.socket, buf))) // an op for each packet

@@ -801,4 +801,53 @@ trait StreamServerContract extends ContractSuite {
       }
     }
   }
+
+  test("a connection used after its scope has ended is not one that another's bytes are touched by") {
+    running { io ?=>
+      Scope {
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))(using io)
+        val address = listener.address.asInstanceOf[IpSocketAddress]
+        val client = tcp.client(connections = 1)(using io) // so that the second has the first's buffers
+        def byte(i: Int): Byte = (i / 65536 * 7 + i).toByte
+        val message = Array.tabulate[Byte](12 << 20)(byte)
+        val taking = Future.Promise[Unit]()
+        val peer = Future {
+          Scope {
+            val first = listener.accept()
+            while first.readOrNull() != null do ()
+          }
+          Scope {
+            val second = listener.accept()
+            taking.asFuture.await
+            var size = 0
+            var wrong = -1
+            var chunk = second.readOrNull()
+            while chunk != null do {
+              for b <- chunk do {
+                if wrong < 0 && b != byte(size) then wrong = size
+                size += 1
+              }
+              chunk = second.readOrNull()
+            }
+            (size, wrong)
+          }
+        }
+        val kept = Scope(client.connect(address)) // past its scope, as code whose captures are not checked can
+        val writing = Future(Scope {
+          val second = client.connect(address)
+          second.write(gears.async.streams.ByteChunk.wrap(message))
+          second.endOfOutput()
+        })
+        io.sleep(300) // it waits for its peer, with some of the message in its buffer
+        val read = scala.util.Try(kept.readOrNull())
+        val written = scala.util.Try(kept.write(gears.async.streams.ByteChunk.wrap(new Array[Byte](60000))))
+        taking.complete(Success(()))
+        assert(read.failed.toOption.exists(_.isInstanceOf[IOException]), read.toString)
+        assert(written.failed.toOption.exists(_.isInstanceOf[IOException]), written.toString)
+        writing.await
+        val heard = peer.await
+        assertEquals(heard, (message.length, -1), "how much came, and where it was first wrong")
+      }
+    }
+  }
 }

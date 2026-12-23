@@ -108,4 +108,41 @@ trait StreamFileContract extends FileSystemFixture {
       }
     }
   }
+
+  test("a file written to after its scope has ended fails, and leaves the memory of its buffers alone") {
+    withTempDir { dir =>
+      running { io ?=>
+        val path = dir.resolve("late.txt")
+        HostFiles.write(path, Array.emptyByteArray)
+        val made = new java.util.concurrent.ConcurrentLinkedQueue[ByteBuffer]()
+        val kept = {
+          given StreamApp.IoSupport:
+            object console extends Console:
+              def printLine(msg: String)(using Async): Unit = ()
+              def input: Stream[Chunk[Byte]] = Stream.empty
+              def charset: java.nio.charset.Charset = StandardCharsets.UTF_8
+            // Kept hold of here, so that what is written to them can be seen when they are no longer to be used.
+            def buffers()(using Scope, Async): Int => ByteBuffer = capacity => {
+              val buffer = ByteBuffer.allocateDirect(capacity)
+              made.add(buffer)
+              buffer
+            }
+          Scope {
+            val out = file.open(path.toString, write = true)(using io)
+            out.write(0, encoded("first"))
+            out // past its scope, as code whose captures are not checked can
+          }
+        }
+        val late = scala.util.Try(kept.write(0, encoded("later")))
+        assert(late.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), late.toString)
+        assertEquals(made.size, 1)
+        val held = new Array[Byte](5)
+        val buffer = made.peek().duplicate()
+        buffer.clear()
+        buffer.get(held)
+        assertEquals(new String(held, StandardCharsets.UTF_8), "first")
+        assertEquals(HostFiles.readString(path), "first")
+      }
+    }
+  }
 }

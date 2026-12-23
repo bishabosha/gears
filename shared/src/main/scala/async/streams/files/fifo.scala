@@ -23,13 +23,13 @@ object fifo:
       io: Io[Fifos],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): ByteSource^{s} = Scope.extend:
-    val pool = Buffers(bufferSize, 1)(support.buffers()) // first, so that it is freed last
+    val pool = Buffers.within(bufferSize, 1)(support.buffers()) // first, so that it is freed last
     val end = Scope.bracket {
       val slot = Slot[io.ops.Readable]()
       io.perform(io.ops.openFifoForReading(path, slot))
       slot.clear()
     }(end => io.perform(io.ops.close(end)))
-    ByteSource.reading(end, pool.borrow(), endsOnce = false)
+    ByteSource.reading(end, pool.hold(), endsOnce = false)
 
   /** The write end of the FIFO at `path`, closed when the scope ends, which is the end its reader then reads. Opening
     * it fails while the FIFO has no reader. It writes up to `bufferSize` bytes at a time.
@@ -38,10 +38,10 @@ object fifo:
       io: Io[Fifos],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): ByteSink^{s} = Scope.extend:
-    val pool = Buffers(bufferSize, 1)(support.buffers())
+    val pool = Buffers.within(bufferSize, 1)(support.buffers())
     val end = Scope.bracket {
       val slot = Slot[io.ops.Writable]()
       io.perform(io.ops.openFifoForWriting(path, slot))
       slot.clear()
     }(end => io.perform(io.ops.close(end)))
-    ByteSink.writing(end, pool.borrow())
+    ByteSink.writing(end, pool.hold())

@@ -1,11 +1,18 @@
 package gears.async.streams
 
 import gears.async.Async
+import gears.async.Future
 import gears.async.Semaphore
+import gears.async.io.ClosedChannelException
+import gears.async.io.Interface
+import gears.async.io.Io
 
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicReference
+import scala.concurrent.duration.FiniteDuration
 import scala.language.experimental.captureChecking
+import scala.util.Success
 
 /** A pool of buffers to read into and write from: at most `count` of them, of `bufferSize` bytes each, made by
   * `allocate` when first wanted and then used again and again, so that whoever borrows one allocates nothing of its
@@ -20,37 +27,191 @@ final class Buffers(val bufferSize: Int, val count: Int)(allocate: Int => ByteBu
   require(bufferSize > 0, s"A buffer has room for something: $bufferSize")
   require(count > 0, s"A pool has buffers: $count")
 
-  private val free = ConcurrentLinkedQueue[ByteBuffer]()
-  private val out = Semaphore(count) // a permit for each buffer that may be out
+  private val shelf = Buffers.Shelf(count)
 
   /** A buffer for whoever has `permit`, which is given back if there is none to be had, as where there is no memory. */
   private def take(permit: Semaphore.Guard): ByteBuffer =
-    val pooled = free.poll()
-    if pooled != null then pooled
-    else
-      try allocate(bufferSize)
-      catch
-        case e: Throwable =>
-          permit.release()
-          throw e
+    try
+      val pooled = shelf.poll()
+      if pooled != null then pooled else allocate(bufferSize)
+    catch
+      case e: Throwable =>
+        permit.release()
+        throw e
+
+  private[streams] def permitted()(using Async^): Semaphore.Guard = shelf.out.acquire()
+
+  /** As `take`, of a buffer the pool's closing waits for. */
+  private[streams] def lending(permit: Semaphore.Guard): ByteBuffer =
+    shelf.lent()
+    try take(permit)
+    catch
+      case e: Throwable =>
+        shelf.lentNoMore()
+        throw e
+
+  private[streams] def lendingOver(buffer: ByteBuffer, permit: Semaphore.Guard): Unit =
+    shelf.giveBack(buffer, permit)
+    shelf.lentNoMore()
 
   /** One of the buffers, cleared, for as long as `f` takes: what `borrow` gives, for a borrowing as short as one read
-    * or one write, with nothing made for it but the buffer the first time. Waits while all of them are out.
+    * or one write, with nothing made for it but the buffer the first time. Waits while all of them are out. Fails, with
+    * a `ClosedChannelException`, once the pool is closed.
     */
-  private[streams] inline def lend[A](inline f: ByteBuffer^ => A)(using Async): A =
-    val permit = out.acquire()
-    val buffer = take(permit)
+  private[streams] inline def lend[A](inline f: ByteBuffer^ => A)(using Async^): A =
+    val permit = permitted()
+    val buffer = lending(permit)
     try f(buffer)
-    finally
-      buffer.clear()
-      free.add(buffer)
-      permit.release()
+    finally lendingOver(buffer, permit)
 
   /** One of the buffers, cleared, until the scope ends. Waits while all of them are out. */
   def borrow()(using o: Scope^, a: Async^): ByteBuffer^{o} =
-    val permit = out.acquire()
-    Scope.bracket(take(permit)) { buffer =>
+    val shelf = this.shelf
+    val permit = shelf.out.acquire()
+    val buffer = take(permit)
+    Scope.bracket(buffer)(_ => shelf.giveBack(buffer, permit))
+
+  /** `count` of the buffers, for what is done with them a turn at a time, of `turns`, until the scope ends: see `Held`.
+    * Waits while there are not as many.
+    */
+  private[async] def hold(count: Int = 1, turns: Turns = Turns())(using o: Scope^, a: Async^): Held^{o} =
+    val shelf = this.shelf
+    var taken = List.empty[(ByteBuffer, Semaphore.Guard)]
+    try
+      for _ <- 1 to count do
+        val permit = shelf.out.acquire()
+        taken = (take(permit), permit) :: taken
+    catch
+      case e: Throwable =>
+        taken.foreach(shelf.giveBack(_, _))
+        throw e
+    val held = taken.reverse
+    Scope.bracket(new Held(held.map(_(0)).toIndexedSeq, turns, () => held.foreach(shelf.giveBack(_, _))))(_.end())
+
+object Buffers:
+
+  /** A pool that is used within the scope alone, as where the memory of its buffers is the scope's: once it has ended
+    * nothing is borrowed of it, and a read or write that would be fails, with a `ClosedChannelException`.
+    */
+  private[async] def within(bufferSize: Int, count: Int)(using
+      s: Scope^,
+      a: Async^
+  )(allocate: Int ->{s} ByteBuffer): Buffers^{s} =
+    val made = new Buffers(bufferSize, count)(allocate)
+    val shelf = made.shelf
+    Scope.defer(shelf.close())
+    made
+
+  /** What a pool has of its buffers, apart from how they are made. */
+  private final class Shelf(count: Int):
+    private val free = ConcurrentLinkedQueue[ByteBuffer]()
+    val out = Semaphore(count) // a permit for each buffer that may be out
+
+    // Under this one's lock: whether it has been closed, how many are lent for one read or write, and who waits, once
+    // it has been closed, for the last of those to be over.
+    private var closed = false
+    private var lending = 0
+    private var quiet: Future.Promise[Unit] | Null = null
+
+    /** A buffer that was used before, if there is one. */
+    def poll(): ByteBuffer | Null =
+      if synchronized(closed) then throw new ClosedChannelException()
+      free.poll()
+
+    /** Has `buffer`, taken with `permit`, be another's to take. */
+    def giveBack(buffer: ByteBuffer, permit: Semaphore.Guard): Unit =
       buffer.clear()
       free.add(buffer)
       permit.release()
-    }
+
+    def lent(): Unit = synchronized { lending += 1 }
+
+    def lentNoMore(): Unit =
+      val waiting = synchronized {
+        lending -= 1
+        if lending == 0 then quiet else null
+      }
+      if waiting != null then waiting.complete(Success(()))
+
+    /** Gives no more, and returns once what was lent for one read or write is not used any longer: the buffers' memory
+      * may be freed then. What is under way with them is to have been stopped, by closing what it reads or writes.
+      */
+    def close()(using Async^): Unit =
+      val waited = synchronized {
+        closed = true
+        if lending > 0 then
+          val last = Future.Promise[Unit]()
+          quiet = last
+          last
+        else null
+      }
+      if waited != null then waited.asFuture.awaitResult: Unit
+
+/** Buffers of a pool's, for what is done with them a turn at a time by whoever has the turn: the reads of a connection,
+  * say, each into the one buffer. They are the pool's again once this has ended and no turn is being taken, and not
+  * before: what is under way with them as their scope ends, begun by one who does not end with it, goes on with buffers
+  * that are nobody else's, and they are given back as it ends its turn.
+  */
+private[async] final class Held private[streams] (
+    val buffers: IndexedSeq[ByteBuffer],
+    val turns: Turns,
+    giveBack: () -> Unit
+):
+  @volatile private var over = false
+
+  /** The one, where one is held. */
+  def buffer: ByteBuffer = buffers(0)
+
+  /** Fails, with a `ClosedChannelException`, once this has ended. For whoever has the turn: if this does not fail, the
+    * buffers are theirs until it is over.
+    */
+  def check(): Unit = if over then throw new ClosedChannelException()
+
+  private[streams] def end(): Unit =
+    over = true
+    turns.afterwards(giveBack)
+
+/** Turns, taken one after another in the order they are asked for. */
+private[async] final class Turns:
+  private val turn = Semaphore(1)
+  private val left = AtomicReference[(() -> Unit) | Null](null)
+
+  /** Does `body` in a turn of its own. */
+  inline def taking[A](inline body: A)(using Async^): A =
+    val mine = take()
+    try body
+    finally done(mine)
+
+  def take()(using Async^): Semaphore.Guard = turn.acquire()
+
+  /** A turn if there is one within `limit`, to be ended with `done`: else `null`. */
+  def takeWithin(limit: FiniteDuration)(using io: Io[Interface])(using Async^): Semaphore.Guard | Null =
+    turn.poll() match
+      case Some(mine) => mine
+      case None       =>
+        Async.group:
+          val late = Future(io.perform(io.ops.timer(limit)))
+          try
+            Async.either(turn, late).awaitResult match
+              case Left(mine) => mine
+              case Right(_)   => null
+          finally late.cancel()
+
+  def done(mine: Semaphore.Guard): Unit =
+    mine.release()
+    settle()
+
+  /** Has `last` done once, when no turn is being taken: now, or by whoever ends theirs next with none to follow. */
+  def afterwards(last: () -> Unit): Unit =
+    left.set(last)
+    settle()
+
+  // Whoever ends a turn comes here, and so does what sets what is left to do: the last of them finds the turn free.
+  private def settle(): Unit =
+    if left.get() != null then
+      turn.poll() match
+        case Some(mine) =>
+          val last = left.getAndSet(null)
+          if last != null then last()
+          mine.release()
+        case None => ()

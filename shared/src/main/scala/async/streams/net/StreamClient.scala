@@ -89,7 +89,7 @@ object StreamClient:
   )(open: (Address, Slot[io.ops.Connection]) -> io.Op)(using s: Scope^, a: Async^): StreamClient[Address]^{s} =
     Scope.extend:
       // A connection holds one buffer for each direction.
-      val pool = Buffers(bufferSize, 2 * connections)(support.buffers())
+      val pool = Buffers.within(bufferSize, 2 * connections)(support.buffers())
       def socket(address: Address)(using Async^): io.ops.Connection =
         val slot = Slot[io.ops.Connection]
         io.perform(open(address, slot))
