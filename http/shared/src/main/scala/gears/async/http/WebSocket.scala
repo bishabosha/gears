@@ -8,6 +8,7 @@ import gears.async.streams.Chunk
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
+import gears.async.uninterruptible
 
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -76,16 +77,40 @@ final class WebSocket private[http] (
   private var deflater: Zlib.Coder | Null = null
   private var inflater: Compressed.Windowed | Null = null
   private var squeezed = false // the message being received is compressed
+  // Held for the length of a call of the one and of the other, which waits for nothing of the connection's: so what
+  // frees them waits for no more than that.
+  private val deflating = Semaphore(1)
+  private val inflating = Semaphore(1)
+  @volatile private var released = false
 
   /** Whether its messages are compressed, as both ends agreed. */
   def compressed: Boolean = deflate != null
 
-  /** Frees what compressing holds. The socket's end, on either side. */
-  private[http] def release(): Unit =
-    val out = deflater
-    if out != null then out.close()
-    val in = inflater
-    if in != null then in.close()
+  /** Does `body` with `turn`, unless the socket has been released: what would be freed is then not used, nor made. */
+  private inline def coding[A](turn: Semaphore)(inline body: A)(using Async^): A =
+    val guard = turn.acquire()
+    try
+      if released then throw new IOException("The socket has been released")
+      body
+    finally guard.release()
+
+  /** Frees what compressing holds, once no message is being compressed or read with it, and none is after. The socket's
+    * end, on either side.
+    */
+  private[http] def release()(using Async^): Unit = uninterruptible:
+    released = true
+    val sent = deflating.acquire()
+    try
+      val out = deflater
+      deflater = null
+      if out != null then out.close()
+    finally sent.release()
+    val received = inflating.acquire()
+    try
+      val in = inflater
+      inflater = null
+      if in != null then in.close()
+    finally received.release()
 
   /** The code and the reason the other end closed with, once it has: 1005 where it gave no code. */
   def closedWith: Option[(Int, String)] = peerClose
@@ -181,7 +206,7 @@ final class WebSocket private[http] (
   /** `payload` compressed, as a message's is: flushed, and without the four bytes every flush ends with. The writer's,
     * in the order the messages are sent.
     */
-  private def squeeze(payload: Array[Byte])(using Async^): Array[Byte] =
+  private def squeeze(payload: Array[Byte])(using Async^): Array[Byte] = coding(deflating):
     var coder = deflater
     if coder != null && !deflate.nn.keepsSending then
       coder.close()
@@ -194,13 +219,12 @@ final class WebSocket private[http] (
 
   /** A message's `payload` as it was before it was compressed, which is `maxMessage` bytes at most. */
   private def unsqueeze(payload: Array[Byte])(using Async^): Array[Byte] =
-    var coder = inflater
-    if coder != null && !deflate.nn.keepsReceiving then
-      coder.close()
-      coder = null
-    if coder == null then
-      coder = new Compressed.Windowed
-      inflater = coder
+    coding(inflating):
+      val before = inflater
+      if before != null && !deflate.nn.keepsReceiving then
+        before.close()
+        inflater = null
+      if inflater == null then inflater = new Compressed.Windowed
     var out = Chunk.empty[Byte]
     // A slice at a time, so that what a little comes to is seen before much is made of it.
     val whole = java.util.Arrays.copyOf(payload, payload.length + 4)
@@ -210,8 +234,11 @@ final class WebSocket private[http] (
     while at < whole.length do
       val until = math.min(whole.length, at + Slice)
       val made =
-        try coder.read(java.util.Arrays.copyOfRange(whole, at, until))
-        catch case e: IOException => refuse(1007, "A message that is not compressed as it says")
+        try coding(inflating)(inflater.nn.read(java.util.Arrays.copyOfRange(whole, at, until)))
+        catch
+          case e: IOException =>
+            if released then throw e
+            refuse(1007, "A message that is not compressed as it says")
       if out.size.toLong + made.size > maxMessage then refuse(1009, s"A message of more than $maxMessage bytes")
       out = out ++ made
       at = until
@@ -219,6 +246,8 @@ final class WebSocket private[http] (
 
   // Under `writing`: why a frame was not written whole, if one was not.
   private var cut: Throwable | Null = null
+  // Under `writing`: the close has been written, or its writing begun.
+  private var ended = false
 
   /** Writes one frame, whole: of a message that is compressed first, with `squeezing`. If the write fails or its writer
     * is cancelled, the frame may be cut short, and the window moved on by a message that was not sent: every write
@@ -228,6 +257,10 @@ final class WebSocket private[http] (
     val guard = writing.acquire()
     try
       if cut != null then throw new IOException("An earlier frame was not written whole: nothing can follow it", cut)
+      // Looked at again with the turn, as the socket may have been closed while this waited for it. A ping may still be
+      // answered.
+      if ended && (kind == Text || kind == Binary) then throw new WebSocketException("The socket was closed", 1000)
+      if kind == Close then ended = true
       try
         val payload = if squeezing then squeeze(content) else content
         framed(kind, payload, squeezing)
@@ -603,7 +636,7 @@ object WebSocket:
           finally
             try socket.close()(using async)
             catch case _: IOException => ()
-            finally socket.release()
+            finally socket.release()(using async)
         }
       )
 

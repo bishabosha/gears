@@ -144,6 +144,72 @@ class WebSocketSuite extends IoSuite:
       assertEquals(ours.written, before, "nothing was written after the frame that was cut")
   }
 
+  test("no message follows the close, of those being sent as the socket is closed") {
+    // On the threads of gears' own, and not a backend's: the senders and what closes the socket are to run at once.
+    import gears.async.default.given
+    Async.fromSync:
+      for round <- 1 to 300 do
+        val (ours, theirs) = pair()
+        val socket = new WebSocket(ours, client = false, None, 1 << 20)
+        val begun = Future.Promise[Unit]()
+        val sending = List.fill(4)(Future {
+          val failed = scala.util.Try:
+            while true do
+              socket.sendBinary(Array[Byte](7))
+              begun.complete(scala.util.Success(()))
+              gears.async.AsyncOperations.`yield`() // where there is one thread, to what closes it
+          failed.failed.get
+        })
+        begun.asFuture.await
+        socket.close()
+        for sender <- sending do
+          val failure = sender.await
+          assert(failure.isInstanceOf[WebSocketException], s"what a send after the close came to: $failure")
+        ours.endOfOutput()
+        val sent = shown(theirs.reads.runToList.flatMap(_.toArray).toArray)
+        assert(sent.endsWith("880203e8"), s"round $round: ${sent.drop(sent.indexOf("880203e8"))}")
+  }
+
+  test("a socket that was released compresses nothing and reads nothing compressed") {
+    Io.run(using backend):
+      for keeps <- List(true, false) do
+        val (ours, theirs) = pair()
+        val socket = new WebSocket(ours, client = true, None, 1 << 20, deflating(keeps, keeps))
+        theirs.write(ByteChunk.wrap(hex("c1 07 f248cdc9c90700")))
+        val before = socket.receive()
+        assertEquals(before, Text("Hello"))
+        socket.sendText("said again and again, " * 20)
+        socket.release()
+        val sent = scala.util.Try(socket.sendText("said again and again, " * 20))
+        assert(sent.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"sent after ($keeps): $sent")
+        theirs.write(ByteChunk.wrap(hex("c1 07 f248cdc9c90700")))
+        val read = scala.util.Try(socket.receive())
+        assert(read.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"read after ($keeps): $read")
+        socket.release() // as often as it is asked
+  }
+
+  test("a socket is released once what is being compressed has been, and not under it") {
+    import gears.async.default.given
+    Async.fromSync:
+      // Over the largest window, and over a smaller one where the platform writes over one.
+      for bits <- if Zlib.windows then List(15, 9) else List(15); _ <- 1 to 50 do
+        val (ours, _) = pair()
+        val socket = new WebSocket(ours, client = false, None, 1 << 20, new WebSocket.Deflate(true, true, "", bits))
+        val begun = Future.Promise[Unit]()
+        val said = "said again and again, " * 2000
+        val sending = Future:
+          val failed = scala.util.Try:
+            while true do
+              socket.sendText(said)
+              begun.complete(scala.util.Success(()))
+              gears.async.AsyncOperations.`yield`()
+          failed.failed.get
+        begun.asFuture.await
+        socket.release()
+        val failure = sending.await
+        assert(failure.isInstanceOf[java.io.IOException], s"what a send after the release came to: $failure")
+  }
+
   test("pings and pongs are given to whoever asks to see them, between messages and within one, answered or not") {
     Io.run(using backend):
       val (ours, theirs) = pair()
