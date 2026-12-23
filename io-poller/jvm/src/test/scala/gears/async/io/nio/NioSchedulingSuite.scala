@@ -190,7 +190,8 @@ class NioSchedulingSuite extends munit.FunSuite {
         }
         spin(400_000_000L)
         assertEquals(started.getCount(), 0L, "the future behind the one computing never ran")
-        assert(spawned.await ne carrier)
+        val held1 = spawned.await ne carrier
+        assert(held1)
       }
     }
     assertEquals(reports.map(_.movedTasks), List(1), reports.map(_.message).mkString("\n"))
@@ -264,11 +265,13 @@ class NioSchedulingSuite extends munit.FunSuite {
       val cancelled = Future(io.perform(sleeper))
       io.perform(io.ops.timer(50))
       cancelled.cancel()
-      assert(cancelled.awaitResult.isFailure)
+      val held2 = cancelled.awaitResult.isFailure
+      assert(held2)
       assertEquals(returned.get(), 2, "the cancel returned before the body had")
       assert((System.nanoTime() - started) < 5_000_000_000L, "the bodies were not interrupted")
       // The future's thread is left with no interrupt of the op's.
-      assert(!Future(Thread.currentThread().isInterrupted()).await)
+      val held3 = !Future(Thread.currentThread().isInterrupted()).await
+      assert(held3)
     }
   }
 
@@ -320,7 +323,8 @@ class NioSchedulingSuite extends munit.FunSuite {
         io.perform(io.ops.blocking(() => reading.acquire()))
         io.perform(io.ops.timer(300))
         cancelled.cancel()
-        assert(cancelled.awaitResult.isFailure)
+        val held4 = cancelled.awaitResult.isFailure
+        assert(held4)
         val stopped = ended.getAndSet(null)
         assert(
           stopped.isInstanceOf[java.nio.channels.ClosedByInterruptException],

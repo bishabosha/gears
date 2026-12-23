@@ -202,7 +202,8 @@ class ContentEncodingSuite extends IoSuite:
         for headers <- List(Nil, asIs) do
           val body = Scope:
             val body = client.send(request("/large", headers = headers)).body
-            assert(body.readOrNull() != null)
+            val held1 = body.readOrNull() != null
+            assert(held1)
             body // kept past its scope, as code whose captures are not checked can
           val late = scala.util.Try(Http1.all(body).length)
           assert(late.isFailure, s"the rest of a body read after its request, asked for with $headers: $late")

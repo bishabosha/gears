@@ -578,8 +578,10 @@ trait StreamServerContract extends ContractSuite {
         settle(io)
         waiting.cancel()
         behind.cancel()
-        assert(waiting.awaitResult.isFailure)
-        assert(behind.awaitResult.isFailure)
+        val held1 = waiting.awaitResult.isFailure
+        assert(held1)
+        val held2 = behind.awaitResult.isFailure
+        assert(held2)
         val serving = Future(Stream.scoped(echo(server.accept())).foreachDrop)
         val client = connect(io, address)
         writeAll(io, client, frames("after"))
@@ -647,7 +649,8 @@ trait StreamServerContract extends ContractSuite {
         assert(ended.isSuccess, s"the server ended with $ended")
         assert((System.nanoTime() - began).nanos < 10.seconds, "the server waited its time out")
         // And what came too late finds the listener gone.
-        assert(Set("end", "reset")(next(io, late)), "the late client was left open")
+        val held3 = Set("end", "reset")(next(io, late))
+        assert(held3, "the late client was left open")
         close(io, late)
       }
     }

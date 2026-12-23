@@ -243,7 +243,8 @@ class StreamBehavior extends munit.FunSuite {
       val failing = Stream.withEmitter[Int] { emit => emit(1); throw new IllegalStateException("boom") }
       val failure = intercept[IllegalStateException](failing.through(Stream.toChannel(ch)).foreachDrop)
       assertEquals(failure.getMessage, "boom")
-      assert(ch.read().isLeft, "the channel was left open")
+      val held1 = ch.read().isLeft
+      assert(held1, "the channel was left open")
       assertEquals(Stream.fromChannel[Int](ch).runToList, Nil) // closed is an end too
   }
 
@@ -540,7 +541,8 @@ class StreamBehavior extends munit.FunSuite {
     Async.fromSync:
       val ended = of(1, 2).runToChannel
       assertEquals(List(ended.read(), ended.read()), List(Right(1), Right(2)))
-      assert(ended.read().isLeft)
+      val held2 = ended.read().isLeft
+      assert(held2)
       var closed = 0
       val failing = holding(Scope.bracket(1)(_ => closed += 1))
         .flatMap(n => Stream.withEmitter[Int] { emit => emit(n); throw new IllegalStateException("boom") })
@@ -550,8 +552,10 @@ class StreamBehavior extends munit.FunSuite {
         case Right(failed: Stream.Failed) => assertEquals(failed.cause.getMessage, "boom")
         case other                        => fail(s"read $other")
       assertEquals(closed, 1) // what the stream held was released before its failure was handed over
-      assert(failing.read().isLeft)
-      assert(failing.read().isLeft)
+      val held3 = failing.read().isLeft
+      assert(held3)
+      val held4 = failing.read().isLeft
+      assert(held4)
   }
 
   test("parEvalSink works on elements in parallel, emits nothing, and what its work uses is open until it is done") {
@@ -722,7 +726,8 @@ class StreamBehavior extends munit.FunSuite {
       val ch = of(1, 2).runToChannel
       assertEquals(ch.read(), Right(1))
       assertEquals(ch.read(), Right(2))
-      assert(ch.read().isLeft)
+      val held5 = ch.read().isLeft
+      assert(held5)
   }
 
   test("Text.decoding keeps a character cut across chunks until the rest of it has come") {

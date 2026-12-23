@@ -870,7 +870,8 @@ class Http2Suite extends IoSuite:
         val slow = Future(scala.util.Try(text(client, get("/slow"))))
         val hello = text(client, get("/hello"))
         assertEquals(hello, "hello")
-        assert(slow.await.isFailure)
+        val held1 = slow.await.isFailure
+        assert(held1)
         val again = text(client, get("/hello"))
         assertEquals(again, "hello")
         assertEquals(client.opened, 1)

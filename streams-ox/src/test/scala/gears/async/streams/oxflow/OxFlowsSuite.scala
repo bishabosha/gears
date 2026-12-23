@@ -109,7 +109,8 @@ class OxFlowsSuite extends munit.FunSuite:
       val running = gears.async.Future(list(slow.toStream))
       AsyncOperations.sleep(100.millis)
       running.cancel()
-      assert(running.awaitResult.isFailure)
+      val held1 = running.awaitResult.isFailure
+      assert(held1)
     assertEquals(finished.get, 1)
   }
 

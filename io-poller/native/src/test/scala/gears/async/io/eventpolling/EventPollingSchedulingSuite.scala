@@ -622,7 +622,8 @@ class EventPollingSchedulingSuite extends munit.FunSuite {
       val cancelled = Future(io.perform(sleeper))
       io.perform(io.ops.timer(50))
       cancelled.cancel()
-      assert(cancelled.awaitResult.isFailure)
+      val held1 = cancelled.awaitResult.isFailure
+      assert(held1)
       assertEquals(returned.get(), 2, "the cancel returned before the body had")
       io.perform(io.ops.timer(1)) // and the worker is as it was
     }

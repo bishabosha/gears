@@ -61,7 +61,8 @@ class BuffersBehavior extends munit.FunSuite {
       val waiter = Future(Scope { buffers.borrow(); () })
       sleep(50)
       waiter.cancel()
-      assert(waiter.awaitResult.isFailure)
+      val held1 = waiter.awaitResult.isFailure
+      assert(held1)
       release.complete(Success(()))
       holder.await
       assertEquals(Scope(buffers.borrow().capacity()), 16)
