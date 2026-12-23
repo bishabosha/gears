@@ -285,6 +285,131 @@ class Http2Suite extends IoSuite:
         serving.cancel()
   }
 
+  /** A connection to a server that says what `says` gives, and then nothing: what was written to it, and `wrote` done
+    * as each write has been taken, with how many there have been. It takes data once `room` is done, if it is anything.
+    */
+  private final class Scripted(wrote: Int => Unit = _ => (), says: () => Chunk[Byte] | Null = () => null)
+      extends gears.async.streams.net.Connection:
+    private var written = Array.emptyByteArray
+    private var writes = 0
+    private val never = Future.Promise[Unit]()
+    var room: Future[Unit] | Null = null
+    // How long it is given to take a write: now, and as each write was made.
+    var limit: FiniteDuration | Null = null
+    var limits = Seq.empty[FiniteDuration | Null]
+    def readOrNull()(using Async): Chunk[Byte] | Null =
+      val said = says()
+      if said == null then never.asFuture.await
+      said
+    def write(bytes: Chunk[Byte])(using Async): Unit =
+      if room != null && bytes.size > 9 && bytes(3) == 0 then room.nn.await
+      limits = limits :+ limit
+      written = written ++ bytes.toArray
+      writes += 1
+      wrote(writes)
+    def endOfOutput()(using Async): Unit = ()
+    def abandon(): Unit = ()
+    def reset(): Unit = ()
+    def localAddress: IpSocketAddress = IpSocketAddress(IpAddress.IPv4Loopback, 0)
+    def peerAddress: IpSocketAddress = IpSocketAddress(IpAddress.IPv4Loopback, 0)
+    def readWithin(limit: FiniteDuration | Null): Unit = ()
+    def readUntil(nanoTime: Long): Unit = ()
+    def writeWithin(limit: FiniteDuration | Null): Unit = this.limit = limit
+
+    /** The kinds of the frames that were sent of `stream`, after the preface. */
+    def sent(stream: Int): Seq[Int] =
+      val kinds = Seq.newBuilder[Int]
+      var at = Http2.Preface.length
+      while at + 9 <= written.length do
+        def byte(i: Int) = written(at + i) & 0xff
+        if ((byte(5) << 24) | (byte(6) << 16) | (byte(7) << 8) | byte(8)) == stream then kinds += byte(3)
+        at += 9 + ((byte(0) << 16) | (byte(1) << 8) | byte(2))
+      kinds.result()
+
+  test("a server is told of a request that is cancelled, as its head is written or as its response is waited for") {
+    Io.run(using backend):
+      // With and without a limit to how long a write may take, which decides how a write is cancelled.
+      for limit <- List(null, 10.seconds); asWritten <- List(true, false) do
+        var asking: Future[Int] | Null = null
+        // The first write is this end's settings, and the second the request's head.
+        val connection = new Scripted(count => if asWritten && count == 2 then asking.nn.cancel())
+        val http2 = new Http2(connection, client = true, Chunk.empty, 64 * 1024)
+        http2.sendingWithin(limit)
+        val go = Future.Promise[Unit]()
+        val request = Future:
+          go.asFuture.await
+          http2.exchange(HttpRequest("GET", "http", "localhost", "/", Nil, HttpBody.Empty)).status
+        asking = request
+        go.complete(scala.util.Success(()))
+        if !asWritten then
+          while connection.sent(1).isEmpty do summon[AsyncOperations].sleep(5)
+          summon[AsyncOperations].sleep(20)
+          request.cancel()
+        val outcome = request.awaitResult
+        val clue = s"write limit $limit, cancelled as the head was written: $asWritten"
+        assert(outcome.isFailure, clue)
+        assertEquals(connection.sent(1), Seq(1, 3), s"the head, and then a reset; $clue")
+        assertEquals(http2.active, 0, clue)
+        // Nothing interrupts the reset, and so the peer has a time to take it, and what it had again after.
+        assert(connection.limits.last != null, clue)
+        assertEquals(connection.limit, limit, clue)
+  }
+
+  test("a request that is cancelled does not wait for another's write, after which the server is told of it") {
+    Io.run(using backend):
+      val connection = new Scripted()
+      val http2 = new Http2(connection, client = true, Chunk.empty, 64 * 1024)
+      val room = Future.Promise[Unit]()
+      connection.room = room.asFuture
+      val first = Future:
+        http2.exchange(HttpRequest("GET", "http", "localhost", "/", Nil, HttpBody.Empty)).status
+      while connection.sent(1).isEmpty do summon[AsyncOperations].sleep(5)
+      val second = Future:
+        val body = HttpBody.text("what the server has no room for")
+        http2.exchange(HttpRequest("POST", "http", "localhost", "/", Nil, body)).status
+      while connection.sent(3).isEmpty do summon[AsyncOperations].sleep(5)
+      summon[AsyncOperations].sleep(20) // by when it writes the body
+      first.cancel()
+      val outcome = first.awaitResult
+      assert(outcome.isFailure)
+      assertEquals(connection.sent(1), Seq(1))
+      room.complete(scala.util.Success(()))
+      val until = System.nanoTime() + 5.seconds.toNanos
+      while connection.sent(1).size < 2 && System.nanoTime() < until do summon[AsyncOperations].sleep(5)
+      assertEquals(connection.sent(1), Seq(1, 3))
+      assertEquals(connection.sent(3).take(2), Seq(1, 0))
+      second.cancel()
+      val rest = second.awaitResult
+      assert(rest.isFailure)
+  }
+
+  test("a reader that is cancelled as it makes room for more of every stream has it made all the same") {
+    Io.run(using backend):
+      var asking: Future[Unit] | Null = null
+      var said = 0
+      val pieces = 128 // of 16 KB: 2 MB, which is what the server is told of at once
+      val connection = new Scripted(says = () =>
+        said += 1
+        if said == 1 then ByteChunk.wrap(frame(4, 0, 0, Array.emptyByteArray) ++ frame(1, 4, 1, Array(0x88.toByte)))
+        else if said <= pieces + 1 then
+          if said == pieces + 1 then asking.nn.cancel()
+          ByteChunk.wrap(frame(0, 0, 1, new Array[Byte](16 * 1024)))
+        else null)
+      val http2 = new Http2(connection, client = true, Chunk.empty, 64 * 1024)
+      val go = Future.Promise[Unit]()
+      val request = Future:
+        go.asFuture.await
+        val answer = http2.exchange(HttpRequest("GET", "http", "localhost", "/", Nil, HttpBody.Empty))
+        while answer.body.readOrNull() != null do ()
+      asking = request
+      go.complete(scala.util.Success(()))
+      val outcome = request.awaitResult
+      assert(outcome.isFailure)
+      assertEquals(said, pieces + 1)
+      // The first is of the window that every connection begins with.
+      assertEquals(connection.sent(0).count(_ == 8), 2)
+  }
+
   private def frame(kind: Int, flags: Int, stream: Int, payload: Array[Byte]): Array[Byte] =
     Array[Byte](
       0,

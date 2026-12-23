@@ -591,9 +591,10 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
     * be the end of them all.
     *
     * Where the peer is given a time to take what is sent (`sendingWithin`), the writer's cancellation does not
-    * interrupt the write, which that time bounds: the writer is cancelled once it returns. Where it is given none, a
-    * cancelled writer is not kept waiting on the peer: the write is interrupted, and if that cut a frame short the
-    * connection is given up, for all who wait on it, and reset.
+    * interrupt the write, which that time bounds: the writer is cancelled at what it next waits for, and so one that is
+    * cancelled here has written nothing, or has ended the connection. Where it is given none, a cancelled writer is not
+    * kept waiting on the peer: the write is interrupted, and if that cut a frame short the connection is given up, for
+    * all who wait on it, and reset.
     */
   private def put(made: => Chunk[Byte])(using Async^): Unit =
     val guard = writing.acquire()
@@ -609,7 +610,8 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
         connection.write(frames)
         whole = true
     catch
-      case e: CancellationException if !whole =>
+      case _: CancellationException if whole => ()
+      case e: CancellationException          =>
         fail(new IOException("A frame was cut short, its writer being cancelled", e))
         told()
         connection.reset()
@@ -619,7 +621,50 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
         fail(new IOException(s"The peer took nothing of what was written within $stallWithin", e))
         told()
         throw e
-    finally guard.release()
+    finally
+      guard.release()
+      settle()
+
+  // Whole frames that are to be written by whoever next has the turn to write, or has it now: under the lock.
+  private var owed = Chunk.empty[Byte]
+
+  /** Has `frames` written, whether or not the caller is cancelled, and without waiting for the turn to write: whoever
+    * has it writes them when it is done. What is said of a stream that is let go of, which is most often because
+    * whoever asked for it was cancelled.
+    */
+  private def owe(frames: Chunk[Byte])(using Async^): Unit =
+    synchronized { owed = owed ++ frames }
+    settle()
+
+  /** Writes what is owed, if nobody has the turn to write: whoever has it does this after. The peer has a time to take
+    * it in, whether or not it is given one for the rest, as nothing interrupts it. Fails with nothing.
+    */
+  private def settle()(using Async^): Unit =
+    var trying = true
+    while trying && synchronized(owed.nonEmpty && failure == null) do
+      writing.poll() match
+        case None        => trying = false
+        case Some(guard) =>
+          try
+            val frames = synchronized {
+              val frames = owed
+              owed = Chunk.empty
+              frames
+            }
+            val stall = stallWithin
+            if frames.nonEmpty then
+              uninterruptible:
+                if stall == null then connection.writeWithin(Notice)
+                try connection.write(frames)
+                finally if stall == null then connection.writeWithin(null)
+          catch
+            case _: CancellationException => () // once it was written
+            case e: IOException           => trying = false // of a connection that is gone
+            case e: TimeoutException      =>
+              fail(new IOException("The peer took nothing of what it was told of a stream's end", e))
+              told()
+              connection.reset()
+          finally guard.release()
 
   /** A frame: the nine bytes that say what it is, and then `payload` as it is. */
   private def framed(kind: Int, flags: Int, stream: Int, payload: Chunk[Byte]): Chunk[Byte] =
@@ -741,7 +786,18 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
   /** Says that `count` bytes were taken, of `flow` and of the connection: the peer is told it has room again once it is
     * worth telling.
     */
-  private def credit(flow: Flow | Null, count: Int)(using Async^): Unit =
+  private def credit(flow: Flow, count: Int)(using Async^): Unit =
+    val (ofStream, ofAll) = credited(flow, count)
+    if ofStream.nonEmpty || ofAll.nonEmpty then
+      try put(ofAll ++ ofStream)
+      catch
+        // Every stream's room, which is not lost with this one.
+        case e: CancellationException =>
+          owe(ofAll)
+          throw e
+
+  /** The frames that say so, of the stream and of the connection, where it is worth telling: they are to be written. */
+  private def credited(flow: Flow | Null, count: Int): (Chunk[Byte], Chunk[Byte]) =
     val (ofStream, ofAll) = synchronized {
       consumed += count
       val ofAll = if consumed >= ConnectionWindow / 2 then consumed else 0
@@ -758,9 +814,9 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
             give
       (ofStream, ofAll)
     }
-    if ofStream > 0 || ofAll > 0 then
-      val all = if ofAll > 0 then framed(WindowUpdate, 0, 0, Binary.encodeInt(ofAll)) else Chunk.empty
-      put(if ofStream > 0 then all ++ framed(WindowUpdate, 0, flow.nn.id, Binary.encodeInt(ofStream)) else all)
+    def update(stream: Int, more: Int): Chunk[Byte] =
+      if more > 0 then framed(WindowUpdate, 0, stream, Binary.encodeInt(more)) else Chunk.empty
+    (if flow == null then Chunk.empty else update(flow.id, ofStream), update(0, ofAll))
 
   /** What the peer sends of a stream, as it comes. */
   private final class Body(flow: Flow, tunnel: Boolean = false) extends ReceivedBody:
@@ -848,10 +904,9 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
         // Told unless both ends have sent all they will: a stream one end has not ended is cut, and is said to be.
         ((flow.dropped || !(flow.ended && flow.sent)) && flow.reset == null && failure == null, left)
     }
-    try
-      if tell then write(ResetStream, 0, flow.id, Binary.encodeInt(code))
-      if left > 0 then credit(null, left)
-    catch case _: IOException => () // of a connection that is gone
+    val reset = if tell then framed(ResetStream, 0, flow.id, Binary.encodeInt(code)) else Chunk.empty
+    val room = if left > 0 then credited(null, left)._2 else Chunk.empty
+    owe(reset ++ room)
     told()
 
   private def start()(using Async^): Unit =
@@ -1206,6 +1261,9 @@ private[http] object Http2:
   /** How much of one stream is taken before its reader has taken any of it, and of all of a connection's together. */
   private inline val Window = 1024 * 1024
   private inline val ConnectionWindow = 4 * 1024 * 1024
+
+  /** How long a peer is given to take what it is told of a stream's end, where it is given no time for the rest. */
+  private val Notice = 2.seconds
 
   /** How many streams a server serves at once, of one connection. */
   private inline val Streams = 100
