@@ -6,7 +6,10 @@ import gears.async.streams.BufferBytes
 import gears.async.streams.Buffers
 import gears.async.streams.ByteChunk
 import gears.async.streams.Chunk
+import gears.async.streams.Ending
+import gears.async.streams.Opening
 import gears.async.streams.Scope
+import gears.async.streams.Scoped
 import gears.async.streams.net.Connection
 
 import java.io.IOException
@@ -165,7 +168,9 @@ private final class NodeSecured(
     client: Boolean,
     verifying: Boolean,
     start: js.Dynamic => js.Dynamic
-) extends SecureConnection:
+)(using Opening)
+    extends Scoped
+    with SecureConnection:
   private val receiving = Semaphore(1) // what is read from underneath is pushed in the order it came
   private val writing = Semaphore(1) // a chunk goes out whole, after the one before
   private val sending = Semaphore(1) // what Node has for the peer is sent in the order it was written
@@ -406,7 +411,7 @@ private final class NodeSecured(
     finally turn.release()
 
   /** Ends the output, if that was not done, without waiting for the peer, and gives Node's socket back. */
-  def release()(using Async): Unit =
+  def release()(using Ending[this.type], Async): Unit =
     if !released then
       try
         // Its notice only: the connection underneath is its opener's to end.
@@ -478,7 +483,7 @@ private object NodeSecured:
       start: js.Dynamic => js.Dynamic
   )(using Scope, Async): SecureConnection =
     Scope.extend:
-      val secured = Scope.bracket(new NodeSecured(under, client, verifying, start))(_.release())
+      val secured = Scoped.borrowing(under)(new NodeSecured(under, client, verifying, start))
       secured.handshake()
       secured
 
