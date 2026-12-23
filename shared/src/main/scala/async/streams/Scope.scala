@@ -39,6 +39,9 @@ sealed abstract class Scope private[streams] ():
   type MadeOf[A, X^] = Scope.Making[A, C, {this}, X]
   type ReleaseOf[A, X^] = Scope.Releasing[A^{this, X}, C, {this}]
 
+  /** What makes an `A` that is opened in this scope, with the `Opening` that takes: see `Scoped.open`. */
+  type Opens[A] = (o: Opening^) ?=> MadeOf[A, {o}]
+
   /** Something to do when this scope ends, that opens nothing: it may use what was opened in the scope, and `C`. */
   type Deferred = Scope.Deferring[C, {this}]
 
@@ -69,11 +72,18 @@ sealed abstract class Scope private[streams] ():
     add(() => (releasing: Async^) ?=> closing(using releasing)(made))
     made
 
-  /** Has `made` released when this is, by the one token that releases it. In a scope that has ended it is released at
-    * once, there being nothing else to do it, and the failure thrown.
+  /** Has what `make` makes released when this is, by the one token that releases it. In a scope that has ended it is
+    * released at once, there being nothing else to do it, and the failure thrown.
     */
-  private[streams] def scoped[A <: Scoped](made: Made[A])(using Async^): A^{this} =
-    val it: A = unsafeAssumePure(made) // unchecked: owned by this scope
+  private[streams] def scoped[A <: Scoped](make: Opens[A])(using Async^): A^{this} =
+    val opening = new Opening()
+    val it: A =
+      try unsafeAssumePure(make(using opening)) // unchecked: owned by this scope, and `opening` is soon over
+      catch
+        case e: Throwable =>
+          opening.ends(null)
+          throw e
+    if !opening.ends(it) then throw IllegalStateException("Scoped.open was given what it did not make")
     try add(() => (releasing: Async^) ?=> it.release()(using new Ending[it.type](), releasing))
     catch
       case ended: IllegalStateException =>
