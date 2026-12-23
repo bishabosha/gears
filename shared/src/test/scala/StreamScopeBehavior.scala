@@ -1,6 +1,8 @@
 import gears.async.Async
 import gears.async.default.given
+import gears.async.streams.Ending
 import gears.async.streams.Scope
+import gears.async.streams.Scoped
 import gears.async.streams.Stream
 
 class StreamScopeBehavior extends munit.FunSuite {
@@ -48,26 +50,28 @@ class StreamScopeBehavior extends munit.FunSuite {
       assertEquals(log2.entries, Vector("open a", "close a"))
   }
 
-  private class Own(log: Log, name: String) extends Scope.Owned:
+  private class Own(log: Log, name: String)(using Scope) extends Scoped:
     log.entries :+= s"open $name"
-    def close()(using Async): Unit = log.entries :+= s"close $name"
+    def release()(using Ending[this.type], Async): Unit = log.entries :+= s"close $name"
 
-  test("what a scope is given is closed when it ends, in its turn, and at once where the scope has ended") {
+  test(
+    "what is made to live as long as a scope is released when it ends, in its turn, and at once where the scope has ended"
+  ) {
     Async.fromSync:
       val log = Log()
       var kept: Scope | Null = null
       Scope: s ?=>
         kept = s
         log.open("a")
-        Scope.own(Own(log, "b"))
+        Scoped.open(Own(log, "b"))
         log.open("c")
-        Scope.extend(Scope.own(Own(log, "d")))
+        Scope.extend(Scoped.open(Own(log, "d")))
         log.entries :+= "use"
       assertEquals(
         log.entries,
         Vector("open a", "open b", "open c", "open d", "use", "close d", "close c", "close b", "close a")
       )
-      intercept[IllegalStateException](Scope.own(using kept.nn)(Own(log, "late")))
+      intercept[IllegalStateException](Scoped.open(using kept.nn)(Own(log, "late")(using kept.nn)))
       assertEquals(log.entries.drop(9), Vector("open late", "close late"))
   }
 
