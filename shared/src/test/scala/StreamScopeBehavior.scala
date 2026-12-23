@@ -1,6 +1,5 @@
 import gears.async.Async
 import gears.async.default.given
-import gears.async.streams.Ending
 import gears.async.streams.Opening
 import gears.async.streams.Scope
 import gears.async.streams.Scoped
@@ -53,7 +52,7 @@ class StreamScopeBehavior extends munit.FunSuite {
 
   private class Own(log: Log, name: String)(using Opening) extends Scoped:
     log.entries :+= s"open $name"
-    def release()(using Ending[this.type], Async): Unit = log.entries :+= s"close $name"
+    def release()(using Ending, Async): Unit = log.entries :+= s"close $name"
 
   test(
     "what is made to live as long as a scope is released when it ends, in its turn, and at once where the scope has ended"

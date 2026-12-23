@@ -87,10 +87,10 @@ sealed abstract class Scope private[streams] ():
           opening.ends(null)
           throw e
     if !opening.ends(it) then throw IllegalStateException("Scoped.open was given what it did not make")
-    try add(() => (releasing: Async^) ?=> it.release()(using new Ending[it.type](), releasing))
+    try add(() => (releasing: Async^) ?=> it.release()(using new it.Ending(), releasing))
     catch
       case ended: IllegalStateException =>
-        try uninterruptible(it.release()(using new Ending[it.type]()))
+        try uninterruptible(it.release()(using new it.Ending()))
         catch case NonFatal(e) => ended.addSuppressed(e)
         throw ended
     it
