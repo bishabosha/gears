@@ -226,3 +226,55 @@ jobs:
     - name: Test the platforms against each other
       if: runner.os == 'macOS'
       run: env OPENSSL_ROOT="$(brew --prefix openssl@${{ matrix.openssl }})" sbt 'tlsInteropJVM/testFull'
+
+  # HTTP (`http`) and what adapts it to tapir's server and sttp's client, on the JVM, with tapir's own suite for its
+  # servers, and on Node.js. The programs made with it are compiled, and the board's own suite is run.
+  test-http:
+    strategy:
+      fail-fast: false
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+        fetch-depth: 0
+    - uses: coursier/cache-action@v6
+    - uses: actions/setup-java@v3
+      with:
+        distribution: temurin
+        java-version: 21
+    - uses: actions/setup-node@v4
+      with:
+          node-version: '26'
+    - uses: sbt/setup-sbt@v1
+    - name: Test on the JVM
+      run: sbt 'httpJVM/testFull; httpTapirJVM/testFull; httpSttpJVM/testFull; httpTapirServerTests/testFull; httpDemoJVM/compile; httpBenchJVM/compile; httpTapirDemoJVM/compile; httpBoardJVM/testFull'
+    - name: Test on Node.js
+      run: sbt 'httpJS/testFull; httpTapirJS/testFull; httpSttpJS/testFull; httpDemoJS/compile; httpBenchJS/compile; httpTapirDemoJS/compile; httpBoardJS/testFull'
+
+  # The same on Scala Native, over epoll on Linux and kqueue on macOS, and the system's zlib.
+  test-http-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+        fetch-depth: 0
+    - uses: coursier/cache-action@v6
+    - uses: actions/setup-java@v3
+      with:
+        distribution: temurin
+        java-version: 21
+    - uses: sbt/setup-sbt@v1
+    - name: Install scala-native dependencies, OpenSSL and zlib
+      if: runner.os == 'Linux'
+      run: sudo apt-get install clang libstdc++-12-dev libssl-dev zlib1g-dev
+    - name: Install OpenSSL
+      if: runner.os == 'macOS'
+      run: brew install openssl@3
+    - name: Test
+      run: sbt 'httpNative/testFull; httpTapirNative/testFull; httpSttpNative/testFull; httpDemoNative/compile; httpBenchNative/compile; httpTapirDemoNative/compile; httpBoardNative/testFull'
