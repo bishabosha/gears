@@ -5,10 +5,11 @@ import gears.async.Semaphore
 import gears.async.streams.ByteChunk
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
+import gears.async.streams.Opening
 import gears.async.streams.Scope
+import gears.async.streams.Scoped
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
-import gears.async.uninterruptible
 
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -61,7 +62,8 @@ final class WebSocket private[http] (
     val protocol: Option[String],
     maxMessage: Int,
     deflate: WebSocket.Deflate | Null = null
-):
+)(using Opening^)
+    extends Scoped:
   import WebSocket.*
 
   // What has come of the connection and is not yet a whole frame: the reader's.
@@ -94,10 +96,15 @@ final class WebSocket private[http] (
       body
     finally guard.release()
 
-  /** Frees what compressing holds, once no message is being compressed or read with it, and none is after. The socket's
-    * end, on either side.
+  /** Closes the socket, if it was not, and frees what compressing holds, once no message is being compressed or read
+    * with it, and none is after. The socket's end, on either side.
     */
-  private[http] def release()(using Async^): Unit = uninterruptible:
+  def release()(using Ending^, Async^): Unit =
+    try close()
+    catch case _: IOException => () // a peer that has gone is not told
+    finally free()
+
+  private def free()(using Ending^, Async^): Unit =
     released = true
     val sent = deflating.acquire()
     try
@@ -631,12 +638,16 @@ object WebSocket:
         101,
         headers,
         HttpBody.Upgrade { (connection, async) =>
-          val socket = new WebSocket(connection, client = false, protocol, maxMessage, deflate)
-          try serve(using async)(socket)
-          finally
-            try socket.close()(using async)
-            catch case _: IOException => ()
-            finally socket.release()(using async)
+          def served()(using Async^): Unit = Scope:
+            val socket =
+              Scoped.borrowing(connection)(new WebSocket(connection, client = false, protocol, maxMessage, deflate))
+            try serve(socket)
+            finally
+              // Here, and not left to the scope, whose releases are not cut short: a server that is stopped does not
+              // wait for a client that reads nothing.
+              try socket.close()
+              catch case _: IOException => ()
+          served()(using async)
         }
       )
 
@@ -687,11 +698,7 @@ object WebSocket:
     if protocol.exists(p => !protocols.contains(p)) then
       throw new HttpException(s"A web socket of a protocol that was not asked for: `${protocol.get}`", 502)
     val deflate = answered(head, compress)
-    Scope.borrowing(upgraded)(new WebSocket(connection, client = true, protocol, maxMessage, deflate)) { socket =>
-      try socket.close()
-      catch case _: IOException => ()
-      finally socket.release()
-    }
+    Scoped.borrowing(upgraded)(new WebSocket(connection, client = true, protocol, maxMessage, deflate))
 
   /** SHA-1 of `bytes`, which the opening of a web socket is checked with. It is here because not every platform has the
     * JDK's, and is for nothing that has to be kept secret.

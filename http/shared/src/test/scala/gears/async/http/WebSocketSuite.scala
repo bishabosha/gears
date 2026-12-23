@@ -7,6 +7,8 @@ import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
 import gears.async.streams.ByteChunk
 import gears.async.streams.Scope
+import gears.async.streams.Scoped
+import gears.async.streams.net.Connection
 import gears.async.streams.net.tcp
 import gears.async.tls.Tls
 import gears.async.tls.TlsFixtures
@@ -23,6 +25,19 @@ class WebSocketSuite extends IoSuite:
   private def hex(text: String): Array[Byte] =
     text.filterNot(_ == ' ').grouped(2).map(Integer.parseInt(_, 16).toByte).toArray
 
+  /** A socket over `connection`, for as long as the scope. */
+  private def opened(
+      connection: Connection,
+      client: Boolean,
+      protocol: Option[String],
+      maxMessage: Int,
+      deflate: WebSocket.Deflate | Null = null
+  )(using Scope, Async): WebSocket =
+    Scoped.borrowing(connection)(new WebSocket(connection, client, protocol, maxMessage, deflate))
+
+  private def inScope(body: (Io[backend.Interface], Async.Spawn, Scope) ?=> Unit): Unit =
+    Io.run(using backend)(Scope(body))
+
   private def shown(bytes: Array[Byte]): String = bytes.map(b => f"${b & 0xff}%02x").mkString
 
   test("the answer to a client's key is the one the protocol gives, and SHA-1 is SHA-1") {
@@ -34,9 +49,9 @@ class WebSocketSuite extends IoSuite:
   }
 
   test("frames are read as the protocol writes them: masked, in pieces, with a ping between, and the close") {
-    Io.run(using backend):
+    inScope:
       val (ours, theirs) = pair()
-      val socket = new WebSocket(ours, client = false, None, 1 << 20)
+      val socket = opened(ours, client = false, None, 1 << 20)
       def arrives(frames: String): Unit = theirs.write(ByteChunk.wrap(hex(frames)))
       def written(): String = shown(theirs.readOrNull().nn.toArray)
       // The protocol's own examples: "Hello", masked, whole; then in two pieces, with a ping between them.
@@ -73,20 +88,20 @@ class WebSocketSuite extends IoSuite:
   }
 
   test("the frames of a socket are a stream of them as they came, and its messages are made of that stream") {
-    Io.run(using backend):
+    inScope:
       // A message in two pieces with a ping between them, a whole one, cut anywhere, and then the connection's end.
       val sent = hex("01 83 00000000 48656c") ++ hex("89 81 00000000 21") ++ hex("80 82 00000000 6c6f") ++
         hex("82 81 00000000 07")
       locally:
         val (ours, theirs) = pair()
-        val socket = new WebSocket(ours, client = false, None, 1 << 20)
+        val socket = opened(ours, client = false, None, 1 << 20)
         sent.grouped(5).foreach(piece => theirs.write(ByteChunk.wrap(piece)))
         theirs.endOfOutput()
         val frames = socket.frames.map(frame => (frame.last, frame.kind, shown(frame.payload))).runToList
         assertEquals(frames, List((false, 1, "48656c"), (true, 9, "21"), (true, 0, "6c6f"), (true, 2, "07")))
       locally:
         val (ours, theirs) = pair()
-        val socket = new WebSocket(ours, client = false, None, 1 << 20)
+        val socket = opened(ours, client = false, None, 1 << 20)
         sent.grouped(3).foreach(piece => theirs.write(ByteChunk.wrap(piece)))
         theirs.write(ByteChunk.wrap(hex("88 82 00000000 03e8")))
         val messages = socket.messages.runToList
@@ -100,7 +115,7 @@ class WebSocketSuite extends IoSuite:
       locally:
         // A connection that ends with no close fails the stream of messages.
         val (ours, theirs) = pair()
-        val socket = new WebSocket(ours, client = false, None, 1 << 20)
+        val socket = opened(ours, client = false, None, 1 << 20)
         theirs.write(ByteChunk.wrap(hex("82 81 00000000 07")))
         theirs.endOfOutput()
         val failure = intercept[WebSocketException](socket.messages.runToList)
@@ -108,7 +123,7 @@ class WebSocketSuite extends IoSuite:
   }
 
   test("a frame whose writer is cancelled half way is the last: what is sent after it fails, and is not written") {
-    Io.run(using backend):
+    inScope:
       val (ours, theirs) = pair()
       val reached = Future.Promise[Unit]()
       // Half of the first frame is written, and the rest waits for ever.
@@ -131,7 +146,7 @@ class WebSocketSuite extends IoSuite:
         def readWithin(limit: FiniteDuration | Null): Unit = ()
         def readUntil(nanoTime: Long): Unit = ()
         def writeWithin(limit: FiniteDuration | Null): Unit = ()
-      val socket = new WebSocket(halved, client = false, None, 1 << 20)
+      val socket = opened(halved, client = false, None, 1 << 20)
       val sending = Future(socket.sendText("a message that is cut in two"))
       reached.asFuture.await
       sending.cancel()
@@ -149,43 +164,44 @@ class WebSocketSuite extends IoSuite:
     import gears.async.default.given
     Async.fromSync:
       for round <- 1 to 300 do
-        val (ours, theirs) = pair()
-        val socket = new WebSocket(ours, client = false, None, 1 << 20)
-        val begun = Future.Promise[Unit]()
-        val sending = List.fill(4)(Future {
-          val failed = scala.util.Try:
-            while true do
-              socket.sendBinary(Array[Byte](7))
-              begun.complete(scala.util.Success(()))
-              gears.async.AsyncOperations.`yield`() // where there is one thread, to what closes it
-          failed.failed.get
-        })
-        begun.asFuture.await
-        socket.close()
-        for sender <- sending do
-          val failure = sender.await
-          assert(failure.isInstanceOf[WebSocketException], s"what a send after the close came to: $failure")
-        ours.endOfOutput()
-        val sent = shown(theirs.reads.runToList.flatMap(_.toArray).toArray)
-        assert(sent.endsWith("880203e8"), s"round $round: ${sent.drop(sent.indexOf("880203e8"))}")
+        Scope:
+          val (ours, theirs) = pair()
+          val socket = opened(ours, client = false, None, 1 << 20)
+          val begun = Future.Promise[Unit]()
+          val sending = List.fill(4)(Future {
+            val failed = scala.util.Try:
+              while true do
+                socket.sendBinary(Array[Byte](7))
+                begun.complete(scala.util.Success(()))
+                gears.async.AsyncOperations.`yield`() // where there is one thread, to what closes it
+            failed.failed.get
+          })
+          begun.asFuture.await
+          socket.close()
+          for sender <- sending do
+            val failure = sender.await
+            assert(failure.isInstanceOf[WebSocketException], s"what a send after the close came to: $failure")
+          ours.endOfOutput()
+          val sent = shown(theirs.reads.runToList.flatMap(_.toArray).toArray)
+          assert(sent.endsWith("880203e8"), s"round $round: ${sent.drop(sent.indexOf("880203e8"))}")
   }
 
   test("a socket that was released compresses nothing and reads nothing compressed") {
     Io.run(using backend):
       for keeps <- List(true, false) do
         val (ours, theirs) = pair()
-        val socket = new WebSocket(ours, client = true, None, 1 << 20, deflating(keeps, keeps))
-        theirs.write(ByteChunk.wrap(hex("c1 07 f248cdc9c90700")))
-        val before = socket.receive()
-        assertEquals(before, Text("Hello"))
-        socket.sendText("said again and again, " * 20)
-        socket.release()
+        val socket = Scope:
+          val socket = opened(ours, client = true, None, 1 << 20, deflating(keeps, keeps))
+          theirs.write(ByteChunk.wrap(hex("c1 07 f248cdc9c90700")))
+          val before = socket.receive()
+          assertEquals(before, Text("Hello"))
+          socket.sendText("said again and again, " * 20)
+          socket // kept past its scope, as code whose captures are not checked can
         val sent = scala.util.Try(socket.sendText("said again and again, " * 20))
         assert(sent.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"sent after ($keeps): $sent")
         theirs.write(ByteChunk.wrap(hex("c1 07 f248cdc9c90700")))
         val read = scala.util.Try(socket.receive())
         assert(read.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"read after ($keeps): $read")
-        socket.release() // as often as it is asked
   }
 
   test("a socket is released once what is being compressed has been, and not under it") {
@@ -194,26 +210,27 @@ class WebSocketSuite extends IoSuite:
       // Over the largest window, and over a smaller one where the platform writes over one.
       for bits <- if Zlib.windows then List(15, 9) else List(15); _ <- 1 to 50 do
         val (ours, _) = pair()
-        val socket = new WebSocket(ours, client = false, None, 1 << 20, new WebSocket.Deflate(true, true, "", bits))
-        val begun = Future.Promise[Unit]()
-        val said = "said again and again, " * 2000
-        val sending = Future:
-          val failed = scala.util.Try:
-            while true do
-              socket.sendText(said)
-              begun.complete(scala.util.Success(()))
-              gears.async.AsyncOperations.`yield`()
-          failed.failed.get
-        begun.asFuture.await
-        socket.release()
+        val sending = Scope:
+          val socket = opened(ours, client = false, None, 1 << 20, new WebSocket.Deflate(true, true, "", bits))
+          val begun = Future.Promise[Unit]()
+          val said = "said again and again, " * 2000
+          val sending = Future:
+            val failed = scala.util.Try:
+              while true do
+                socket.sendText(said)
+                begun.complete(scala.util.Success(()))
+                gears.async.AsyncOperations.`yield`()
+            failed.failed.get
+          begun.asFuture.await
+          sending
         val failure = sending.await
         assert(failure.isInstanceOf[java.io.IOException], s"what a send after the release came to: $failure")
   }
 
   test("pings and pongs are given to whoever asks to see them, between messages and within one, answered or not") {
-    Io.run(using backend):
+    inScope:
       val (ours, theirs) = pair()
-      val socket = new WebSocket(ours, client = false, None, 1 << 20)
+      val socket = opened(ours, client = false, None, 1 << 20)
       def arrives(frames: String): Unit = theirs.write(ByteChunk.wrap(hex(frames)))
       def written(): String = shown(theirs.readOrNull().nn.toArray)
       def payload(control: WebSocketMessage | WebSocketControl | Null): String = control match
@@ -243,10 +260,10 @@ class WebSocketSuite extends IoSuite:
   }
 
   test("what is not the protocol ends the socket, with the code that says why") {
-    Io.run(using backend):
+    inScope:
       def refused(frames: String, client: Boolean = false): (Int, String) =
         val (ours, theirs) = pair()
-        val socket = new WebSocket(ours, client, None, 1000)
+        val socket = opened(ours, client, None, 1000)
         theirs.write(ByteChunk.wrap(hex(frames)))
         theirs.endOfOutput()
         val code =
@@ -284,9 +301,9 @@ class WebSocketSuite extends IoSuite:
     new WebSocket.Deflate(keepsSending, keepsReceiving, "permessage-deflate")
 
   test("compressed messages are read as the protocol writes them: whole, in pieces, and over one window or anew") {
-    Io.run(using backend):
+    inScope:
       val (ours, theirs) = pair()
-      val socket = new WebSocket(ours, client = true, None, 1 << 20, deflating())
+      val socket = opened(ours, client = true, None, 1 << 20, deflating())
       def arrives(frames: String): Unit = theirs.write(ByteChunk.wrap(hex(frames)))
       // The protocol's own examples (RFC 7692, 7.2.3): "Hello", then "Hello" again as the window has it.
       arrives("c1 07 f248cdc9c90700")
@@ -307,7 +324,7 @@ class WebSocketSuite extends IoSuite:
       assertEquals(socket.receive(), Text("Hello"))
       // A window that is not kept: each message is read without the one before.
       val (alone, other) = pair()
-      val anew = new WebSocket(alone, client = true, None, 1 << 20, deflating(keepsReceiving = false))
+      val anew = opened(alone, client = true, None, 1 << 20, deflating(keepsReceiving = false))
       other.write(ByteChunk.wrap(hex("c1 07 f248cdc9c90700")))
       assertEquals(anew.receive(), Text("Hello"))
       other.write(ByteChunk.wrap(hex("c1 07 f248cdc9c90700")))
@@ -315,11 +332,11 @@ class WebSocketSuite extends IoSuite:
   }
 
   test("messages are sent compressed where that was agreed, each end reading what the other sent") {
-    Io.run(using backend):
+    inScope:
       for (keeps, client) <- List((true, false), (false, false), (true, true), (false, true)) do
         val (near, far) = pair()
-        val sender = new WebSocket(near, client, None, 1 << 22, deflating(keepsSending = keeps))
-        val reader = new WebSocket(far, !client, None, 1 << 22, deflating(keepsReceiving = keeps))
+        val sender = opened(near, client, None, 1 << 22, deflating(keepsSending = keeps))
+        val reader = opened(far, !client, None, 1 << 22, deflating(keepsReceiving = keeps))
         val text = "a web socket's message, said more than once. " * 40
         val bytes = Array.tabulate[Byte](300_000)(i => (i * 31 % 251).toByte)
         val sending = Future:
@@ -340,8 +357,8 @@ class WebSocketSuite extends IoSuite:
       // Over a smaller window, where the platform writes over one: read by an end whose own is the largest.
       for bits <- (if Zlib.windows then List(9, 10, 12) else Nil); client <- List(false, true) do
         val (near, far) = pair()
-        val sender = new WebSocket(near, client, None, 1 << 22, new WebSocket.Deflate(true, true, "", bits))
-        val reader = new WebSocket(far, !client, None, 1 << 22, deflating())
+        val sender = opened(near, client, None, 1 << 22, new WebSocket.Deflate(true, true, "", bits))
+        val reader = opened(far, !client, None, 1 << 22, deflating())
         // Longer than the window, and repeating from further back than it reaches.
         val noise = new scala.util.Random(bits)
         val text = Seq.fill(3)(Seq.fill(3000)(noise.alphanumeric.head).mkString).mkString * 3
@@ -353,7 +370,7 @@ class WebSocketSuite extends IoSuite:
         sending.await
       // What is written: marked and shorter than it was, the second shorter still, and a short one as it is.
       val (ours, theirs) = pair()
-      val socket = new WebSocket(ours, client = false, None, 1 << 20, deflating())
+      val socket = opened(ours, client = false, None, 1 << 20, deflating())
       val said = "said again and again, " * 20
       socket.sendText(said)
       val first = theirs.readOrNull().nn.toArray
@@ -366,10 +383,10 @@ class WebSocketSuite extends IoSuite:
   }
 
   test("what is compressed and is not what it says, or comes to too much, ends the socket") {
-    Io.run(using backend):
+    inScope:
       def refused(frames: Array[Byte], most: Int = 1 << 20, agreed: Boolean = true): Int =
         val (ours, theirs) = pair()
-        val socket = new WebSocket(ours, client = true, None, most, if agreed then deflating() else null)
+        val socket = opened(ours, client = true, None, most, if agreed then deflating() else null)
         theirs.write(ByteChunk.wrap(frames))
         intercept[WebSocketException](socket.receive()).code
       assertEquals(refused(hex("c1 07 f248cdc9c90700"), agreed = false), 1002, "marked, and nothing was agreed")
@@ -378,9 +395,9 @@ class WebSocketSuite extends IoSuite:
       assertEquals(refused(hex("c1 05 ffffffffff")), 1007, "not deflate")
       // A megabyte of zeros is a kilobyte compressed: it is told by what it comes to, and not made first.
       val (near, far) = pair()
-      val sender = new WebSocket(near, client = false, None, 1 << 22, deflating())
+      val sender = opened(near, client = false, None, 1 << 22, deflating())
       val sending = Future(sender.sendBinary(new Array[Byte](1 << 20)))
-      val reader = new WebSocket(far, client = true, None, 64 * 1024, deflating())
+      val reader = opened(far, client = true, None, 64 * 1024, deflating())
       assertEquals(intercept[WebSocketException](reader.receive()).code, 1009)
       sending.awaitResult
   }
@@ -679,7 +696,7 @@ class WebSocketSuite extends IoSuite:
           assert(later, "a read with nothing to read came back, before the time it had until")
           // The stream is as it was, and so is the connection.
           stream.readUntil(Long.MaxValue)
-          val socket = new WebSocket(stream, client = true, None, 1 << 20)
+          val socket = opened(stream, client = true, None, 1 << 20)
           socket.sendText("still here")
           val echoed = socket.receive()
           assertEquals(echoed, Text("still here"))
