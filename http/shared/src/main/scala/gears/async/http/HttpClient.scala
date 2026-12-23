@@ -221,7 +221,7 @@ final class HttpClient private (
         body
       case Some(_) =>
         told(HttpResponse(status, headers.filterNot(_.name.equalsIgnoreCase("Content-Encoding")), ()))
-        ReceivedBody(Scope.borrowing(this)(ContentEncoding.decode(body))(_.close()), body)
+        ReceivedBody(ContentEncoding.decode(body), body)
 
 object HttpClient:
 

@@ -5,9 +5,10 @@ import gears.async.Semaphore
 import gears.async.streams.ByteChunk
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
+import gears.async.streams.Opening
 import gears.async.streams.Scope
+import gears.async.streams.Scoped
 import gears.async.streams.Stream
-import gears.async.uninterruptible
 
 import java.io.IOException
 import scala.util.Try
@@ -64,22 +65,22 @@ object ContentEncoding:
     finally writer.close()
 
   /** What a source of compressed bytes is of, read as it is read. It holds memory of the platform's until it has been
-    * read to its end, or is closed. Once closed, a read fails, unless it had been read to its end: what is left of it
-    * is not taken for nothing.
+    * read to its end, or the scope it was opened in ends. After that a read fails, unless it had been read to its end:
+    * what is left of it is not taken for nothing.
     */
-  final class Decoded private[ContentEncoding] (source: ByteSource^) extends ByteSource:
+  final class Decoded private[ContentEncoding] (source: ByteSource^)(using Opening^) extends Scoped with ByteSource:
     private val reader = new Compressed.Reader
     private var ended = false
-    // Held for the length of a call of the reader's, and not while the source is waited for: so what closes this waits
+    // Held for the length of a call of the reader's, and not while the source is waited for: so what releases this waits
     // for no more than that.
     private val reading = Semaphore(1)
-    @volatile private var closed = false
+    @volatile private var released = false
 
-    /** Does `body`, which uses the reader, unless this has been closed. */
+    /** Does `body`, which uses the reader, unless this has been released. */
     private inline def decoding[A](inline body: A)(using Async^): A =
       val guard = reading.acquire()
       try
-        if closed then throw new IOException("The body has been closed, and was not read to its end")
+        if released then throw new IOException("The body is read after its scope has ended, and before its own end")
         body
       finally guard.release()
 
@@ -97,16 +98,18 @@ object ContentEncoding:
       out
 
     /** Frees what it holds, wherever it was read to, once nothing is being read with it. */
-    def close()(using Async^): Unit = uninterruptible:
-      closed = true
+    def release()(using Ending^, Async^): Unit =
+      released = true
       val guard = reading.acquire()
       try reader.close()
       finally guard.release()
 
   /** What `source` is of, which is compressed as `gzip` or `deflate`: it is told which by how the bytes begin. Bytes
-    * that are not what they should be, or are cut short, fail the read that finds it, with an `IOException`.
+    * that are not what they should be, or are cut short, fail the read that finds it, with an `IOException`. It is read
+    * for as long as the scope.
     */
-  def decode(source: ByteSource^): Decoded^{source} = new Decoded(source)
+  def decode(source: ByteSource^)(using s: Scope^, a: Async^): Decoded^{s, source} =
+    Scoped.borrowing(source)(new Decoded(source))
 
   /** The coding to answer with, of those here, that a request's `Accept-Encoding` likes best, `gzip` where it likes
     * them alike: none where it names none of them, or has no such header.
@@ -166,7 +169,7 @@ object ContentEncoding:
               val scope: Scope^{request} = request.scope
               Incoming(
                 request.head.copy(headers = request.headers.filterNot(_.name.equalsIgnoreCase("Content-Encoding"))),
-                ReceivedBody(Scope.borrowing(using scope)(request)(decode(request.body))(_.close()), request.body),
+                ReceivedBody(decode(request.body)(using scope), request.body),
                 request.connection
               )(using scope)
           val answer = handler(asked)
