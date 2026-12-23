@@ -39,6 +39,9 @@ class ContentEncodingSuite extends IoSuite:
   // Varied enough not to vanish, and repeated enough to shrink.
   private val text = (1 to 4000).map(i => s"line $i of a body, ${i * 7919 % 1000}\n").mkString.getBytes("UTF-8")
 
+  // More than is read at once, compressed too.
+  private lazy val large = { val bytes = new Array[Byte](1 << 20); new scala.util.Random(7).nextBytes(bytes); bytes }
+
   test("what is compressed is read back as it was, in each way, wherever the bytes are cut") {
     Io.run(using backend):
       for coding <- List(ContentEncoding.Gzip, ContentEncoding.Deflate) do
@@ -99,6 +102,45 @@ class ContentEncodingSuite extends IoSuite:
       assertEquals(other, "failed", "not compressed")
   }
 
+  test("what is closed before its end has been read fails a read, and does not seem to have ended") {
+    Io.run(using backend):
+      val whole = ContentEncoding.encode(ContentEncoding.Gzip, text)
+      val half = ContentEncoding.decode(source(whole.grouped(whole.length / 2).toSeq))
+      val first = half.readOrNull()
+      assert(first != null && first.size < text.length, "the first half came to all of it, or to nothing")
+      half.close()
+      val late = scala.util.Try(half.readOrNull())
+      assert(late.failed.toOption.exists(_.isInstanceOf[IOException]), s"a read after it was closed: $late")
+      // One that was read to its end has ended, closed or not.
+      val all = ContentEncoding.decode(source(Seq(whole)))
+      assertEquals(Http1.all(all).length, text.length)
+      all.close()
+      val after = all.readOrNull()
+      assertEquals(after, null)
+  }
+
+  test("what is read as it is closed is read, or fails, and does not seem to have ended") {
+    // On the threads of gears' own, and not a backend's: the reader and what closes it are to run at once.
+    import gears.async.default.given
+    Async.fromSync:
+      val whole = ContentEncoding.encode(ContentEncoding.Gzip, text)
+      for round <- 1 to 100 do
+        val begun = Future.Promise[Unit]()
+        val pieces = LazyList.continually(whole).flatMap(_.grouped(500)) // one gzip after another, for ever
+        val body = ContentEncoding.decode(source(pieces))
+        val reading = Future:
+          scala.util.Try:
+            var more = true
+            while more do
+              more = body.readOrNull() != null
+              begun.complete(scala.util.Success(()))
+              AsyncOperations.`yield`()
+        begun.asFuture.await
+        body.close()
+        val ended = reading.await
+        assert(ended.failed.toOption.exists(_.isInstanceOf[IOException]), s"round $round: $ended")
+  }
+
   test("a request is answered in the way it likes best, of those there are") {
     def accepted(header: String): Option[String] = ContentEncoding.accepted(Some(header))
     assertEquals(ContentEncoding.accepted(None), None)
@@ -115,6 +157,7 @@ class ContentEncodingSuite extends IoSuite:
   private def handler(using AsyncOperations): HttpHandler = ContentEncoding.handler(HttpHandler { request =>
     request.target match
       case "/text"  => HttpResponse(200, Seq(Header("Content-Type", "text/plain")), HttpBody.Bytes(text))
+      case "/large" => HttpResponse(200, Nil, HttpBody.Bytes(large))
       case "/small" => HttpResponse(200, Nil, HttpBody.text("too small to be worth it"))
       case "/image" => HttpResponse(200, Seq(Header("Content-Type", "image/png")), HttpBody.Bytes(text))
       case "/echo"  => HttpResponse(200, Seq(Header("Vary", "Origin")), HttpBody.Streamed(request.body.reads))
@@ -152,6 +195,14 @@ class ContentEncodingSuite extends IoSuite:
           (response.header("Content-Encoding"), Http1.all(response.body))
         assertEquals(hidden, None)
         assert(java.util.Arrays.equals(read, text))
+        // Part of it read, and the rest after the scope of its request: compressed or not, that is no end of it.
+        for headers <- List(Nil, asIs) do
+          val body = Scope:
+            val body = client.send(request("/large", headers = headers)).body
+            assert(body.readOrNull() != null)
+            body // kept past its scope, as code whose captures are not checked can
+          val late = scala.util.Try(Http1.all(body).length)
+          assert(late.isFailure, s"the rest of a body read after its request, asked for with $headers: $late")
         // Not what is small, nor what is compressed already, nor for one that does not ask.
         for target <- List("/small", "/image") do
           val coding = Scope(client.send(request(target, headers = asIs)).header("Content-Encoding"))
