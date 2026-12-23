@@ -1,6 +1,8 @@
 package gears.async.tls
 
 import gears.async.Async
+import gears.async.io.Interface
+import gears.async.io.Io
 import gears.async.streams.Buffers
 import gears.async.streams.Opening
 import gears.async.streams.Scope
@@ -81,6 +83,7 @@ private[tls] abstract class EngineContext(pool: Buffers^, buffers: Int)(using Op
   def engine(serverName: String | Null, buffers: IndexedSeq[ByteBuffer])(using Opening^): Engine
 
   final def secure(under: Connection^, serverName: String | Null)(using
+      io: Io[Interface],
       s: Scope^,
       a: Async^
   ): SecureConnection^{s, under, this} =

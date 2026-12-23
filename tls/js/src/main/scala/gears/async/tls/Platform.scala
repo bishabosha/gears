@@ -2,6 +2,8 @@ package gears.async.tls
 
 import gears.async.Async
 import gears.async.Semaphore
+import gears.async.io.Interface
+import gears.async.io.Io
 import gears.async.streams.BufferBytes
 import gears.async.streams.Buffers
 import gears.async.streams.ByteChunk
@@ -9,6 +11,7 @@ import gears.async.streams.Chunk
 import gears.async.streams.Opening
 import gears.async.streams.Scope
 import gears.async.streams.Scoped
+import gears.async.streams.Turns
 import gears.async.streams.net.Connection
 
 import java.io.IOException
@@ -114,7 +117,7 @@ private[tls] object Platform:
   def clientContext(context: TlsContext, pool: Buffers | Null)(using Opening): Context =
     val nodeContext = secured(context)
     new Context:
-      def secure(under: Connection, serverName: String | Null)(using Scope, Async): SecureConnection =
+      def secure(under: Connection, serverName: String | Null)(using Io[Interface], Scope, Async): SecureConnection =
         NodeSecured.opened(under, client = true, verifying = false) { stream =>
           val connecting = options(context.offered, nodeContext)
           connecting.socket = stream
@@ -135,7 +138,7 @@ private[tls] object Platform:
     val byName: Map[String, js.Object] =
       context.named.map((name, identity) => name -> secureContext(context.trusted, Some(identity), context.older))
     new Context:
-      def secure(under: Connection, serverName: String | Null)(using Scope, Async): SecureConnection =
+      def secure(under: Connection, serverName: String | Null)(using Io[Interface], Scope, Async): SecureConnection =
         NodeSecured.opened(under, client = false, verifying = context.certified) { stream =>
           val accepting = options(context.offered, nodeContext)
           accepting.isServer = true
@@ -167,12 +170,12 @@ private final class NodeSecured(
     client: Boolean,
     verifying: Boolean,
     start: js.Dynamic => js.Dynamic
-)(using Opening)
+)(using Io[Interface], Opening)
     extends Scoped
     with SecureConnection:
   private val receiving = Semaphore(1) // what is read from underneath is pushed in the order it came
   private val writing = Semaphore(1) // a chunk goes out whole, after the one before
-  private val sending = Semaphore(1) // what Node has for the peer is sent in the order it was written
+  private val sending = Turns() // what Node has for the peer is sent in the order it was written
 
   // What Node wrote for the peer, each with what tells Node it has gone.
   private val outbox = mutable.Queue.empty[(Uint8Array, js.Function1[js.Any, Unit])]
@@ -248,8 +251,7 @@ private final class NodeSecured(
 
   /** Sends what Node has for the peer: whether there was anything. */
   private def flush()(using Async): Boolean =
-    val turn = sending.acquire()
-    try
+    sending.taking:
       var any = false
       while outbox.nonEmpty do
         // Sent whole or kept: a write that is cancelled leaves the rest for the next flush to send first, as a record
@@ -270,7 +272,6 @@ private final class NodeSecured(
         done(null)
         any = true
       any
-    finally turn.release()
 
   /** Lets Node work and sends what comes of it, until it has nothing more to send. */
   private def pump()(using Async): Unit =
@@ -409,14 +410,23 @@ private final class NodeSecured(
         under.endOfOutput()
     finally turn.release()
 
-  /** Ends the output, if that was not done, without waiting for the peer, and gives Node's socket back. */
+  /** Ends the output, if that was not done, and gives Node's socket back. The peer is waited for as on the other
+    * platforms: see `Secured`.
+    */
   def release()(using Ending, Async): Unit =
     if !released then
       try
         // Its notice only: the connection underneath is its opener's to end.
         if secured && !outputEnded && failure == null then
-          try end()
-          catch case _: IOException => () // a peer that has gone is not told
+          under.writeWithin(NodeSecured.Notice)
+          val mine = sending.takeWithin(NodeSecured.Notice)
+          if mine == null then under.reset()
+          else
+            sending.done(mine)
+            try end()
+            catch
+              case _: IOException                           => () // a peer that has gone is not told
+              case _: java.util.concurrent.TimeoutException => under.reset()
       finally
         released = true
         socket.destroy()
@@ -478,9 +488,12 @@ private final class NodeSecured(
 
 private object NodeSecured:
 
+  /** How long a peer has to take the notice of the end as the connection is released, and what is written before it. */
+  private val Notice = scala.concurrent.duration.FiniteDuration(2, "s")
+
   def opened(under: Connection, client: Boolean, verifying: Boolean)(
       start: js.Dynamic => js.Dynamic
-  )(using Scope, Async): SecureConnection =
+  )(using Io[Interface], Scope, Async): SecureConnection =
     Scope.extend:
       val secured = Scoped.borrowing(under)(new NodeSecured(under, client, verifying, start))
       secured.handshake()

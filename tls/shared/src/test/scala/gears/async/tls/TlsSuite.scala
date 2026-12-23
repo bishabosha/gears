@@ -3,7 +3,8 @@ package gears.async.tls
 import gears.async.Async
 import gears.async.Future
 import gears.async.UnboundedChannel
-import gears.async.default.given
+import gears.async.io.Interface
+import gears.async.io.Io
 import gears.async.streams.ByteChunk
 import gears.async.streams.Chunk
 import gears.async.streams.Scope
@@ -12,8 +13,8 @@ import gears.async.streams.net.Connection
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 
-/** TLS between a client and a server joined in memory: no socket, and so no backend. */
-class TlsSuite extends munit.FunSuite with TlsTestSupport:
+/** TLS between a client and a server joined in memory, with no socket: a backend times what is timed. */
+class TlsSuite extends OverBackend with TlsTestSupport:
 
   import TlsFixtures.*
 
@@ -58,7 +59,7 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
     def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = ()
 
   test("a write that is cancelled before it is sent is not lost to those that follow it") {
-    Async.fromSync:
+    Io.run(using backend):
       val (near, far) = pair()
       Scope {
         val server = Tls.server(localhost)
@@ -90,7 +91,7 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
   }
 
   test("a client and a server shake hands, agree on a protocol, and exchange bytes both ways") {
-    Async.fromSync:
+    Io.run(using backend):
       val (near, far) = pair()
       Scope {
         val server = Tls.server(localhost.protocols("h2", "http/1.1"))
@@ -119,7 +120,7 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
   }
 
   test("what is written is encrypted, and what is read is what was written, however much") {
-    Async.fromSync:
+    Io.run(using backend):
       val (near, far) = pair()
       val message = Array.tabulate[Byte](300_000)(i => (i * 31 + i / 1000).toByte)
       Scope {
@@ -134,7 +135,8 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
             connection.endOfOutput()
             assertEquals(connection.readOrNull(), null) // the server ends its own as it is released
           }
-          assert(java.util.Arrays.equals(serving.await, message))
+          val heard = serving.await
+          assert(java.util.Arrays.equals(heard, message))
           // More went underneath than was written, and not the bytes themselves.
           assert(near.written > message.length, near.written)
         }
@@ -142,7 +144,7 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
   }
 
   test("an end of output is the end of the peer's reads, and the other direction goes on") {
-    Async.fromSync:
+    Io.run(using backend):
       val (near, far) = pair()
       Scope {
         val server = Tls.server(localhost)
@@ -177,7 +179,7 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
   }
 
   test("chunks written at once from several futures each arrive whole") {
-    Async.fromSync:
+    Io.run(using backend):
       val (near, far) = pair()
       val writers = 8
       val size = 40_000 // more than a record each
@@ -205,7 +207,7 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
   }
 
   test("a server whose certificate is not trusted is refused") {
-    Async.fromSync:
+    Io.run(using backend):
       val (near, far) = pair()
       Scope {
         val server = Tls.server(localhost)
@@ -224,7 +226,7 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
   }
 
   test("a server that is not the one asked for is refused") {
-    Async.fromSync:
+    Io.run(using backend):
       val (near, far) = pair()
       Scope {
         val server = Tls.server(localhost)
@@ -234,13 +236,14 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
           val refused = intercept[TlsException](Scope { client.secure(near, "example.org"); () })
           assert(refused.getMessage.contains("certificate"), refused.getMessage)
           near.endOfOutput()
-          assert(serving.awaitResult.isFailure)
+          val served = serving.awaitResult
+          assert(served.isFailure)
         }
       }
   }
 
   test("a server that requires a certificate of its clients takes a client whose certificate it trusts") {
-    Async.fromSync:
+    Io.run(using backend):
       val (near, far) = pair()
       Scope {
         val server = Tls.server(serverTrustingClients.requiringClientCertificate)
@@ -270,7 +273,7 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
   }
 
   test("a client that was asked for no certificate has given none") {
-    Async.fromSync:
+    Io.run(using backend):
       val (near, far) = pair()
       Scope {
         val server = Tls.server(localhost)
@@ -301,7 +304,10 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
   /** What a client is told by a server that refused its certificate, or its lack of one: its handshake fails, or, as
     * with TLS 1.3, its next read does.
     */
-  private def refusedByServer(serverContext: TlsContext, clientContext: TlsContext)(using Async.Spawn): Unit =
+  private def refusedByServer(serverContext: TlsContext, clientContext: TlsContext)(using
+      Io[Interface],
+      Async.Spawn
+  ): Unit =
     val (near, far) = pair()
     Scope {
       val server = Tls.server(serverContext.requiringClientCertificate)
@@ -323,20 +329,20 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
       }
     }
 
-  // The helper is called within the test's own `Async.fromSync`, whose result is the test's: on Scala.js that is what
+  // The helper is called within the test's own `Io.run`, whose result is the test's: on Scala.js that is what
   // the suite waits for, and a failure in one that was dropped would not be seen.
   test("a server that requires a certificate of its clients refuses a client that has none") {
-    Async.fromSync:
+    Io.run(using backend):
       refusedByServer(serverTrustingClients, trusting)
   }
 
   test("a server that requires a certificate of its clients refuses a client whose certificate it does not trust") {
-    Async.fromSync:
+    Io.run(using backend):
       refusedByServer(serverTrustingOtherClients, clientWithCertificate)
   }
 
   test("a server that does not require a certificate takes a client that has one") {
-    Async.fromSync:
+    Io.run(using backend):
       val (near, far) = pair()
       Scope {
         val server = Tls.server(localhost)
@@ -350,7 +356,7 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
   }
 
   test("with TLS 1.3 the end that hears the other's end of output goes on writing, whichever it is") {
-    Async.fromSync:
+    Io.run(using backend):
       val (near, far) = pair()
       Scope {
         val server = Tls.server(localhost)
@@ -378,42 +384,42 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
   /** With TLS 1.2, what the end that hears the other's end of output can do: read to it, and write no more. `first` is
     * the end that ends its output, of the two a server and a client that speaks nothing later make.
     */
-  private def endedTogether(firstIsClient: Boolean)(using Async.Spawn): Unit =
+  private def endedTogether(firstIsClient: Boolean)(using Io[Interface], Async.Spawn): Unit =
     val (near, far) = pair()
     Scope {
       val server = Tls.server(localhost)
       Scope {
         val client = Tls.client(trustingOlder)
-        def first(connection: SecureConnection): Unit =
+        def first(connection: SecureConnection)(using Async): Unit =
           assertEquals(connection.version, "TLSv1.2")
           connection.write(text("first"))
           connection.endOfOutput()
           // The other's end answers, with nothing before it.
           assertEquals(connection.readOrNull(), null)
-        def second(connection: SecureConnection): Unit =
+        def second(connection: SecureConnection)(using Async): Unit =
           assertEquals(connection.version, "TLSv1.2")
           assertEquals(new String(all(connection), StandardCharsets.UTF_8), "first")
           val refused = intercept[IOException](connection.write(text("after the end")))
           assert(refused.getMessage.contains("TLS 1.2"), refused.getMessage)
           connection.endOfOutput() // which is no failure, and ends what is underneath
-        val serving = Future(Scope { val c = server.secure(far); (if firstIsClient then second else first) (c) })
-        Scope { val c = client.secure(near, "localhost"); (if firstIsClient then first else second) (c) }
+        val serving = Future(Scope { val c = server.secure(far); if firstIsClient then second(c) else first(c) })
+        Scope { val c = client.secure(near, "localhost"); if firstIsClient then first(c) else second(c) }
         serving.await
       }
     }
 
   test("with TLS 1.2 a client's end of output ends the server's too") {
-    Async.fromSync:
+    Io.run(using backend):
       endedTogether(firstIsClient = true)
   }
 
   test("with TLS 1.2 a server's end of output ends the client's too") {
-    Async.fromSync:
+    Io.run(using backend):
       endedTogether(firstIsClient = false)
   }
 
   test("a server of several names is to each client the one it asks for") {
-    Async.fromSync:
+    Io.run(using backend):
       Scope {
         val server = Tls.server(localhostAndOther)
         val asked = List("localhost" -> trusting, "other.test" -> trustingAnother, "OTHER.test" -> trustingAnother)
@@ -439,7 +445,7 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
   }
 
   test("a client that speaks none of a server's protocols is refused") {
-    Async.fromSync:
+    Io.run(using backend):
       val (near, far) = pair()
       Scope {
         val server = Tls.server(localhost.protocols("h2"))
@@ -454,7 +460,7 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
   }
 
   test("a connection closed underneath, without TLS's notice, fails the read") {
-    Async.fromSync:
+    Io.run(using backend):
       val (near, far) = pair()
       Scope {
         val server = Tls.server(localhost)
@@ -480,7 +486,7 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
   }
 
   test("a peer that does not speak TLS is refused") {
-    Async.fromSync:
+    Io.run(using backend):
       val (near, far) = pair()
       Scope {
         val client = Tls.client(trusting)
@@ -492,7 +498,7 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
   test(
     "bytes written from a buffer and read as they are lent are what was written, over a connection that has no buffers"
   ) {
-    Async.fromSync:
+    Io.run(using backend):
       val (near, far) = pair()
       val message = Array.tabulate[Byte](100_000)(i => (i * 7 + i / 300).toByte)
       Scope {
@@ -519,7 +525,8 @@ class TlsSuite extends munit.FunSuite with TlsTestSupport:
             assertEquals(src.remaining, 0)
             connection.endOfOutput()
           }
-          assert(java.util.Arrays.equals(serving.await, message.drop(10)))
+          val heard = serving.await
+          assert(java.util.Arrays.equals(heard, message.drop(10)))
         }
       }
   }

@@ -1,6 +1,7 @@
 package gears.async.tls
 
 import gears.async.Async
+import gears.async.io.Interface
 import gears.async.io.Io
 import gears.async.io.IpStreams
 import gears.async.io.Resolving
@@ -128,8 +129,12 @@ object Tls:
     * Its connections encrypt and decrypt in buffers that are the client's, made as the platform makes them for its
     * backend (`support.buffers`, or on the JVM its direct buffers) and freed when the scope ends: `connections` of them
     * can be secured at once, and one secured beyond that waits for another to be ended.
+    *
+    * `io` times how long a connection's scope waits, as it ends, for the peer to take the notice of the end: a peer
+    * that takes nothing for so long is not waited for, and its connection is reset.
     */
   def client(context: TlsContext = TlsContext.system, connections: Int = 32)(using
+      io: Io[Interface],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): TlsClient^{s} = Scope.extend:
     val buffers = pool(connections)
@@ -151,6 +156,7 @@ object Tls:
     * from then on, while this one is kept until those it secured have ended.
     */
   def server(context: TlsContext, connections: Int = 32)(using
+      io: Io[Interface],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): TlsServer^{s} = Scope.extend:
     val buffers = pool(connections)

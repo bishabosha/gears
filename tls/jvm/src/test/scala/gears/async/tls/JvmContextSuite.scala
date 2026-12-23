@@ -2,7 +2,7 @@ package gears.async.tls
 
 import gears.async.Async
 import gears.async.Future
-import gears.async.default.given
+import gears.async.io.Io
 import gears.async.streams.ByteChunk
 import gears.async.streams.Scope
 
@@ -17,7 +17,7 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManagerFactory
 
 /** Contexts of `SSLContext`s that are the application's own, made as an application would make them. */
-class JvmContextSuite extends munit.FunSuite with TlsTestSupport:
+class JvmContextSuite extends OverBackend with TlsTestSupport:
   import TlsPems.*
 
   private def certificate =
@@ -49,7 +49,7 @@ class JvmContextSuite extends munit.FunSuite with TlsTestSupport:
     ssl
 
   test("a server and a client of `SSLContext`s of the application's own, with the protocols they are told") {
-    Async.fromSync:
+    Io.run(using backend):
       val (near, far) = pair()
       Scope {
         val server = Tls.server(TlsContext(serving).protocols("h2"))
