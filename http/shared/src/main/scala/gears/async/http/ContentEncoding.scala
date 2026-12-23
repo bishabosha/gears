@@ -147,7 +147,7 @@ object ContentEncoding:
               val scope: Scope^{request} = request.scope
               Incoming(
                 request.head.copy(headers = request.headers.filterNot(_.name.equalsIgnoreCase("Content-Encoding"))),
-                ReceivedBody(Scope.borrowing(request)(using scope)(decode(request.body))(_.close()), request.body),
+                ReceivedBody(Scope.borrowing(using scope)(request)(decode(request.body))(_.close()), request.body),
                 request.connection
               )(using scope)
           val answer = handler(asked)
