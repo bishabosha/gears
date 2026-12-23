@@ -4,6 +4,7 @@ import gears.async.Async
 import gears.async.streams.Buffers
 import gears.async.streams.Opening
 import gears.async.streams.Scope
+import gears.async.streams.Scoped
 import gears.async.streams.net.Connection
 
 import java.nio.ByteBuffer
@@ -18,9 +19,11 @@ import language.experimental.captureChecking
   * platform makes buffers for its backend (see `Tls`), so that what is read from the connection underneath and what is
   * written to it are copied no more than the library itself copies them.
   *
-  * Not for two threads at once: whoever drives it holds its monitor for each call (see `Secured`).
+  * Not for two threads at once: whoever drives it holds its monitor for each call (see `Secured`). It is given back
+  * when the scope it is opened in ends, and nothing is asked of it after: what drives it is opened after it, and so is
+  * released before it.
   */
-private[tls] trait Engine:
+private[tls] abstract class Engine(using Opening^) extends Scoped:
 
   /** One step of the handshake: whether it is done. If not, it wants more of what the peer sent. Fails with a
     * `TlsException` if the peer is refused, having left what says so in `output`.
@@ -59,9 +62,6 @@ private[tls] trait Engine:
   /** The peer's own certificate, encoded, if it gave one. */
   def peerCertificate: Option[Array[Byte]]
 
-  /** Gives back what it holds. Nothing is asked of it after. */
-  def free(): Unit
-
 private[tls] object Engine:
 
   /** Why a read gave nothing. */
@@ -78,7 +78,7 @@ private[tls] abstract class EngineContext(pool: Buffers^, buffers: Int)(using Op
   /** A connection's engine, over `buffers` that are its own for as long as it is used: a client's to the server
     * `serverName`, a server's with none.
     */
-  def engine(serverName: String | Null, buffers: IndexedSeq[ByteBuffer]): Engine
+  def engine(serverName: String | Null, buffers: IndexedSeq[ByteBuffer])(using Opening^): Engine
 
   final def secure(under: Connection^, serverName: String | Null)(using
       s: Scope^,
