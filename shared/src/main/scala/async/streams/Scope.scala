@@ -42,6 +42,9 @@ sealed abstract class Scope private[streams] ():
   /** What makes an `A` that is opened in this scope, with the `Opening` that takes: see `Scoped.open`. */
   type Opens[A] = (o: Opening^) ?=> MadeOf[A, {o}]
 
+  /** As `Opens`, of what is made of `X` too: see `Scoped.borrowing`. */
+  type OpensOf[A, X^] = (o: Opening^) ?=> MadeOf[A, {o, X}]
+
   /** Something to do when this scope ends, that opens nothing: it may use what was opened in the scope, and `C`. */
   type Deferred = Scope.Deferring[C, {this}]
 
@@ -75,7 +78,7 @@ sealed abstract class Scope private[streams] ():
   /** Has what `make` makes released when this is, by the one token that releases it. In a scope that has ended it is
     * released at once, there being nothing else to do it, and the failure thrown.
     */
-  private[streams] def scoped[A <: Scoped](make: Opens[A])(using Async^): A^{this} =
+  private[streams] def scoped[A <: Scoped, X^](make: OpensOf[A, X])(using Async^): A^{this, X} =
     val opening = new Opening()
     val it: A =
       try unsafeAssumePure(make(using opening)) // unchecked: owned by this scope, and `opening` is soon over

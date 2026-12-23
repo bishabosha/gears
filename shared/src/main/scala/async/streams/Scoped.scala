@@ -61,4 +61,11 @@ object Scoped:
     * }}}
     */
   def open[A <: Scoped](using s: Scope^)(make: s.Opens[A])(using a: Async^): A^{s} =
-    s.scoped[A](make)
+    s.scoped[A, {}](make)
+
+  /** As `open`, of a resource made of `from` too, which nothing says lasts as long as `s`: the result is still said to
+    * be made of `from`, so it goes no further than `from` does. But it is released when `s` ends, which may be after
+    * `from` has: use this only where its `release` can do without `from`, or bears its having ended.
+    */
+  def borrowing[A <: Scoped](using s: Scope^)(from: AnyRef^)(make: s.OpensOf[A, {from}])(using a: Async^): A^{s, from} =
+    s.scoped[A, {from}](make)
