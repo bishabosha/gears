@@ -75,18 +75,39 @@ final class Buffers(val bufferSize: Int, val count: Int)(allocate: Int => ByteBu
     * Waits while there are not as many.
     */
   private[async] def hold(count: Int = 1, turns: Turns = Turns())(using o: Scope^, a: Async^): Held^{o} =
+    val held = holding(takeTogether(count), turns)
+    Scope.bracket(held)(_.end())
+
+  /** Two of the buffers, each for what is done with it a turn at a time, as `hold` gives one: to be taken so by whoever
+    * needs both, where two calls of `hold` could each wait for what another who has made one of theirs has.
+    */
+  private[async] def holdTwo(first: Turns, second: Turns)(using o: Scope^, a: Async^): (Held^{o}, Held^{o}) =
+    val taken = takeTogether(2)
+    val one = Scope.bracket(holding(taken.take(1), first))(_.end())
+    val other = Scope.bracket(holding(taken.drop(1), second))(_.end())
+    (one, other)
+
+  private def holding(taken: List[(ByteBuffer, Semaphore.Guard)], turns: Turns): Held =
     val shelf = this.shelf
+    new Held(taken.map(_(0)).toIndexedSeq, turns, () => taken.foreach(shelf.giveBack(_, _)))
+
+  /** `count` of the buffers, once there are as many. Those who want several gather them one after another: if they did
+    * at once, each could have some of what is left and wait for ever for the rest, which the others have.
+    */
+  private def takeTogether(count: Int)(using Async^): List[(ByteBuffer, Semaphore.Guard)] =
+    require(count <= this.count, s"A pool of ${this.count} buffers never has $count")
+    val gathering = if count > 1 then shelf.gathering.acquire() else null
     var taken = List.empty[(ByteBuffer, Semaphore.Guard)]
     try
       for _ <- 1 to count do
         val permit = shelf.out.acquire()
         taken = (take(permit), permit) :: taken
+      taken.reverse
     catch
       case e: Throwable =>
         taken.foreach(shelf.giveBack(_, _))
         throw e
-    val held = taken.reverse
-    Scope.bracket(new Held(held.map(_(0)).toIndexedSeq, turns, () => held.foreach(shelf.giveBack(_, _))))(_.end())
+    finally if gathering != null then gathering.release()
 
 object Buffers:
 
@@ -106,6 +127,7 @@ object Buffers:
   private final class Shelf(count: Int):
     private val free = ConcurrentLinkedQueue[ByteBuffer]()
     val out = Semaphore(count) // a permit for each buffer that may be out
+    val gathering = Semaphore(1) // whose turn it is to take several
 
     // Under this one's lock: whether it has been closed, how many are lent for one read or write, and who waits, once
     // it has been closed, for the last of those to be over.

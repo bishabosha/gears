@@ -111,9 +111,10 @@ object Connection:
       a: Async^
   ): Connection^{o, sock} =
     // Two buffers for as long as the connection is open, one for each direction: an op is of one buffer, and each
-    // direction has one op.
-    val reader = ByteSource.reading(sock, buffers.hold(turns = reads), endsOnce = true)
-    val writer = ByteSink.writing(sock, buffers.hold())
+    // direction has one op. Taken together: of two connections with one each, neither would ever have its other.
+    val (forReads, forWrites) = buffers.holdTwo(reads, Turns())
+    val reader = ByteSource.reading(sock, forReads, endsOnce = true)
+    val writer = ByteSink.writing(sock, forWrites)
     new Connection {
       def readOrNull()(using Async^): Chunk[Byte] | Null = reader.readOrNull()
       def write(bytes: Chunk[Byte])(using Async^): Unit =

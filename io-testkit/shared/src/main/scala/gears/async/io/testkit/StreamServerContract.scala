@@ -236,15 +236,48 @@ trait StreamServerContract extends ContractSuite {
       serving(io, connections = 2)(echo) { (address, _) =>
         val clients = List.fill(5)(connect(io, address))
         for (client, i) <- clients.zipWithIndex do writeAll(io, client, frames(s"client $i"))
-        // Two have their buffers and are replied to. The accept loop holds the third, waiting for buffers.
-        assertEquals(clients.take(2).map(readFrame(io, _)), List("client 0", "client 1"))
-        assertEquals(next(io, clients(2), 200.millis), "open")
-        for (client, i) <- clients.zipWithIndex do {
-          if i >= 2 then assertEquals(readFrame(io, client), s"client $i")
-          io.perform(io.ops.shutdownOutput(client)) // it closes, and its buffers go to the next
-          assertEquals(next(io, client), "end")
-          close(io, client)
+        // Two have their buffers and are replied to, whichever they are: several accept at once.
+        val replied = AtomicInteger(0)
+        val leave = Future.Promise[Unit]()
+        val served = clients.zipWithIndex.map { (client, i) =>
+          Future {
+            val reply = readFrame(io, client)
+            replied.incrementAndGet()
+            leave.asFuture.await
+            io.perform(io.ops.shutdownOutput(client)) // it closes, and its buffers go to the next
+            val end = next(io, client)
+            close(io, client)
+            (reply, end)
+          }
         }
+        io.perform(io.ops.timer(300.millis))
+        assertEquals(replied.get(), 2)
+        leave.complete(Success(()))
+        assertEquals(served.map(_.await), List.tabulate(5)(i => (s"client $i", "end")))
+      }
+    }
+  }
+
+  test("connections that wait for the buffers of one that closes are served one after another") {
+    running { io ?=>
+      serving(io, connections = 1)(echo) { (address, _) =>
+        val clients = List.fill(4)(connect(io, address))
+        val first = clients.head
+        writeAll(io, first, frames("first"))
+        assertEquals(readFrame(io, first), "first")
+        // The others are accepted too, as many as are served at once, and wait for the two buffers it has.
+        assertEquals(next(io, clients(1), 200.millis), "open")
+        close(io, first)
+        // Whichever of them has both is the one that is served, and no two have one each.
+        val served = clients.tail.map { client =>
+          Future {
+            writeAll(io, client, frames("another"))
+            val reply = readFrame(io, client)
+            close(io, client)
+            reply
+          }
+        }
+        assertEquals(served.map(_.await), List.fill(3)("another"))
       }
     }
   }
