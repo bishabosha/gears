@@ -4,9 +4,9 @@ import language.experimental.captureChecking
 
 import gears.async.*
 import gears.async.default.given
-import gears.async.streams.{Ending, Scope, Scoped}
+import gears.async.streams.{Ending, Opening, Scope, Scoped}
 
-class Session(using Scope^) extends Scoped:
+class Session(using Opening^) extends Scoped:
   def read(): Int = 1
   def release()(using Ending[this.type]^, Async^): Unit = ()
 class Framed(val under: Session^):

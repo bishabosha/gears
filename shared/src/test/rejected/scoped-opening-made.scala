@@ -1,12 +1,12 @@
 //> using scala 3.10.1
-// A resource that was made and not opened is returned from its scope.
+// A token to make a resource with is made by a user.
 import language.experimental.captureChecking
 
 import gears.async.*
 import gears.async.default.given
-import gears.async.streams.{Ending, Scope, Scoped}
+import gears.async.streams.{Ending, Opening, Scope, Scoped}
 
-class Session(using Scope^) extends Scoped:
+class Session(using Opening^) extends Scoped:
   def read(): Int = 1
   def release()(using Ending[this.type]^, Async^): Unit = ()
 class Framed(val under: Session^):
@@ -14,6 +14,6 @@ class Framed(val under: Session^):
 
 def session()(using s: Scope^, a: Async^): Session^{s} = Scoped.open(new Session)
 
-def test(using Async^): Int =
-  val a = Scope(new Session)
+def test(using Async^): Int = Scope:
+  val a = new Session(using new Opening())
   a.read()

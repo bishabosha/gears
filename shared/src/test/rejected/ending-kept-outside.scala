@@ -4,9 +4,9 @@ import language.experimental.captureChecking
 
 import gears.async.*
 import gears.async.default.given
-import gears.async.streams.{Ending, Scope, Scoped}
+import gears.async.streams.{Ending, Opening, Scope, Scoped}
 
-class Session(using Scope^) extends Scoped:
+class Session(using Opening^) extends Scoped:
   def read(): Int = 1
   def release()(using Ending[this.type]^, Async^): Unit = ()
 class Framed(val under: Session^):
@@ -14,5 +14,5 @@ class Framed(val under: Session^):
 
 def session()(using s: Scope^, a: Async^): Session^{s} = Scoped.open(new Session)
 
-class Keeping(all: scala.collection.mutable.Buffer[AnyRef])(using Scope^) extends Scoped:
+class Keeping(all: scala.collection.mutable.Buffer[AnyRef])(using Opening^) extends Scoped:
   def release()(using ending: Ending[this.type]^, a: Async^): Unit = all += ending

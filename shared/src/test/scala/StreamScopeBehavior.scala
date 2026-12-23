@@ -1,6 +1,7 @@
 import gears.async.Async
 import gears.async.default.given
 import gears.async.streams.Ending
+import gears.async.streams.Opening
 import gears.async.streams.Scope
 import gears.async.streams.Scoped
 import gears.async.streams.Stream
@@ -50,7 +51,7 @@ class StreamScopeBehavior extends munit.FunSuite {
       assertEquals(log2.entries, Vector("open a", "close a"))
   }
 
-  private class Own(log: Log, name: String)(using Scope) extends Scoped:
+  private class Own(log: Log, name: String)(using Opening) extends Scoped:
     log.entries :+= s"open $name"
     def release()(using Ending[this.type], Async): Unit = log.entries :+= s"close $name"
 
@@ -71,8 +72,44 @@ class StreamScopeBehavior extends munit.FunSuite {
         log.entries,
         Vector("open a", "open b", "open c", "open d", "use", "close d", "close c", "close b", "close a")
       )
-      intercept[IllegalStateException](Scoped.open(using kept.nn)(Own(log, "late")(using kept.nn)))
+      intercept[IllegalStateException](Scoped.open(using kept.nn)(Own(log, "late")))
       assertEquals(log.entries.drop(9), Vector("open late", "close late"))
+  }
+
+  test("one opening makes one resource, while it lasts, and opens what it made") {
+    Async.fromSync:
+      val log = Log()
+      Scope:
+        val first = Scoped.open(Own(log, "a"))
+        // Given what is open already: not to be released twice.
+        intercept[IllegalStateException](Scoped.open(first))
+        var kept: Opening | Null = null
+        intercept[IllegalStateException]:
+          Scoped.open { o ?=>
+            kept = o
+            Own(log, "b")
+            Own(log, "c")
+          }
+        intercept[IllegalStateException](Own(log, "d")(using kept.nn))
+        log.entries :+= "use"
+      assertEquals(log.entries, Vector("open a", "open b", "use", "close a"))
+  }
+
+  test("what fails after it is opened is released at once, and what fails as it is made is not") {
+    Async.fromSync:
+      val log = Log()
+      Scope:
+        intercept[IllegalArgumentException]:
+          Scope.extend:
+            val a = Scoped.open(Own(log, "a"))
+            if log.entries.nonEmpty then throw IllegalArgumentException("greeting")
+            a
+        intercept[IllegalArgumentException]:
+          Scoped.open:
+            Own(log, "b")
+            throw IllegalArgumentException("making")
+        log.entries :+= "use"
+      assertEquals(log.entries, Vector("open a", "close a", "open b", "use"))
   }
 
   test("what is made of several things fails with what it had opened closed at once, not when the scope ends") {

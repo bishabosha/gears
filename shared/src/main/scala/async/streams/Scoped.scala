@@ -3,6 +3,26 @@ package gears.async.streams
 import gears.async.Async
 
 import language.experimental.captureChecking
+import caps.unsafe.unsafeAssumePure
+
+/** What a [[Scoped]] is made with: had only within `Scoped.open`, which has what is made with it released, and good for
+  * one. Under capture checking it does not leave there, and neither does what is made with it but as the result.
+  */
+final class Opening private[streams] () extends caps.ExclusiveCapability:
+  private var made: AnyRef | Null = null
+  private var over = false
+
+  private[streams] def makes(resource: AnyRef^): Unit = synchronized {
+    if over then throw IllegalStateException("Made outside of Scoped.open, or by one that is over")
+    if made != null then throw IllegalStateException("Scoped.open opens one resource: each is opened by its own")
+    made = unsafeAssumePure(resource) // unchecked: only compared
+  }
+
+  /** Makes nothing more. Whether `resource` is what was made. */
+  private[streams] def ends(resource: AnyRef | Null): Boolean = synchronized {
+    over = true
+    resource != null && (made eq resource)
+  }
 
 /** What a scope calls the `release` of `A` with, and no one else can: only a scope makes one, for the one resource it
   * is releasing, once its turn has come. So it releases nothing early, and nothing else. Under capture checking it is
@@ -10,24 +30,35 @@ import language.experimental.captureChecking
   */
 final class Ending[A] private[streams] () extends caps.ExclusiveCapability
 
-/** A resource that lives as long as the scope it is made in: for a value with state that is to be released.
+/** A resource that lives as long as the scope it is opened in: for a value with state that is to be released.
   * {{{
-  * class Session(using Scope^) extends Scoped:
+  * class Session(using Opening^) extends Scoped:
   *   def send(text: String): Unit = ...
   *   def release()(using Ending[this.type]^, Async^): Unit = ... // called when the scope ends
   *
   * def session()(using s: Scope^, a: Async^): Session^{s} = Scoped.open(new Session)
   * }}}
-  * It cannot be made without a scope, so under capture checking it is an `A^{s}` from the start, and does not escape
-  * the scope. And it is not released before the scope ends, checked or not: that takes an [[Ending]] of its own.
+  * It is made in `Scoped.open` and nowhere else, as that takes an [[Opening]], so there is none that is not released.
+  * It is not released before the scope ends, as that takes an [[Ending]]. Both hold whether captures are checked or
+  * not. Where they are, it does not escape the scope either.
   */
-abstract class Scoped(using val scope: Scope^):
+abstract class Scoped(using private val opening: Opening^):
+  opening.makes(this)
 
   /** Releases it. Called once, when the scope ends, after what was opened later has been released. */
   def release()(using Ending[this.type]^, Async^): Unit
 
 object Scoped:
 
-  /** Has `made` released when `s` ends. One that is made and not opened is never released. */
-  def open[A <: Scoped](using s: Scope^)(made: s.Made[A])(using a: Async^): A^{s} =
-    s.scoped[A](made)
+  /** Opens what `make` makes, which is released when `s` ends. What fails as it is made is not released, as there may
+    * be only half of it. So what can fail once it is made is to come after it is opened, and then it is released at
+    * once:
+    * {{{
+    * Scope.extend:
+    *   val session = Scoped.open(new Session)
+    *   session.greet()
+    *   session
+    * }}}
+    */
+  def open[A <: Scoped](using s: Scope^)(make: s.Opens[A])(using a: Async^): A^{s} =
+    s.scoped[A](make)
