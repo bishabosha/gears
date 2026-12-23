@@ -12,6 +12,7 @@ import gears.async.streams.Scope
 import gears.async.streams.Shutdown
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
+import gears.async.uninterruptible
 
 import java.io.IOException
 import java.util.concurrent.CancellationException
@@ -109,7 +110,9 @@ object StreamServer:
     over(
       buffers,
       listener,
-      async => if closed.compareAndSet(false, true) then io.perform(io.ops.close(listener))(using async)
+      // Whoever is cancelled as they ask for it has it closed all the same: the scope takes it to be, from here on.
+      async =>
+        if closed.compareAndSet(false, true) then uninterruptible(io.perform(io.ops.close(listener)))(using async)
     )
 
   /** A server on `l`, which is the caller's to close, as `b` is to free: after this, which closes what was accepted and

@@ -886,4 +886,49 @@ trait StreamServerContract extends ContractSuite {
       }
     }
   }
+
+  /** `io`, which does `before` ahead of each op it performs, with the op: what comes as an op is about to begin. */
+  private def meddled(io: Io[backend.Interface])(before: () => Unit): Io[backend.Interface] { val ops: io.ops.type } =
+    new Io[backend.Interface] {
+      val backend: io.backend.type = io.backend
+      val ops: io.ops.type = io.ops
+      private[io] def performWithin(op: Op, timeoutMillis: Long)(using Async): Unit = {
+        before()
+        io.performWithin(op, timeoutMillis)
+      }
+    }
+
+  test("a server told to listen no more by one who is cancelled as the listener is closed is closed all the same") {
+    running { io ?=>
+      var stopping: Future[Unit] | Null = null
+      var cancelled = false
+      // Cancels whoever tells the server to stop, as the one op that takes, the listener's close, is to begin.
+      val meddling = meddled(io) { () =>
+        val whose = stopping
+        if whose != null then {
+          stopping = null
+          cancelled = true
+          whose.cancel()
+        }
+      }
+      val address = Scope {
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))(using meddling)
+        val go = Future.Promise[Unit]()
+        val unlistening = Future {
+          go.asFuture.await
+          listener.unlisten()
+        }
+        stopping = unlistening
+        go.complete(Success(()))
+        unlistening.awaitResult
+        listener.address.asInstanceOf[IpSocketAddress]
+      }
+      assert(cancelled, "nobody was cancelled: the close was not performed")
+      val reached = scala.util.Try(Scope {
+        tcp.connect(address)(using io)
+        ()
+      })
+      assert(reached.isFailure, "the listener is open, though its scope has ended")
+    }
+  }
 }
