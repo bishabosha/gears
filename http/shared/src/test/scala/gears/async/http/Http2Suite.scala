@@ -248,6 +248,43 @@ class Http2Suite extends IoSuite:
         serving.cancel()
   }
 
+  test("a body that is read after its request fails, and does not seem to have ended, whether all of it had come") {
+    Io.run(using backend):
+      Scope:
+        val large = Array.tabulate[Byte](200_000)(i => (i * 31).toByte)
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        val handler = HttpHandler(_ => HttpResponse(200, Nil, HttpBody.Bytes(large)))
+        val serving = Future(HttpServer.serve(listener, handler))
+        val authority = s"localhost:${listener.address.asInstanceOf[IpSocketAddress].port}"
+        def get = HttpRequest("GET", "http", authority, "/", Nil, HttpBody.Empty)
+        val client = HttpClient(settings = direct)
+        for come <- List(true, false) do
+          val kept = Scope:
+            val body = client.send(get).body
+            val first = body.readOrNull()
+            assert(first != null && first.size < large.length)
+            // Another's response, read to its end over the same connection: all of the first's comes before it.
+            if come then Scope(Http1.all(client.send(get).body))
+            body // kept past its scope, as code whose captures are not checked can
+          val rest = Future(Http1.all(kept).length)
+          val until = System.nanoTime() + 3_000_000_000L
+          while rest.poll().isEmpty && System.nanoTime() < until do summon[AsyncOperations].sleep(10)
+          val late = rest.poll()
+          rest.cancel()
+          assert(
+            late.exists(_.failed.toOption.exists(_.isInstanceOf[java.io.IOException])),
+            s"the rest of the body, all of it come: $come: $late"
+          )
+        // One that was read to its end has ended, whenever it is asked.
+        val whole = Scope:
+          val body = client.send(get).body
+          assertEquals(Http1.all(body).length, large.length)
+          body
+        val after = whole.readOrNull()
+        assertEquals(after, null)
+        serving.cancel()
+  }
+
   private def frame(kind: Int, flags: Int, stream: Int, payload: Array[Byte]): Array[Byte] =
     Array[Byte](
       0,

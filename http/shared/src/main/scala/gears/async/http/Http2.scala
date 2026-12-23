@@ -112,6 +112,7 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
     var window = Window // how much more the peer may send
     var consumed = 0 // what was taken and not yet said to be
     var released = false
+    var cut = false // released before all of what the peer sent of it was read
     var within: FiniteDuration | Null = null // a protocol's stream: how long each read of it may wait
     var until = Long.MaxValue // and when they are all to have something by
     var dropped = false // let go of from this end, which the peer is to be told whatever it has sent
@@ -683,11 +684,12 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
       if flow.ahead != null && !synchronized(sendWindow > 0 && flow.sendWindow > 0) then put(ahead(flow))
       val stall = stallWithin
       if stall != null then synchronized { flow.sendDue = System.nanoTime() + stall.toNanos }
-      await(dead || flow.reset != null || (sendWindow > 0 && flow.sendWindow > 0) || flow.sendLate)
+      await(dead || flow.released || flow.reset != null || (sendWindow > 0 && flow.sendWindow > 0) || flow.sendLate)
       val size = synchronized {
         val late = flow.sendLate
         flow.sendDue = Long.MaxValue
         flow.sendLate = false
+        if flow.released then throw new IOException("Nothing more is written of a stream that is over")
         if flow.reset != null then throw flow.reset.nn
         if failure != null then throw failure.nn
         if late && !(sendWindow > 0 && flow.sendWindow > 0) then
@@ -719,6 +721,7 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
       left = rest
     if last && bytes.isEmpty then
       synchronized {
+        if flow.released then throw new IOException("Nothing more is written of a stream that is over")
         if flow.reset != null then throw flow.reset.nn
         if failure != null then throw failure.nn
       }
@@ -772,10 +775,12 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
           val limit = flow.within
           flow.due = math.min(if limit == null then Long.MaxValue else System.nanoTime() + limit.toNanos, flow.until)
         }
-      await(!flow.inbound.isEmpty || flow.ended || flow.reset != null || dead || flow.late)
+      await(!flow.inbound.isEmpty || flow.ended || flow.released || flow.reset != null || dead || flow.late)
       val bytes = synchronized {
         val late = overdue(flow)
         if !flow.inbound.isEmpty then flow.inbound.pollFirst()
+        else if flow.cut then
+          throw new IOException("The body is read after its request is over, and before its own end")
         else if flow.ended then null
         else if late && tunnel then throw new TimeoutException("Nothing of the stream in the time it was given")
         else if late then throw new TimeoutException(s"Nothing of the body within $bodyWithin")
@@ -834,6 +839,8 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
       if flow.released then (false, 0)
       else
         flow.released = true
+        // What nobody read is dropped here, and what had not come will not: that is no end of it to whoever reads on.
+        flow.cut = !flow.ended || !flow.inbound.isEmpty
         streams.remove(flow.id)
         var left = 0
         flow.inbound.forEach(bytes => left += bytes.size)
