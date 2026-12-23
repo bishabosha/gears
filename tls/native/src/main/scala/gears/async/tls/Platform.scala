@@ -121,7 +121,7 @@ private[tls] object Platform:
         gears_tls_context_free(context)
         throw e
     new EngineContext(pool.nn, BuffersEach):
-      def engine(serverName: String | Null, buffers: IndexedSeq[ByteBuffer]): Engine =
+      def engine(serverName: String | Null, buffers: IndexedSeq[ByteBuffer])(using Opening): Engine =
         val tls = Zone {
           gears_tls_new(context, if serverName == null then null else toCString(serverName))
         }
@@ -192,7 +192,8 @@ private[tls] object Platform:
   /** A connection of the glue's, as an engine: OpenSSL reads from and writes into the memory of the buffers it is
     * handed, for the length of a call.
     */
-  private final class OpenSslEngine(tls: Ptr[Byte], outgoing: ByteBuffer, incoming: ByteBuffer) extends Engine:
+  private final class OpenSslEngine(tls: Ptr[Byte], outgoing: ByteBuffer, incoming: ByteBuffer)(using Opening)
+      extends Engine:
 
     def handshake(): Boolean = gears_tls_handshake(tls) match
       case 1          => true
@@ -269,4 +270,4 @@ private[tls] object Platform:
             Some(bytes)
         }
 
-    def free(): Unit = gears_tls_free(tls)
+    def release()(using Ending, Async): Unit = gears_tls_free(tls)

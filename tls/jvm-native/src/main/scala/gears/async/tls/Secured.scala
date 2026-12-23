@@ -34,14 +34,14 @@ private[tls] final class Secured(engine: Engine^, under: Connection^)(using Open
   private val sending = Semaphore(1) // the engine's output is taken and sent as one step
 
   // Each guarded by the engine's monitor.
-  private var freed = false
+  private var released = false
   private var outputEnded = false
   private var inputEnded = false
   private var endedWithPeer = false // the output was ended by the peer's end, as TLS before 1.3 has it
   private var underOutputEnded = false // under `writing`
 
   private inline def locked[A](inline body: A): A = engine.synchronized {
-    if freed then throw new IOException("The connection has been released")
+    if released then throw new IOException("The connection has been released")
     body
   }
 
@@ -180,10 +180,12 @@ private[tls] final class Secured(engine: Engine^, under: Connection^)(using Open
         under.endOfOutput()
     finally turn.release()
 
-  /** Ends the output, if that was not done, without waiting for the peer, and gives the engine back. */
+  /** Ends the output, if that was not done, without waiting for the peer, and lets go of the engine: no call to it is
+    * under way after, and none is made, so that the scope can release it next.
+    */
   def release()(using Ending^, Async^): Unit =
     try
-      val unended = engine.synchronized(!freed && !outputEnded)
+      val unended = engine.synchronized(!released && !outputEnded)
       // Its notice only: the connection underneath is its opener's to end.
       if unended then
         try
@@ -193,12 +195,7 @@ private[tls] final class Secured(engine: Engine^, under: Connection^)(using Open
           }
           flush()
         catch case _: IOException => () // a peer that has gone is not told
-    finally
-      engine.synchronized {
-        if !freed then
-          freed = true
-          engine.free()
-      }
+    finally engine.synchronized { released = true }
 
   /** For the tests: has the engine do `what`, which nothing of a connection's asks of it, and sends what comes of it.
     */
@@ -217,14 +214,15 @@ private[tls] object Secured:
   inline val RecordSize = 16384
 
   /** `under` secured by an engine over `count` buffers of `pool`, borrowed for as long as the connection is: the engine
-    * is the connection's own, freed when the scope ends, or at once if the handshake fails.
+    * is the connection's own, released after it when the scope ends, or at once if the handshake fails.
     */
   def opened(under: Connection^, pool: Buffers^, count: Int)(
-      engine: IndexedSeq[ByteBuffer] => Engine
+      make: IndexedSeq[ByteBuffer] => (Opening^) ?=> Engine
   )(using s: Scope^, a: Async^): SecureConnection^{s, under, pool} = Scope.extend:
     // Trusted: the engine's for as long as the connection is, which is opened after them in the same scope.
     val buffers = IndexedSeq.fill(count)(unsafeAssumePure(pool.borrow()))
+    val engine = Scoped.open(make(buffers))
     // Made of `under`, which may end before the scope: `release` bears that, a peer it cannot tell is not told.
-    val secured = Scoped.borrowing(under)(new Secured(engine(buffers), under))
+    val secured = Scoped.borrowing(under)(new Secured(engine, under))
     secured.handshake()
     secured

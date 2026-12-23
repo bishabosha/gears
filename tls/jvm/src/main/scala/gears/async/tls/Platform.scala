@@ -44,7 +44,7 @@ private[tls] object Platform:
     val protocols = settings.offered
     val versions = if settings.older then Set("TLSv1.2") else Versions
     new EngineContext(pool.nn, BuffersEach):
-      def engine(serverName: String | Null, buffers: IndexedSeq[ByteBuffer]): Engine =
+      def engine(serverName: String | Null, buffers: IndexedSeq[ByteBuffer])(using Opening): Engine =
         // The name is what the server is asked for (SNI), unless it is an address, and what its certificate is checked
         // against: no port, as no session is kept to be found by it.
         val engine = if serverName == null then ssl.createSSLEngine() else ssl.createSSLEngine(serverName, -1)
@@ -84,7 +84,7 @@ private[tls] object Platform:
     * A buffer that turns out too small is left for a larger one, on the heap: none should, as the pool's are sized for
     * what the JDK says it makes.
     */
-  private[tls] final class JsseEngine(engine: SSLEngine, buffers: IndexedSeq[ByteBuffer]) extends Engine:
+  private[tls] final class JsseEngine(engine: SSLEngine, buffers: IndexedSeq[ByteBuffer])(using Opening) extends Engine:
     private val packet = engine.getSession.getPacketBufferSize
     // What the peer sent and the engine has not taken: written to, and flipped for the length of an unwrap.
     private var input = buffers(0).clear()
@@ -280,4 +280,4 @@ private[tls] object Platform:
       try engine.getSession.getPeerCertificates.headOption.map(_.getEncoded)
       catch case _: javax.net.ssl.SSLPeerUnverifiedException => None
 
-    def free(): Unit = ()
+    def release()(using Ending, Async): Unit = ()
