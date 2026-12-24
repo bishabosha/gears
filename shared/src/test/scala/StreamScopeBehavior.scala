@@ -51,6 +51,22 @@ class StreamScopeBehavior extends munit.FunSuite {
       assertEquals(log2.entries, Vector("open a", "close a"))
   }
 
+  test("a scope whose body is left in another way than by a failure closes what it had opened too") {
+    Async.fromSync:
+      for thrown <- List[Throwable](new InterruptedException("stop"), new scala.util.control.ControlThrowable {}) do
+        val log = Log()
+        val left =
+          try
+            Scope:
+              log.open("a")
+              Scope.extend:
+                log.open("b")
+                throw thrown
+          catch case e: Throwable => e
+        assertEquals(left, thrown)
+        assertEquals(log.entries, Vector("open a", "open b", "close b", "close a"), thrown.toString)
+  }
+
   private class Own(log: Log, name: String)(using Opening) extends Scoped:
     log.entries :+= s"open $name"
     def release()(using Ending, Async): Unit = log.entries :+= s"close $name"
