@@ -470,6 +470,14 @@ class Http2Suite extends IoSuite:
       assertEquals(stream, Seq(8), "the peer is told of the room, and once")
   }
 
+  test("what the peer asked is answered, also where whoever read it is cancelled before it could be") {
+    Io.run(using backend):
+      val (ping, _, _) = cancelledWithNoTurn(1, frame(6, 0, 0, new Array[Byte](8)))
+      assertEquals(ping, Seq(6))
+      val (settings, _, _) = cancelledWithNoTurn(1, frame(4, 0, 0, Array.emptyByteArray))
+      assertEquals(settings, Seq(4))
+  }
+
   /** A connection that is read of what it is fed: bytes, or a failure for one read. */
   private final class Fed extends gears.async.streams.net.Connection:
     private val fed = UnboundedChannel[Chunk[Byte] | Throwable]()
