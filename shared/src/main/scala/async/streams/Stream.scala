@@ -452,7 +452,12 @@ sealed trait Stream[+A]:
     *
     * One timer of the backend's is waited on for as long as the stream runs, moved as each element comes.
     */
-  def idleTimeout(limit: FiniteDuration)(using io: Io[Interface]): Stream[A]^{this} =
+  def idleTimeout(limit: FiniteDuration)(using io: Io[Interface]): Stream[A]^{this} = new Stream[A] {
+    // With a timer of its own each time it is run: it may be run by several at once.
+    protected def run(downstream: Sink[A]^)(using Async^): Unit = Stream.this.idleTimeoutOnce(limit).run(downstream)
+  }
+
+  private def idleTimeoutOnce(limit: FiniteDuration)(using io: Io[Interface]): Stream[A]^{this} =
     val never = 365L * 24 * 3600 * 1_000_000_000L
     val alarm = Alarm(System.nanoTime() + never)
     val watched = new Stream[A] {
