@@ -79,6 +79,11 @@ trait Connection extends ByteSource with ByteSink:
     */
   def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit
 
+  /** What `writeWithin` gave it last, or `null`, also where that is not known: for who would give it a time only where
+    * it has none.
+    */
+  private[async] def writeLimit: scala.concurrent.duration.FiniteDuration | Null = null
+
 object Connection:
 
   /** A connection over the socket `open` opens, closed gracefully when the scope ends, reading into and writing from

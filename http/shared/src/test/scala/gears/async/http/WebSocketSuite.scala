@@ -244,6 +244,94 @@ class WebSocketSuite extends IoSuite:
     gone.complete(scala.util.Success(())) // or this would wait for it
     assertEquals(outcome, Some(scala.util.Success(())))
 
+  /** A connection whose peer takes a write after `after`, where it is given that long, or never, with `null`. */
+  private final class Slow(after: FiniteDuration | Null) extends Connection:
+    val waits = Future.Promise[Unit]()
+    @volatile var taken = Array.emptyByteArray
+    @volatile private var limit: FiniteDuration | Null = null
+    def readOrNull()(using Async): gears.async.streams.Chunk[Byte] | Null = null
+    def write(bytes: gears.async.streams.Chunk[Byte])(using Async): Unit =
+      val allowed = limit
+      if after == null then
+        waits.complete(scala.util.Success(()))
+        Future.Promise[Unit]().asFuture.await
+      else if allowed != null && allowed < after then throw new TimeoutException(s"nothing taken within $allowed")
+      else taken = taken ++ bytes.toArray
+    def endOfOutput()(using Async): Unit = ()
+    def abandon(): Unit = ()
+    def reset(): Unit = ()
+    def localAddress = gears.async.io.UnixAddress("")
+    def peerAddress = gears.async.io.UnixAddress("")
+    def readWithin(limit: FiniteDuration | Null): Unit = ()
+    def readUntil(nanoTime: Long): Unit = ()
+    def writeWithin(limit: FiniteDuration | Null): Unit = this.limit = limit
+    override private[async] def writeLimit: FiniteDuration | Null = limit
+
+  test(
+    "a socket that is released gives its peer the time writes have to take the close, and 2 s where they have none"
+  ) {
+    Io.run(using backend):
+      // The peer takes it after 3 s, which nothing here waits for.
+      for (limit, told) <- List[(FiniteDuration | Null, String)]((30.seconds, "880203e8"), (null, "")) do
+        val slow = new Slow(3.seconds)
+        slow.writeWithin(limit)
+        Scope(opened(slow, client = false, None, 1 << 20)): Unit
+        assertEquals(shown(slow.taken), told, s"given $limit")
+  }
+
+  test("a server that is stopped as it closes a socket does not wait for a client that takes nothing") {
+    Io.run(using backend):
+      val stuck = new Slow(null)
+      stuck.writeWithin(60.seconds)
+      val headers = Seq(
+        Header("Connection", "Upgrade"),
+        Header("Upgrade", "websocket"),
+        Header("Sec-WebSocket-Version", "13"),
+        Header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+      )
+      val request = HttpRequest("GET", "http", "localhost", "/", headers, HttpBody.Empty)
+      val run = WebSocket.accept(request)(_ => ()).body match
+        case HttpBody.Upgrade(run) => run
+        case other                 => fail(s"not agreed to: $other")
+      val serving = Future(run(stuck, summon[Async]))
+      stuck.waits.asFuture.await
+      serving.cancel()
+      val until = System.nanoTime() + 5.seconds.toNanos
+      while serving.poll().isEmpty && System.nanoTime() < until do summon[gears.async.AsyncOperations].sleep(1)
+      val over = serving.poll().nonEmpty
+      assert(over, "it is over")
+  }
+
+  test("a client's socket is written to within its `writeTimeout`, whichever connection it is over") {
+    Io.run(using backend):
+      // Not secured and secured, speaking HTTP/1.1 and HTTP/2.
+      for secure <- List(false, true); second <- List(false, true) do
+        Scope:
+          val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+          val tls =
+            if second then TlsFixtures.localhost.protocols("h2", "http/1.1") else TlsFixtures.localhost
+          val serving = Future(HttpServer.serve(listener, handler, if secure then Tls.server(tls) else null))
+          val authority = s"localhost:${listener.address.asInstanceOf[IpSocketAddress].port}"
+          val settings = HttpClient.Settings(priorKnowledge = second && !secure, writeTimeout = 30.seconds)
+          val client = HttpClient(TlsFixtures.trusting, settings = settings)
+          val scheme = if secure then "https" else "http"
+          val asked = HttpRequest(
+            "GET",
+            scheme,
+            authority,
+            "/echo",
+            Seq(Header("Sec-WebSocket-Version", "13")),
+            HttpBody.Empty
+          )
+          val limit = Scope:
+            val key = Seq(Header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="))
+            val upgraded = client.upgrade(asked, "websocket", key)
+            assertEquals((upgraded.head.status, upgraded.stream), (101, second))
+            upgraded.connection.writeLimit
+          serving.cancel()
+          assertEquals(limit, 30.seconds: FiniteDuration | Null, s"secured: $secure, HTTP/2: $second")
+  }
+
   test("a socket is released once what is being compressed has been, and not under it") {
     import gears.async.default.given
     Async.fromSync:
