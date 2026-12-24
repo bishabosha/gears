@@ -82,13 +82,13 @@ final class HttpClient private (
           if http2 == null && lease.reused then
             // One that speaks HTTP/1.1 and was kept, which the server may have closed since: left to the requests it
             // was kept for.
-            Scope.bracket(lease)(_.keep())
+            Scope.borrowing(pool)(lease)(_.keep())
             null
           else if http2 == null then
             // One that speaks HTTP/1.1, just opened: it is the other protocol's, and is not given back to be kept.
             upgradeOver(lease.value.http.nn, lease.value.connection, request, protocol, keyed)
           else
-            Scope.bracket(lease)(lease => if lease.value.http2.nn.usable then lease.keep())
+            Scope.borrowing(pool)(lease)(lease => if lease.value.http2.nn.usable then lease.keep())
             if !http2.tunnels() then null
             else
               val answer = Scope.bracket(http2.tunnel(request, protocol))(answer => http2.done(answer))
@@ -192,7 +192,7 @@ final class HttpClient private (
     val body: ReceivedBody^{s, this} =
       if http2 != null then
         // A connection that carries many requests at once: kept for as long as it will take another.
-        Scope.bracket(lease)(lease => if lease.value.http2.nn.usable then lease.keep())
+        Scope.borrowing(pool)(lease)(lease => if lease.value.http2.nn.usable then lease.keep())
         val answer = Scope.bracket {
           try http2.exchange(asking)
           catch case e: Http2Refused if replayable => throw new HttpClient.Stale(e)
@@ -206,7 +206,7 @@ final class HttpClient private (
         var answered = false
         var keepable = false
         // Before the lease is given back: whether its connection is one to keep, and if not, whether to wait for it.
-        Scope.bracket(lease) { lease =>
+        Scope.borrowing(pool)(lease) { lease =>
           val kept = lease.value
           val http = kept.http.nn
           if answered && keepable && !http.bodyUnread && !http.connectionEnded then

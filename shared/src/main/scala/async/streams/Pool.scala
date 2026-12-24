@@ -31,8 +31,8 @@ import caps.unsafe.unsafeAssumePure
   * Idle expiry is checked on `lease` only; there is no background eviction. Liveness is not checked: see
   * `Lease.reused`.
   *
-  * Under capture checking a lease and its value are typed for the borrower's scope and cannot escape it. The pool's
-  * per-resource scope is not tracked by the types.
+  * Under capture checking a lease and its value are typed for the borrower's scope and for the pool, and outlive
+  * neither. The pool's per-resource scope is not tracked by the types.
   */
 final class Pool[K, R] private (
     idle: FiniteDuration,
@@ -41,6 +41,7 @@ final class Pool[K, R] private (
     awaited: K -> Boolean,
     open: K -> (Scope^, Async^) ?-> R
 ):
+  this: Pool[K, R]^ =>
   import Pool.*
 
   private final class Entry(val value: R, val scope: Scope):
@@ -204,14 +205,15 @@ final class Pool[K, R] private (
     * has capacity 1 or fails, each opens its own, and the key is not waited on again until one of its resources has
     * capacity above 1.
     */
-  def lease(key: K, fresh: Boolean = false)(using s: Scope^, a: Async^): Lease[R]^{s} =
+  def lease(key: K, fresh: Boolean = false)(using s: Scope^, a: Async^): Lease[R]^{s, this} =
     val (entry, reused) = find(key, fresh) match
       case found: Entry => (found, true)
       case open: Open   => (make(key, open.told), false)
-    Scope.bracket(new Leased(entry.value, reused)) { lease =>
-      val extra = giveBack(key, entry, lease.kept)
-      if extra != null then close(extra)
-    }
+    // Unchecked: the scope may end after the pool has, which this bears, there being nothing left to keep.
+    val giving: (Boolean, Async^) -> Unit = unsafeAssumePure: (keep: Boolean, async: Async^) =>
+      val extra = giveBack(key, entry, keep)
+      if extra != null then close(extra)(using async)
+    Scope.borrowing(this)(new Leased(entry.value, reused))(lease => giving(lease.kept, summon[Async]))
 
   private final class Leased(val value: R, val reused: Boolean) extends Lease[R]:
     @volatile var kept = false
