@@ -152,7 +152,9 @@ def nodeWith(stacks: String): NodeJSEnv =
 // Since bodies are written 64 KB at a time (2026-12-18) the suite of `http` itself ends the same way with stacks that
 // grow ("RangeError", nine frames deep, in its HTTP/2 suite), and tapir's with "SuspendError" at 6 MB in six runs of
 // eight. At 12 MB `http` passed 14 of 14, tapir 8 of 8 and sttp 8 of 8; at 16 MB each 8 of 8.
-lazy val jsFixedStacks = Seq(jsEnv := Def.uncached(nodeWith("--wasm-stack-switching-stack-size=12288")))
+// Since 2026-12-24 `http` ends that way at 12 MB in about half its runs, at 10 MB in two of three and at 14 MB in two
+// of five. At 16 MB it passed eight of eight, and then one in six of the three projects' runs together did not.
+lazy val jsFixedStacks = Seq(jsEnv := Def.uncached(nodeWith("--wasm-stack-switching-stack-size=16384")))
 
 // gears' I/O interface lives in the core project, in `gears.async.io` (shared, so every platform has it), with what a
 // backend shares in `gears.async.io.internal` and the runner, `Io.run`, per platform. Backends live in projects of
