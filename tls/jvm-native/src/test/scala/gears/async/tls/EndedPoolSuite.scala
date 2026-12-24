@@ -1,11 +1,14 @@
 package gears.async.tls
 
+import gears.async.Async
+import gears.async.AsyncOperations
 import gears.async.Future
 import gears.async.io.Io
 import gears.async.io.testkit.BufferArena
 import gears.async.io.testkit.MarkedBuffers
 import gears.async.streams.Chunk
 import gears.async.streams.Scope
+import gears.async.streams.net.Connection
 
 import java.io.IOException
 
@@ -37,4 +40,66 @@ class EndedPoolSuite extends OverBackend with TlsTestSupport:
         }
         // Nor was it as the connection was released.
         assertEquals(marked.writtenSince, 0)
+  }
+
+  /** `under`, whose next write waits once `hold` is called, until `gate` is complete. */
+  private final class Stuck(under: Connection) extends Connection:
+    @volatile private var holding = false
+    val asked = Future.Promise[Unit]() // that it was read from
+    val reached = Future.Promise[Unit]()
+    val gate = Future.Promise[Unit]()
+    def hold(): Unit = holding = true
+    def readOrNull()(using Async): Chunk[Byte] | Null =
+      asked.complete(scala.util.Success(()))
+      under.readOrNull()
+    def write(bytes: Chunk[Byte])(using Async): Unit =
+      if holding then
+        holding = false
+        reached.complete(scala.util.Success(()))
+        gate.asFuture.await
+      under.write(bytes)
+    def endOfOutput()(using Async): Unit = under.endOfOutput()
+    def abandon(): Unit = under.abandon()
+    def reset(): Unit = under.reset()
+    def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = under.localAddress
+    def peerAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = under.peerAddress
+    def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = ()
+    def readUntil(nanoTime: Long): Unit = ()
+    def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = ()
+
+  test("a server's context is there for a handshake while its pool waits for another connection's write") {
+    Io.run(using backend):
+      val (near, far) = pair()
+      val (nearLater, farLater) = pair()
+      Scope:
+        val first = Tls.client(trusting)
+        val second = Tls.client(trustingAnother.protocols("h2"))
+        Scope { (outer: Scope) ?=>
+          val stuck = new Stuck(far)
+          val begun = Future.Promise[Future[SecureConnection]]()
+          val serving = Future:
+            Scope:
+              val server = Tls.server(localhostAndOther.protocols("h2"))
+              val there = Future(first.secure(near, "localhost")(using outer))
+              val here = server.secure(stuck)(using outer)
+              there.await
+              stuck.hold()
+              Future(here.write(Chunk(1.toByte)))
+              stuck.reached.asFuture.await
+              // One that is still to hear from its client, as the scope ends.
+              val later = new Stuck(farLater)
+              val shaking = Future(server.secure(later)(using outer))
+              later.asked.asFuture.await
+              begun.complete(scala.util.Success(shaking))
+          try
+            val shaking = begun.asFuture.await
+            summon[AsyncOperations].sleep(100) // by when the scope is ending, and waits for the write
+            val asking = Future(second.secure(nearLater, "other.test"))
+            val here = shaking.await // first: a client whose server has failed hears nothing over this connection
+            val there = asking.await
+            assertEquals(there.protocol, Some("h2"))
+            assertEquals(here.protocol, Some("h2"))
+          finally stuck.gate.complete(scala.util.Success(()))
+          serving.awaitResult: Unit
+        }
   }
