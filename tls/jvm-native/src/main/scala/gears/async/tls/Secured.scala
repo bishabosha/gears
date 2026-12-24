@@ -48,6 +48,9 @@ private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held
   private var endedWithPeer = false // the output was ended by the peer's end, as TLS before 1.3 has it
   private var underOutputEnded = false // under `writing`
 
+  // As the pool of its buffers is closed, and its context is freed: the engine is asked for nothing after.
+  held.stopping(unsafeAssumePure(() => engine.synchronized { released = true }))
+
   private inline def locked[A](inline body: A): A = engine.synchronized {
     if released then throw new IOException("The connection has been released")
     body
@@ -67,6 +70,7 @@ private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held
 
   /** As `flush`, for whoever has the turn to send. */
   private def flushing()(using Async^): Unit =
+    held.check() // what was kept is in one of the buffers
     val kept = unsent
     if kept != null then
       if kept.hasRemaining then under.writeBuffer(kept)
@@ -247,7 +251,10 @@ private[tls] object Secured:
   )(using io: Io[Interface])(using s: Scope^, a: Async^): SecureConnection^{s, under, pool} = Scope.extend:
     // Trusted: the engine's for as long as the connection is, which is opened after them in the same scope.
     val held = pool.hold(count)
-    val engine = Scoped.open(make(held.buffers))
+    // In a turn, for what the engine is made of is there for as long as the pool is not closed, which takes one too.
+    val engine = held.turns.taking:
+      held.check()
+      Scoped.open(make(held.buffers))
     // Made of `under`, which may end before the scope: `release` bears that, a peer it cannot tell is not told.
     val secured = Scoped.borrowing(under)(new Secured(engine, under, held))
     secured.handshake()
