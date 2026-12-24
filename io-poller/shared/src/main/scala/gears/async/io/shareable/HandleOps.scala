@@ -50,6 +50,10 @@ abstract class AbstractCloseOp(val handle: BaseHandle)
     */
   final def handleClosed(): Unit =
     if claimAtCloseFire() then completeFromCloseFire(WorkpoolScheduler.SuccessUnit)
+
+  /** As `handleClosed`, where closing failed: this fails with what it failed with. */
+  final def closeFailed(failure: Throwable): Unit =
+    if claimAtCloseFire() then completeFromCloseFire(scala.util.Failure(failure))
 }
 
 /** Single-use operation that opens a pipe via `pipe` and stores its read and write ends in `readSlot` and `writeSlot`.
