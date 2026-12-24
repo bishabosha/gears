@@ -11,6 +11,7 @@ import gears.async.streams.ByteChunk
 import gears.async.streams.Chunk
 import gears.async.streams.Scope
 import gears.async.streams.Stream
+import gears.async.streams.net.Connection
 import gears.async.streams.net.tcp
 import gears.async.tls.Tls
 import gears.async.tls.TlsContext
@@ -142,6 +143,57 @@ class HttpConnectionSuite extends IoSuite:
         assert(asked.failed.toOption.exists(_.isInstanceOf[TimeoutException]), s"of a silent server: $asked")
         assert(took >= 150.millis && took < 3.seconds, s"given up after $took")
         silent.cancel()
+  }
+
+  /** `under`, which takes nothing once it is `stuck`: a write waits for ever, or is over at once where it is given no
+    * more than the 2 s that the end of a connection is.
+    */
+  private final class Stuck(under: Connection) extends Connection:
+    @volatile var stuck = false
+    val waits = Future.Promise[Unit]()
+    val gone = Future.Promise[Unit]()
+    @volatile private var limit: FiniteDuration | Null = null
+    def readOrNull()(using Async): Chunk[Byte] | Null = under.readOrNull()
+    def write(bytes: Chunk[Byte])(using Async): Unit =
+      val allowed = limit
+      if !stuck then under.write(bytes)
+      else if allowed != null && allowed <= 2.seconds then throw new TimeoutException(s"nothing taken within $allowed")
+      else
+        waits.complete(scala.util.Success(()))
+        gone.asFuture.await
+        throw new IOException("gone")
+    def endOfOutput()(using Async): Unit = under.endOfOutput()
+    def abandon(): Unit = ()
+    def reset(): Unit = ()
+    def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = under.localAddress
+    def peerAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = under.peerAddress
+    def readWithin(limit: FiniteDuration | Null): Unit = ()
+    def readUntil(nanoTime: Long): Unit = ()
+    def writeWithin(limit: FiniteDuration | Null): Unit = this.limit = limit
+    override private[async] def writeLimit: FiniteDuration | Null = limit
+
+  test("a server that is stopped as it answers does not wait `writeTimeout` for a secured client that takes nothing") {
+    Io.run(using backend):
+      Scope:
+        val (near, far) = pair()
+        val server = Tls.server(TlsFixtures.localhost)
+        val stuck = new Stuck(far)
+        val handler = HttpHandler: _ =>
+          stuck.stuck = true
+          HttpResponse(200, Nil, HttpBody.text("not taken"))
+        val serving = Future(Scope(HttpServer.serveConnection(server.secure(stuck), secure = true, handler)))
+        val asking = Future(Scope:
+          val connection = Tls.client(TlsFixtures.trusting).secure(near, "localhost")
+          connection.write(ByteChunk.wrap("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes("UTF-8")))
+          connection.readOrNull(): Unit)
+        stuck.waits.asFuture.await
+        serving.cancel()
+        val until = System.nanoTime() + 5.seconds.toNanos
+        while serving.poll().isEmpty && System.nanoTime() < until do summon[gears.async.AsyncOperations].sleep(1)
+        val over = serving.poll().nonEmpty
+        stuck.gone.complete(scala.util.Success(())) // or this would wait for it
+        asking.cancel()
+        assert(over, "it is over")
   }
 
   test("a server that is secured a little at a time, for longer than a connection has, is given up on in time") {

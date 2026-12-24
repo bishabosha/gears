@@ -12,6 +12,7 @@ import gears.async.streams.net.Connection
 
 import java.io.IOException
 import java.nio.charset.StandardCharsets
+import scala.concurrent.duration.*
 
 /** TLS between a client and a server joined in memory, with no socket: a backend times what is timed. */
 class TlsSuite extends OverBackend with TlsTestSupport:
@@ -88,6 +89,52 @@ class TlsSuite extends OverBackend with TlsTestSupport:
           }
         }
       }
+  }
+
+  /** `under`, whose peer takes a write after 3 s once it is `slow`, where the write is given that long: which nothing
+    * waits for.
+    */
+  private final class Slow(under: Connection) extends Connection:
+    @volatile var slow = false
+    @volatile var cut = false
+    @volatile private var limit: FiniteDuration | Null = null
+    def readOrNull()(using Async): Chunk[Byte] | Null = under.readOrNull()
+    def write(bytes: Chunk[Byte])(using Async): Unit =
+      val allowed = limit
+      if slow && allowed != null && allowed < 3.seconds then
+        throw new java.util.concurrent.TimeoutException(s"nothing taken within $allowed")
+      under.write(bytes)
+    def endOfOutput()(using Async): Unit = under.endOfOutput()
+    def abandon(): Unit = ()
+    def reset(): Unit = cut = true
+    def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = under.localAddress
+    def peerAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = under.peerAddress
+    def readWithin(limit: FiniteDuration | Null): Unit = ()
+    def readUntil(nanoTime: Long): Unit = ()
+    def writeWithin(limit: FiniteDuration | Null): Unit = this.limit = limit
+    override private[async] def writeLimit: FiniteDuration | Null = limit
+
+  test(
+    "a connection that is released gives its peer the time writes have to take TLS's end, and 2 s where they have none"
+  ) {
+    Io.run(using backend):
+      for (limit, whole) <- List[(FiniteDuration | Null, Boolean)]((30.seconds, true), (null, false)) do
+        val (near, far) = pair()
+        Scope:
+          val server = Tls.server(localhost)
+          val client = Tls.client(trusting)
+          val serving = Future(Scope(string(ByteChunk.wrap(all(server.secure(far))))))
+          val slow = new Slow(near)
+          Scope:
+            val connection = client.secure(slow, "localhost")
+            connection.writeWithin(limit)
+            connection.write(text("all of it"))
+            slow.slow = true
+          near.endOfOutput() // the connection's own, which TLS's is not
+          val heard = serving.awaitResult
+          assertEquals(slow.cut, !whole, s"given $limit")
+          if whole then assertEquals(heard, scala.util.Success("all of it"))
+          else assert(heard.isFailure, s"what was cut short was read as whole: $heard")
   }
 
   test("a client and a server shake hands, agree on a protocol, and exchange bytes both ways") {
