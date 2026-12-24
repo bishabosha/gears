@@ -16,6 +16,8 @@ import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets.UTF_8
+import java.util.concurrent.TimeoutException
+import scala.concurrent.duration.*
 
 import language.experimental.captureChecking
 
@@ -97,11 +99,14 @@ final class WebSocket private[http] (
     finally guard.release()
 
   /** Closes the socket, if it was not, and frees what compressing holds, once no message is being compressed or read
-    * with it, and none is after. The socket's end, on either side.
+    * with it, and none is after. The socket's end, on either side. The peer has a time to take the close in, whatever
+    * it is given for the rest, as nothing interrupts this.
     */
   def release()(using Ending^, Async^): Unit =
-    try close()
-    catch case _: IOException => () // a peer that has gone is not told
+    try
+      connection.writeWithin(Notice)
+      close()
+    catch case _: IOException | _: TimeoutException => () // a peer that has gone, or reads nothing, is not told
     finally free()
 
   private def free()(using Ending^, Async^): Unit =
@@ -488,6 +493,9 @@ object WebSocket:
 
   /** How much of a compressed message is read at a time. */
   private inline val Slice = 4096
+
+  // How long a peer has to take in that the socket is closed, as it is released.
+  private val Notice = 2.seconds
 
   private inline val Extension = "permessage-deflate"
 
