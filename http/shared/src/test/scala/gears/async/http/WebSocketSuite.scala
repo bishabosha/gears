@@ -204,6 +204,31 @@ class WebSocketSuite extends IoSuite:
         assert(read.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"read after ($keeps): $read")
   }
 
+  test("a socket is released also where the other end takes nothing, which it is given a time to do") {
+    Io.run(using backend):
+      val gone = Future.Promise[Unit]()
+      // A write waits for ever, unless it is given a time: it is then over, as if that had passed.
+      val full = new Connection:
+        private var limit: FiniteDuration | Null = null
+        def readOrNull()(using Async): gears.async.streams.Chunk[Byte] | Null = null
+        def write(bytes: gears.async.streams.Chunk[Byte])(using Async): Unit =
+          if limit != null then throw new TimeoutException(s"nothing taken within $limit") else gone.asFuture.await
+        def endOfOutput()(using Async): Unit = ()
+        def abandon(): Unit = ()
+        def reset(): Unit = ()
+        def localAddress = gears.async.io.UnixAddress("")
+        def peerAddress = gears.async.io.UnixAddress("")
+        def readWithin(limit: FiniteDuration | Null): Unit = ()
+        def readUntil(nanoTime: Long): Unit = ()
+        def writeWithin(limit: FiniteDuration | Null): Unit = this.limit = limit
+      val released = Future(Scope(opened(full, client = false, None, 1 << 20): Unit))
+      val until = System.nanoTime() + 2.seconds.toNanos
+      while released.poll().isEmpty && System.nanoTime() < until do summon[gears.async.AsyncOperations].sleep(1)
+      val outcome = released.poll()
+      gone.complete(scala.util.Success(())) // or this would wait for it
+      assertEquals(outcome, Some(scala.util.Success(())))
+  }
+
   test("a socket is released once what is being compressed has been, and not under it") {
     import gears.async.default.given
     Async.fromSync:
