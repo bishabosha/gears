@@ -270,9 +270,9 @@ jobs:
         distribution: temurin
         java-version: 21
     - uses: sbt/setup-sbt@v1
-    - name: Install scala-native dependencies, OpenSSL and zlib
+    - name: Install scala-native dependencies, OpenSSL, zlib and libidn2
       if: runner.os == 'Linux'
-      run: sudo apt-get install clang libstdc++-12-dev libssl-dev zlib1g-dev
+      run: sudo apt-get install clang libstdc++-12-dev libssl-dev zlib1g-dev libidn2-dev
     - name: Install OpenSSL
       if: runner.os == 'macOS'
       run: brew install openssl@3
