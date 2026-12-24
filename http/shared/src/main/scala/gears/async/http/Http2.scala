@@ -67,7 +67,13 @@ final class Http2Refused(message: String) extends IOException(message)
   * A frame that has something to answer, as a ping has, is answered by whoever read it, before it reads on. A peer that
   * will not read while it writes can so hold a connection up: nothing here reads and writes at once for one waiter.
   */
-private[http] final class Http2(connection: Connection^, client: Boolean, already: Chunk[Byte], maxHead: Int):
+private[http] final class Http2(
+    connection: Connection^,
+    client: Boolean,
+    already: Chunk[Byte],
+    maxHead: Int,
+    inbound: () -> ArrayDeque[Chunk[Byte]] = () => ArrayDeque[Chunk[Byte]]() // what each stream's data is kept in
+):
   import Http2.*
 
   // What was read from the connection and not yet taken: it begins with `already`.
@@ -100,7 +106,7 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
 
   /** A stream, as this end keeps track of it. */
   private final class Flow(val id: Int, var sendWindow: Long):
-    val inbound = ArrayDeque[Chunk[Byte]]()
+    val inbound = Http2.this.inbound()
     var head: Seq[Header] | Null = null
     var trailers = Seq.empty[Header] // what came after the body
     var ended = false // the peer has sent all it will
@@ -1285,7 +1291,7 @@ private[http] object Http2:
   private inline val DefaultFrame = 16384
 
   /** How much of one stream is taken before its reader has taken any of it, and of all of a connection's together. */
-  private inline val Window = 1024 * 1024
+  private[http] inline val Window = 1024 * 1024
   private inline val ConnectionWindow = 4 * 1024 * 1024
 
   /** How long a peer is given to take what it is told of a stream's end, where it is given no time for the rest. */
