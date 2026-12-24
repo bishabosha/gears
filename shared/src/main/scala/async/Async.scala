@@ -65,28 +65,58 @@ object Async extends AsyncImpl:
       support: AsyncSupport,
       scheduler: support.Scheduler
   ) extends Async(using support, scheduler):
-    private val lock = ReentrantLock()
-    private val condVar = lock.newCondition()
+    /** A wait of the thread's for one thing, which it takes nothing for once it has it, or is interrupted. */
+    private final class Waiting[T] extends Listener[T], Listener.ListenerLock, Listener.NumberedLock:
+      private val come = numberedLock.newCondition()
+      private var over = false // these are the lock's
+      private var had: Option[T] = None
+
+      val lock: Listener.ListenerLock | Null = this
+      val selfNumber: Long = number
+
+      def acquire(): Boolean =
+        numberedLock.lock()
+        if over then numberedLock.unlock()
+        !over
+
+      def release(): Unit = numberedLock.unlock()
+
+      def complete(data: T, source: Async.Source[T]): Unit =
+        had = Some(data)
+        over = true
+        come.signalAll()
+        numberedLock.unlock()
+
+      def result(): T =
+        numberedLock.lock()
+        try
+          while had.isEmpty do
+            if !interruptible then come.awaitUninterruptibly()
+            else
+              try come.await()
+              catch
+                case e: InterruptedException =>
+                  // What came as it was interrupted is not lost: the next wait is the one that is interrupted.
+                  if had.isEmpty then throw e
+                  Thread.currentThread().interrupt()
+          had.get
+        finally
+          over = true
+          numberedLock.unlock()
+    end Waiting
 
     /** Wait for completion of async source `src` and return the result */
     override def await[T](src: Async.Source[T]): T =
       src
         .poll()
         .getOrElse:
-          var result: Option[T] = None
-          src.onComplete:
-            Listener.acceptingListener: (t, _) =>
-              lock.lock()
-              try
-                result = Some(t)
-                condVar.signalAll()
-              finally lock.unlock()
-
-          lock.lock()
-          try
-            while result.isEmpty do if interruptible then condVar.await() else condVar.awaitUninterruptibly()
-            result.get
-          finally lock.unlock()
+          val waiting = Waiting[T]()
+          src.onComplete(waiting)
+          try waiting.result()
+          catch
+            case e: InterruptedException =>
+              src.dropListener(waiting)
+              throw e
 
     /** An Async of the same kind as this one, with a new cancellation group */
     override def withGroup(group: CompletionGroup): Async = Async.LockingAsync(group, interruptible)
