@@ -301,9 +301,19 @@ class Http2Suite extends IoSuite:
     // How long it is given to take a write: now, and as each write was made.
     var limit: FiniteDuration | Null = null
     var limits = Seq.empty[FiniteDuration | Null]
-    def readOrNull()(using Async): Chunk[Byte] | Null =
+    // Whether a read that has nothing takes the time it is given, where it is given one, and not for ever.
+    var timesReads = false
+    private var readLimit: FiniteDuration | Null = null
+    def readOrNull()(using async: Async): Chunk[Byte] | Null =
       val said = says()
-      if said == null then never.asFuture.await
+      if said == null then
+        val limit = readLimit
+        if timesReads && limit != null then
+          val passed = Future.Promise[Unit]()
+          async.scheduler.schedule(limit, () => passed.complete(scala.util.Success(())))
+          passed.asFuture.await
+          throw new java.util.concurrent.TimeoutException(s"nothing within $limit")
+        never.asFuture.await
       said
     def write(bytes: Chunk[Byte])(using Async): Unit =
       if room != null && bytes.size > 9 && bytes(3) == 0 then
@@ -318,7 +328,7 @@ class Http2Suite extends IoSuite:
     def reset(): Unit = ()
     def localAddress: IpSocketAddress = IpSocketAddress(IpAddress.IPv4Loopback, 0)
     def peerAddress: IpSocketAddress = IpSocketAddress(IpAddress.IPv4Loopback, 0)
-    def readWithin(limit: FiniteDuration | Null): Unit = ()
+    def readWithin(limit: FiniteDuration | Null): Unit = readLimit = limit
     def readUntil(nanoTime: Long): Unit = ()
     def writeWithin(limit: FiniteDuration | Null): Unit = this.limit = limit
 
@@ -429,6 +439,62 @@ class Http2Suite extends IoSuite:
       last.cancel()
       assertEquals(sent, (0, 100, rest))
   }
+
+  // What a write to a tunnel can have to wait for: room the peer makes, which this one reads for or another request
+  // does, whose read began before and is not to be over; and the turn to write, which another's write has.
+  for waitsFor <- List("room, as it reads", "room, as another reads", "another's write") do
+    test(s"a write to a tunnel has the time it was given, and no more, waiting for $waitsFor") {
+      Io.run(using backend):
+        def framed(kind: Int, flags: Int, stream: Int, payload: Array[Byte]): Chunk[Byte] =
+          val head = Array[Byte](0, 0, payload.length.toByte, kind.toByte, flags.toByte, 0, 0, 0, stream.toByte)
+          ByteChunk.wrap(head ++ payload)
+        // The server's settings: that there may be tunnels, and that a stream has no room to begin with, or as usual.
+        val roomless = if waitsFor == "another's write" then Array.emptyByteArray else Array[Byte](0, 4, 0, 0, 0, 0)
+        val agreed = new Hpack.Encoder().encode(Seq(Header(":status", "200")))
+        val says = scala.collection.mutable.Queue(
+          framed(4, 0, 0, Array[Byte](0, 8, 0, 0, 0, 1) ++ roomless),
+          framed(1, 4, 1, agreed)
+        )
+        val connection = new Scripted(says = () => if says.isEmpty then null else says.dequeue())
+        connection.timesReads = waitsFor == "room, as it reads"
+        val http2 = new Http2(connection, client = true, Chunk.empty, 64 * 1024)
+        val allowed = http2.tunnels()
+        assert(allowed, "the server lets there be tunnels")
+        val tunnelled = http2.tunnel(HttpRequest("GET", "http", "localhost", "/", Nil, HttpBody.Empty), "websocket")
+        val tunnel = tunnelled.connection
+        val room = Future.Promise[Unit]()
+        val other =
+          if waitsFor == "room, as it reads" then null
+          else if waitsFor == "room, as another reads" then
+            val other = Future(http2.exchange(HttpRequest("GET", "http", "localhost", "/", Nil, HttpBody.Empty)).status)
+            val begun = eventually(connection.sent(3).nonEmpty)
+            assert(begun, "another request is sent")
+            summon[AsyncOperations].sleep(50) // by when it reads
+            other
+          else
+            connection.room = room.asFuture
+            val body = HttpBody.Bytes(new Array[Byte](100))
+            val other = Future(http2.exchange(HttpRequest("POST", "http", "localhost", "/", Nil, body)).status)
+            val turn = eventually(connection.waitsForRoom)
+            assert(turn, "another has the turn to write")
+            other
+        tunnel.writeWithin(50.millis)
+        val writing = Future(tunnel.write(ByteChunk.wrap(Array[Byte](1, 2, 3))))
+        val over = eventually(writing.poll().nonEmpty)
+        val outcome = writing.poll()
+        // Whatever came of it, so that nothing here waits for ever.
+        writing.cancel()
+        room.complete(scala.util.Success(()))
+        val sent = waitsFor != "another's write" || eventually(connection.data(1) == 3)
+        if other != null then other.cancel()
+        assert(over, "the write is over")
+        if waitsFor == "another's write" then
+          assert(outcome.exists(_.isSuccess), s"what came of it: $outcome")
+          assert(sent, "it is written once the other's is")
+        else
+          val late = outcome.exists(_.failed.toOption.exists(_.isInstanceOf[java.util.concurrent.TimeoutException]))
+          assert(late, s"what came of it: $outcome")
+    }
 
   test("a reader that is cancelled as it makes room for more of every stream has it made all the same") {
     Io.run(using backend):
