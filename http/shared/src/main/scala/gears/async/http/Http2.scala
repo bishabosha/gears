@@ -791,16 +791,33 @@ private[http] final class Http2(
       val end = last && rest.isEmpty
       val most = peerFrame
       var frames = 0
-      put {
-        var made = ahead(flow)
-        var piece = now
-        while piece.nonEmpty do
-          val (frame, more) = piece.splitAt(most)
-          made = made ++ framed(Data, if end && more.isEmpty then EndStream else 0, flow.id, frame)
-          frames += 1
-          piece = more
-        made
-      }
+      var begun = false
+      try
+        put {
+          // Looked at again with the turn, which may have been waited for: nothing follows a stream's end.
+          synchronized {
+            if flow.released then throw new IOException("Nothing more is written of a stream that is over")
+            if flow.reset != null then throw flow.reset.nn
+          }
+          begun = true
+          var made = ahead(flow)
+          var piece = now
+          while piece.nonEmpty do
+            val (frame, more) = piece.splitAt(most)
+            made = made ++ framed(Data, if end && more.isEmpty then EndStream else 0, flow.id, frame)
+            frames += 1
+            piece = more
+          made
+        }
+      catch
+        // None of it was sent, and the room for it is there still: the connection's is the other streams' too.
+        case e: Exception if !begun =>
+          synchronized {
+            sendWindow += size
+            flow.sendWindow += size
+          }
+          told()
+          throw e
       synchronized {
         dataSent += frames
         if end then flow.sent = true
