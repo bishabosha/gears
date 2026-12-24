@@ -4,6 +4,7 @@ import gears.async.Async
 import gears.async.Future
 import gears.async.streams.ByteChunk
 import gears.async.streams.Chunk
+import gears.async.uninterruptible
 
 import java.io.IOException
 import scala.scalajs.js
@@ -84,7 +85,10 @@ private[http] object Zlib:
         stream = made
       stream.nn
 
-    /** Waits for `ask`, given what to call when it is done, and gives what the stream made meanwhile. */
+    /** Waits for `ask`, given what to call when it is done, and gives what the stream made meanwhile. It is waited for
+      * also where whoever waits is cancelled, as where compressing is a call that returns: it takes no longer than the
+      * work, and one that was left would end the wait for the piece after it, with that one's bytes yet to come.
+      */
     private def step(ask: (js.Dynamic, js.Function0[Unit]) => Unit)(using Async): Chunk[Byte] =
       val failed = failure
       if failed != null then throw failed
@@ -92,7 +96,7 @@ private[http] object Zlib:
       waiting = done
       val onDone: js.Function0[Unit] = () => settle()
       ask(open(), onDone)
-      done.asFuture.await
+      uninterruptible(done.asFuture.await)
       val made = out
       out = Chunk.empty
       made
