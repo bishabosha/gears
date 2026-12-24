@@ -342,27 +342,58 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
     spare -= 1
     if spare < 0 then error(s"More $what than a peer has any use for", EnhanceYourCalm)
 
-  /** The length a frame says it is of: the frame whose first nine bytes are held. */
-  private def length: Int = ((reader(0) & 0xff) << 16) | ((reader(1) & 0xff) << 8) | (reader(2) & 0xff)
+  /** The length a frame says it is of: the frame whose first nine bytes are held, from `at` on. */
+  private def lengthAt(at: Int): Int =
+    ((reader(at) & 0xff) << 16) | ((reader(at + 1) & 0xff) << 8) | (reader(at + 2) & 0xff)
+
+  /** The stream it says it is of. */
+  private def streamAt(at: Int): Int =
+    ((reader(at + 5) & 0x7f) << 24) | ((reader(at + 6) & 0xff) << 16) | ((reader(at + 7) & 0xff) << 8) |
+      (reader(at + 8) & 0xff)
 
   private def int(bytes: Chunk[Byte], at: Int): Int = Binary.decodeInt(bytes, at)
 
-  /** Reads one frame and acts on it. What goes wrong with it ends the connection, the peer told why if it can be. */
+  /** Reads what goes on with a block of headers of `stream`, whose first frame is held and ends at `from`: until all of
+    * it is held. It goes on in the frames that follow, and in nothing else.
+    */
+  private def needBlock(stream: Int, from: Int)(using Async^): Unit =
+    var end = from
+    var size = from - 9
+    var whole = false
+    while !whole do
+      if !reader.need(end + 9) then error("The connection ended in the middle of a block of headers", Protocol)
+      val more = lengthAt(end)
+      if (reader(end + 3) & 0xff) != Continuation || streamAt(end) != stream then
+        error("A block of headers with something else in the middle of it", Protocol)
+      if more > DefaultFrame then error(s"A frame of $more bytes", FrameSize)
+      size += more
+      if size > 4 * maxHead then error("A block of headers that goes on too long", EnhanceYourCalm)
+      whole = (reader(end + 4) & EndHeaders) != 0
+      end += 9 + more
+      if !reader.need(end) then error("The connection ended in the middle of a block of headers", Protocol)
+
+  /** Reads one frame and acts on it. What goes wrong with it ends the connection, the peer told why if it can be.
+    *
+    * Nothing is taken of what was read until all of the frame is held, and all of its block, where it begins one of
+    * headers: whoever reads may be stopped as it waits for the rest, and the next to read begins where the frame does.
+    */
   private def step()(using Async^): Unit =
     try
       if !reader.need(9) then
         synchronized { finished = true }
         fail(new IOException("The connection ended"))
       else
-        val length = this.length
+        val length = lengthAt(0)
         val kind = reader(3) & 0xff
         val flags = reader(4) & 0xff
-        val stream = int(reader.take(9), 5) & 0x7fffffff
+        val stream = streamAt(0)
         if length > DefaultFrame then error(s"A frame of $length bytes", FrameSize)
-        if !reader.need(length) then
+        if !reader.need(9 + length) then
           synchronized { finished = true }
           fail(new IOException("The connection ended in the middle of a frame"))
         else
+          if kind == Headers && (flags & EndHeaders) == 0 then needBlock(stream, 9 + length)
+          reader.skip(9)
           val payload = reader.take(length)
           if pingEvery != null then
             synchronized {
@@ -435,18 +466,12 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
       if (flags & Priority) != 0 then
         if block.size < 5 then error("Headers with no room for their priority", FrameSize)
         block = block.drop(5)
-      // A block that goes on does so in the frames that follow, and in nothing else.
+      // What goes on with it is held, and is as it is to be (`needBlock`).
       var whole = (flags & EndHeaders) != 0
       while !whole do
-        if !reader.need(9) then error("The connection ended in the middle of a block of headers", Protocol)
-        val more = length
-        val head = reader.take(9)
-        if (head(3) & 0xff) != Continuation || (int(head, 5) & 0x7fffffff) != stream then
-          error("A block of headers with something else in the middle of it", Protocol)
-        if more > DefaultFrame then error(s"A frame of $more bytes", FrameSize)
-        if block.size + more > 4 * maxHead then error("A block of headers that goes on too long", EnhanceYourCalm)
-        whole = (head(4) & EndHeaders) != 0
-        if !reader.need(more) then error("The connection ended in the middle of a block of headers", Protocol)
+        val more = lengthAt(0)
+        whole = (reader(4) & EndHeaders) != 0
+        reader.skip(9)
         block = block ++ reader.take(more)
       val headers = decoder.decode(block.toArray)
       val last = (flags & EndStream) != 0
