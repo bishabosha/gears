@@ -1049,4 +1049,28 @@ trait StreamServerContract extends ContractSuite {
       assert(reached.isFailure, "the listener is open, though its scope has ended")
     }
   }
+
+  test("a server told to listen no more does so while an accept waits for a client, and the accept ends") {
+    running { io ?=>
+      Scope {
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))(using io)
+        val address = listener.address.asInstanceOf[IpSocketAddress]
+        // Two: one that has the turn to accept, and one that waits for it.
+        val accepting = Seq.fill(2)(Future(Scope { listener.accept(); () }))
+        io.sleep(100)
+        val unlistening = Future(listener.unlisten())
+        val told = settled(io, unlistening)
+        assertEquals(told, Success(()))
+        for accept <- accepting do {
+          val outcome = settled(io, accept)
+          assert(outcome.failed.toOption.exists(_.isInstanceOf[IOException]), outcome.toString)
+        }
+        val reached = scala.util.Try(Scope {
+          tcp.connect(address)(using io)
+          ()
+        })
+        assert(reached.isFailure, "the listener is open")
+      }
+    }
+  }
 }
