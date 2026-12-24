@@ -519,8 +519,8 @@ private[http] final class Http2(
             accepted.addLast(flow)
             0
       }
-      if refused != 0 then write(ResetStream, 0, stream, Binary.encodeInt(refused))
       if givenUp != null then givenUp.nn.request()
+      if refused != 0 then answer(ResetStream, 0, stream, Binary.encodeInt(refused))
     case PriorityFrame =>
       if payload.size != 5 then error("A priority that is not one", FrameSize)
       idle("priorities")
@@ -573,14 +573,14 @@ private[http] final class Http2(
               case _ => () // what is not known
             at += 6
         }
-        write(Settings, Ack, 0, Chunk.empty)
+        answer(Settings, Ack, 0, Chunk.empty)
     case PushPromise => error("A push, which was not asked for", Protocol)
     case Ping        =>
       if payload.size != 8 then error("A ping that is not one", FrameSize)
       if stream != 0 then error("A ping that is of a stream", Protocol)
       if (flags & Ack) == 0 then
         idle("pings")
-        write(Ping, Ack, 0, payload)
+        answer(Ping, Ack, 0, payload)
     case GoAway =>
       if payload.size < 8 then error("A leave-taking that is not one", FrameSize)
       val last = int(payload, 0) & 0x7fffffff
@@ -714,6 +714,17 @@ private[http] final class Http2(
 
   private def write(kind: Int, flags: Int, stream: Int, payload: Chunk[Byte])(using Async^): Unit =
     put(framed(kind, flags, stream, payload))
+
+  /** Writes a frame that answers one of the peer's. It is the peer's to have, whoever read what it answers: where that
+    * one is cancelled before it has the turn to write, whoever has the turn writes it.
+    */
+  private def answer(kind: Int, flags: Int, stream: Int, payload: Chunk[Byte])(using Async^): Unit =
+    val frames = framed(kind, flags, stream, payload)
+    try put(frames)
+    catch
+      case e: CancellationException =>
+        owe(frames)
+        throw e
 
   /** Tells the peer that this end is leaving, and why: no stream after the last it began is gone on with. */
   def goAway(code: Int = NoError)(using Async^): Unit =
