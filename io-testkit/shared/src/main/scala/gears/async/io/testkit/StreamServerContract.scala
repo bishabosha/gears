@@ -868,6 +868,24 @@ trait StreamServerContract extends ContractSuite {
     }
   }
 
+  test("whoever waits for a connection as the server ends is told at once") {
+    running { io ?=>
+      Scope { (outer: Scope) ?=>
+        val waiting = Scope {
+          val server = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))(using io, summon[StreamApp.IoSupport])
+          val waiting = List.fill(2)(Future(server.accept()(using outer)))
+          settle(io)
+          waiting
+        }
+        val began = System.nanoTime()
+        val outcomes = waiting.map(_.awaitResult)
+        val took = (System.nanoTime() - began).nanos
+        assert(outcomes.forall(_.isFailure))
+        assert(took < 1.second, s"the server's end was not taken for one for $took")
+      }
+    }
+  }
+
   test("a stream that has nothing for too long fails, and one that keeps having something does not") {
     running { io ?=>
       given Io[backend.Interface] = io
