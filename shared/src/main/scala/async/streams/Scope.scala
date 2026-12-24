@@ -141,6 +141,11 @@ object Scope:
   /** A scope that is no body's: whoever makes it releases it, and its releases use nothing but what is opened in it. */
   private[streams] def alone(): Of[{}] = new Of[{}]()
 
+  /** Whether a scope whose body was left with `e` is released: however it was left, as by an interrupt or a `return`
+    * from within it, but where the machine itself has failed, and can be asked for nothing more.
+    */
+  private[streams] def released(e: Throwable): Boolean = !e.isInstanceOf[VirtualMachineError]
+
   /** Runs `body` in a new scope, released when `body` completes or throws. What the scope's releases may use is what
     * `body` may: say it (`Scope.allowing[{io}]`, or `Scope[R, {io}]`) where a release uses something from outside the
     * scope.
@@ -150,7 +155,7 @@ object Scope:
     val result =
       try body(using scope)
       catch
-        case NonFatal(e) =>
+        case e: Throwable if Scope.released(e) =>
           try scope.close()
           catch case NonFatal(released) => if released ne e then e.addSuppressed(released)
           throw e
@@ -177,7 +182,7 @@ object Scope:
     val value: A^{X} =
       try unsafeAssumePure(body(using own))
       catch
-        case NonFatal(e) =>
+        case e: Throwable if Scope.released(e) =>
           try own.close()
           catch case NonFatal(released) => if released ne e then e.addSuppressed(released)
           throw e

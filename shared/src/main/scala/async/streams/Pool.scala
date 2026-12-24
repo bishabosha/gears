@@ -5,7 +5,6 @@ import gears.async.Future
 
 import java.util.ArrayDeque
 import java.util.HashMap
-import java.util.concurrent.CancellationException
 import scala.annotation.tailrec
 import scala.collection.mutable.Buffer
 import scala.concurrent.duration.FiniteDuration
@@ -173,7 +172,7 @@ final class Pool[K, R] private (
       catch
         case e: Throwable =>
           opened(key, null, told)
-          if NonFatal(e) || e.isInstanceOf[CancellationException] then
+          if Scope.released(e) then
             try scope.close()
             catch case NonFatal(released) => if released ne e then e.addSuppressed(released)
           throw e
