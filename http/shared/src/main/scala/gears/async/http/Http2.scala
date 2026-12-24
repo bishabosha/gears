@@ -994,6 +994,9 @@ private[http] final class Http2(
     def writeWithin(limit: FiniteDuration | Null): Unit =
       limited = true // whoever reads as it waits is to stop in time
       Http2.this.synchronized { flow.sendWithin = limit }
+    override private[async] def writeLimit: FiniteDuration | Null =
+      val own = Http2.this.synchronized(flow.sendWithin)
+      if own != null then own else stallWithin
 
   private def body(flow: Flow): ReceivedBody^{this} = new Body(flow)
 

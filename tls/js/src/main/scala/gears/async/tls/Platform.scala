@@ -399,6 +399,8 @@ private final class NodeSecured(
   def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit =
     under.writeWithin(limit)
 
+  override private[async] def writeLimit: scala.concurrent.duration.FiniteDuration | Null = under.writeLimit
+
   def endOfOutput()(using Async): Unit =
     val turn = writing.acquire()
     try

@@ -102,7 +102,10 @@ final class HttpClient private (
       s: Scope^,
       a: Async^
   ): HttpClient.Upgraded^{s, this} =
-    Scope.extend(upgradeOver(new Http1(connect(request)), request, protocol, keyed))
+    Scope.extend:
+      val connection = connect(request)
+      connection.writeWithin(settings.writeTimeout)
+      upgradeOver(new Http1(connection), request, protocol, keyed)
 
   private def upgradeOver(http: Http1^, request: HttpRequest[?], protocol: String, keyed: Seq[Header])(using
       Async^

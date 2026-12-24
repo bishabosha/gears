@@ -182,6 +182,8 @@ private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held
 
   def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = under.writeWithin(limit)
 
+  override private[async] def writeLimit: scala.concurrent.duration.FiniteDuration | Null = under.writeLimit
+
   def endOfOutput()(using Async^): Unit =
     val turn = writing.acquire()
     try

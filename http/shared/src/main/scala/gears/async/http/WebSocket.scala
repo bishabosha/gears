@@ -99,14 +99,14 @@ final class WebSocket private[http] (
     finally guard.release()
 
   /** Closes the socket, if it was not, and frees what compressing holds, once no message is being compressed or read
-    * with it, and none is after. The socket's end, on either side. The peer has a time to take the close in, whatever
-    * it is given for the rest, as nothing interrupts this. Where a frame is still being written, by one who goes on
-    * after the socket's scope, the peer is not told: how long that takes is not known, and the connection's end ends
-    * it.
+    * with it, and none is after. The socket's end, on either side. The peer has the time to take the close in that it
+    * has for the rest (`writeTimeout`), and one also where it has none, as nothing interrupts this. Where a frame is
+    * still being written, by one who goes on after the socket's scope, the peer is not told: how long that takes is not
+    * known, and the connection's end ends it.
     */
   def release()(using Ending^, Async^): Unit =
     try
-      connection.writeWithin(Notice)
+      if connection.writeLimit == null then connection.writeWithin(Notice)
       writing.poll() match
         case Some(turn) =>
           turn.release()
@@ -500,7 +500,7 @@ object WebSocket:
   /** How much of a compressed message is read at a time. */
   private inline val Slice = 4096
 
-  // How long a peer has to take in that the socket is closed, as it is released.
+  // How long a peer has to take in that the socket is closed, as it is released, where writes have no time.
   private val Notice = 2.seconds
 
   private inline val Extension = "permessage-deflate"

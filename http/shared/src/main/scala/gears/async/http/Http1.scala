@@ -297,6 +297,8 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Ch
     def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit =
       connection.writeWithin(limit)
 
+    override private[async] def writeLimit: scala.concurrent.duration.FiniteDuration | Null = connection.writeLimit
+
   /** Writes the head of a request. With `held`, it is written with the first of the body that follows it, or the body's
     * end: for a body that is at hand, which the head then need not go ahead of.
     */

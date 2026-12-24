@@ -135,7 +135,11 @@ object Connection:
           case e: java.util.concurrent.TimeoutException =>
             leaving(2)
             throw e
-      def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = writer.within(limit)
+      @volatile private var writesHave: scala.concurrent.duration.FiniteDuration | Null = null
+      def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit =
+        writesHave = limit
+        writer.within(limit)
+      override private[async] def writeLimit: scala.concurrent.duration.FiniteDuration | Null = writesHave
       def endOfOutput()(using Async^): Unit = writer.once(io.perform(io.ops.shutdownOutput(sock)))
       def abandon(): Unit = leaving(1)
       def reset(): Unit = leaving(2)
