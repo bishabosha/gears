@@ -164,7 +164,8 @@ class HttpConnectionSuite extends IoSuite:
         throw new IOException("gone")
     def endOfOutput()(using Async): Unit = under.endOfOutput()
     def abandon(): Unit = ()
-    def reset(): Unit = ()
+    @volatile var cut = false
+    def reset(): Unit = cut = true
     def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = under.localAddress
     def peerAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = under.peerAddress
     def readWithin(limit: FiniteDuration | Null): Unit = ()
@@ -194,6 +195,30 @@ class HttpConnectionSuite extends IoSuite:
         stuck.gone.complete(scala.util.Success(())) // or this would wait for it
         asking.cancel()
         assert(over, "it is over")
+  }
+
+  test(
+    "a server that is stopped as it answers over HTTP/2 does not wait `writeTimeout` for a client that takes nothing"
+  ) {
+    Io.run(using backend):
+      val (near, far) = pair()
+      val stuck = new Stuck(far)
+      val handler = HttpHandler: _ =>
+        stuck.stuck = true
+        HttpResponse(200, Nil, HttpBody.text("not taken"))
+      val serving = Future(HttpServer.serveConnection(stuck, secure = false, handler))
+      val client = new Http2(near, client = true, Chunk.empty, 64 * 1024)
+      val asking =
+        Future(client.exchange(HttpRequest("GET", "http", "localhost", "/", Nil, HttpBody.Empty)).status)
+      stuck.waits.asFuture.await
+      serving.cancel()
+      val until = System.nanoTime() + 5.seconds.toNanos
+      while serving.poll().isEmpty && System.nanoTime() < until do summon[gears.async.AsyncOperations].sleep(1)
+      val over = serving.poll().nonEmpty
+      stuck.gone.complete(scala.util.Success(())) // or this would wait for it
+      asking.cancel()
+      assert(over, "it is over")
+      assert(stuck.cut, "the client is told that it was cut")
   }
 
   // Over a connection of the socket's own, over one that was opened to find out what the server speaks, and over one
