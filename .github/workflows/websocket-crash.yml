@@ -1,0 +1,92 @@
+# Temporary: finds where WebSocketSuite dies on Scala Native on Linux. This branch is not to be merged.
+name: websocket-crash
+on:
+  push:
+    branches: [ci-websocket-crash]
+permissions:
+  contents: read
+jobs:
+  crash:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+        fetch-depth: 0
+    - uses: coursier/cache-action@v6
+    - uses: actions/setup-java@v3
+      with:
+        distribution: temurin
+        java-version: 21
+    - uses: sbt/setup-sbt@v1
+    - name: Install
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y clang libstdc++-12-dev libssl-dev zlib1g-dev gdb
+    - name: Link
+      run: sbt 'httpNative/Test/nativeLink; shutdown'
+    - name: Run until it dies
+      run: |
+        cat > /tmp/dump.c <<'C'
+        #include <signal.h>
+        #include <stdlib.h>
+        #include <sys/syscall.h>
+        #include <unistd.h>
+        // Scala Native's handler ends the process with the signal's number: leave a core instead.
+        void _exit(int code) {
+          if (code == SIGSEGV || code == SIGBUS) {
+            sigset_t set; sigemptyset(&set); sigaddset(&set, SIGABRT);
+            sigprocmask(SIG_UNBLOCK, &set, NULL);
+            signal(SIGABRT, SIG_DFL);
+            raise(SIGABRT);
+          }
+          for (;;) syscall(SYS_exit_group, code);
+        }
+        C
+        cc -shared -fPIC -o /tmp/dump.so /tmp/dump.c
+        mkdir -p /tmp/cores
+        sudo sysctl -w kernel.core_pattern=/tmp/cores/core.%e.%p
+        ulimit -c unlimited
+        export LD_PRELOAD=/tmp/dump.so
+        lscpu | grep -E 'Model name|^CPU\(s\)'
+        end=$((SECONDS + 1200)); n=0; died=0
+        while [ $SECONDS -lt $end ] && [ $died -lt 3 ]; do
+          n=$((n + 1))
+          if [ $((n % 4)) = 1 ]; then what='httpNative/testFull'; else what='httpNative/testOnly *WebSocketSuite'; fi
+          sbt "$what" > /tmp/run.log 2>&1 || true
+          cores=$(ls /tmp/cores | wc -l)
+          echo "run $n ($what): $(grep -c 'finished: 0 failed' /tmp/run.log) suites ok, $cores cores"
+          if grep -qE 'nhandled signal|==> X' /tmp/run.log; then
+            died=$((died + 1)); grep -E -A3 'nhandled signal|==> X' /tmp/run.log
+          fi
+        done
+        echo "$died of $n runs died"
+    - name: Where
+      if: always()
+      run: |
+        export DEBUGINFOD_URLS=https://debuginfod.ubuntu.com
+        bin=$(find target -name gears-http-test -type f | head -1); echo "$bin"
+        cat > /tmp/cmds <<'G'
+        set pagination off
+        set debuginfod enabled on
+        set print frame-arguments all
+        info sharedlibrary
+        bt 60
+        python
+        import gdb
+        f = gdb.newest_frame()
+        while f is not None and f.type() != gdb.SIGTRAMP_FRAME: f = f.older()
+        if f is not None and f.older() is not None:
+          f.older().select()
+          for c in ["info symbol $pc", "x/12i $pc-24", "info registers", "p $rsp % 16", "x/24gx $rsp", "info frame"]:
+            print("== " + c)
+            try: gdb.execute(c)
+            except gdb.error as e: print(e)
+        end
+        echo == every thread\n
+        thread apply all bt 25
+        G
+        for core in $(ls /tmp/cores/* 2>/dev/null | head -3); do
+          echo "######## $core"; gdb -q -batch -x /tmp/cmds "$bin" "$core" 2>&1 | head -700
+        done
