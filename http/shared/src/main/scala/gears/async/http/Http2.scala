@@ -1091,12 +1091,21 @@ private[http] final class Http2(
     if first then start()
 
   /** Whether the server lets a stream be asked for as another protocol's, which it says with its settings: they are
-    * waited for.
+    * waited for, as long as the head of a response is (`within`), and it fails with a `TimeoutException` where they
+    * have not come by then.
     */
   def tunnels()(using Async^): Boolean =
     begin()
-    await(peerSettled || dead)
-    synchronized(peerSettled && peerTunnels && failure == null)
+    val limit = headWithin
+    // Looked at after each read, which is over in a part of that time where nothing comes (`bound`).
+    val until = if limit == null then 0L else System.nanoTime() + limit.toNanos
+    def late: Boolean = limit != null && System.nanoTime() - until >= 0
+    await(peerSettled || dead || late)
+    synchronized {
+      if !peerSettled && failure == null && !finished then
+        throw new TimeoutException(s"The server did not say what its settings are within $limit")
+      peerSettled && peerTunnels && failure == null
+    }
 
   /** Asks for a stream to be `protocol`'s (RFC 8441), as `request` says, which has no body: what the server answers,
     * and the stream as a connection, which is the protocol's if the answer is that it is (2xx). It is let go of with

@@ -86,7 +86,7 @@ final class HttpClient private (
             null
           else if http2 == null then
             // One that speaks HTTP/1.1, just opened: it is the other protocol's, and is not given back to be kept.
-            upgradeOver(lease.value.http.nn, request, protocol, keyed)
+            upgradeOver(lease.value.http.nn, lease.value.connection, request, protocol, keyed)
           else
             Scope.bracket(lease)(lease => if lease.value.http2.nn.usable then lease.keep())
             if !http2.tunnels() then null
@@ -105,20 +105,32 @@ final class HttpClient private (
     Scope.extend:
       val connection = connect(request)
       connection.writeWithin(settings.writeTimeout)
-      upgradeOver(new Http1(connection), request, protocol, keyed)
+      upgradeOver(new Http1(connection), connection, request, protocol, keyed)
 
-  private def upgradeOver(http: Http1^, request: HttpRequest[?], protocol: String, keyed: Seq[Header])(using
-      Async^
-  ): HttpClient.Upgraded^{http} =
+  // Over `http`, which is of `connection`.
+  private def upgradeOver(
+      http: Http1^,
+      connection: Connection^,
+      request: HttpRequest[?],
+      protocol: String,
+      keyed: Seq[Header]
+  )(using Async^): HttpClient.Upgraded^{http} =
     val headers = Seq(Header("Host", request.authority)) ++
       request.headers.filterNot(header => HttpServer.Own.exists(header.name.equalsIgnoreCase)) ++ keyed ++
       Seq(Header("Connection", "Upgrade"), Header("Upgrade", protocol))
-    http.writeRequestHead(
-      RequestHead(request.method, if request.target.isEmpty then "/" else request.target, headers)
-    )
-    var head = http.readResponseHead()
-    while head.status == 100 do head = http.readResponseHead()
-    new HttpClient.Upgraded(head, http.upgraded())
+    var answered = false
+    try
+      // The server has the time to answer in that it has for any request, and what is spoken after has its own.
+      connection.readWithin(settings.responseTimeout)
+      http.writeRequestHead(
+        RequestHead(request.method, if request.target.isEmpty then "/" else request.target, headers)
+      )
+      var head = http.readResponseHead()
+      while head.status == 100 do head = http.readResponseHead()
+      connection.readWithin(null)
+      answered = true
+      new HttpClient.Upgraded(head, http.upgraded())
+    finally if !answered then connection.abandon() // whose end is not waited for
 
   /** Sends `request` to its authority, over a connection that is secured if its scheme is `https`, and gives its
     * response, whose body is read within the scope. When the scope ends, the connection is kept for another request if
