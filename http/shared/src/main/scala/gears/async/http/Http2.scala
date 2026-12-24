@@ -822,9 +822,9 @@ private[http] final class Http2(
     if ofStream.nonEmpty || ofAll.nonEmpty then
       try put(ofAll ++ ofStream)
       catch
-        // Every stream's room, which is not lost with this one.
+        // Counted as told, and so it is to be: by whoever has the turn to write.
         case e: CancellationException =>
-          owe(ofAll)
+          owe(ofAll ++ ofStream)
           throw e
 
   /** The frames that say so, of the stream and of the connection, where it is worth telling: they are to be written. */
@@ -874,7 +874,18 @@ private[http] final class Http2(
         else if flow.reset != null then throw flow.reset.nn
         else throw failure.nn
       }
-      if bytes != null then credit(flow, bytes.size)
+      if bytes != null then
+        try credit(flow, bytes.size)
+        catch
+          // A read that is cancelled has taken nothing: it is the next one's, and is counted as taken then.
+          case e: CancellationException =>
+            Http2.this.synchronized {
+              if !flow.released then
+                flow.inbound.addFirst(bytes)
+                flow.consumed -= bytes.size
+                consumed -= bytes.size
+            }
+            throw e
       bytes
 
   /** Where a body is written, as the data of a stream. */
