@@ -282,6 +282,52 @@ trait StreamServerContract extends ContractSuite {
     }
   }
 
+  test("a connection that outlives its server reads and writes nothing in the buffers that were the server's") {
+    running { io ?=>
+      val marked = new MarkedBuffers(allocate)
+      Scope { (outer: Scope) ?=>
+        val (client, connection) = Scope {
+          val server = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))(using io, marked)
+          val client = connect(io, server.address.asInstanceOf[IpSocketAddress])
+          (client, server.accept()(using outer))
+        }
+        assert(marked.count > 0)
+        writeAll(io, client, frames("late"))
+        intercept[ClosedChannelException](connection.readOrNull())
+        intercept[ClosedChannelException](connection.write(Chunk(1.toByte)))
+        assertEquals(marked.writtenSince, 0)
+        connection.abandon()
+        close(io, client)
+      }
+    }
+  }
+
+  test("a server's buffers are freed once the read that is under way in one of them is over") {
+    running { io ?=>
+      val marked = new MarkedBuffers(allocate)
+      Scope { (outer: Scope) ?=>
+        val (client, reading, writing) = Scope {
+          val server = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))(using io, marked)
+          val client = connect(io, server.address.asInstanceOf[IpSocketAddress])
+          val connection = server.accept()(using outer)
+          connection.abandon()
+          val reading = Future(connection.readOrNull())
+          val writing = Future {
+            io.perform(io.ops.timer(200.millis))
+            writeAll(io, client, frames("in time"))
+          }
+          settle(io)
+          (client, reading, writing)
+        }
+        writing.await
+        val read = reading.await
+        assertEquals(read.nn.size, 4 + "in time".length)
+        assertEquals(marked.writtenSince, 0)
+        close(io, client)
+      }
+    }
+  }
+
   test("writes made at once to a connection each go out whole, whatever their size") {
     running { io ?=>
       // Small ones, and some of more than a buffer, which are written a buffer at a time: none within another.
