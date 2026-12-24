@@ -3,6 +3,7 @@ package gears.async.http
 import gears.async.Async
 import gears.async.AsyncOperations
 import gears.async.Future
+import gears.async.UnboundedChannel
 import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
@@ -16,7 +17,9 @@ import gears.async.tls.Tls
 import gears.async.tls.TlsContext
 import gears.async.tls.TlsFixtures
 
+import java.util.concurrent.TimeoutException
 import scala.concurrent.duration.*
+import scala.util.Try
 
 /** HTTP/2, between this module's client and its server, over TCP on the loopback: spoken at once where the connection
   * is not secured, and agreed on where it is.
@@ -408,6 +411,84 @@ class Http2Suite extends IoSuite:
       assertEquals(said, pieces + 1)
       // The first is of the window that every connection begins with.
       assertEquals(connection.sent(0).count(_ == 8), 2)
+  }
+
+  /** A connection that is read of what it is fed: bytes, or a failure for one read. */
+  private final class Fed extends gears.async.streams.net.Connection:
+    private val fed = UnboundedChannel[Chunk[Byte] | Throwable]()
+    val readsBegun = java.util.concurrent.atomic.AtomicInteger() // begun
+    val writes = java.util.concurrent.atomic.AtomicInteger()
+    def feed(next: Chunk[Byte] | Throwable): Unit = fed.sendImmediately(next)
+    def readOrNull()(using Async): Chunk[Byte] | Null =
+      readsBegun.incrementAndGet()
+      fed.read() match
+        case Right(e: Throwable)    => throw e
+        case Right(bytes: Chunk[?]) => bytes.asInstanceOf[Chunk[Byte]]
+        case Left(_)                => null
+    def write(bytes: Chunk[Byte])(using Async): Unit = writes.incrementAndGet(): Unit
+    def endOfOutput()(using Async): Unit = ()
+    def abandon(): Unit = ()
+    def reset(): Unit = ()
+    def localAddress: IpSocketAddress = IpSocketAddress(IpAddress.IPv4Loopback, 0)
+    def peerAddress: IpSocketAddress = IpSocketAddress(IpAddress.IPv4Loopback, 0)
+    def readWithin(limit: FiniteDuration | Null): Unit = ()
+    def readUntil(nanoTime: Long): Unit = ()
+    def writeWithin(limit: FiniteDuration | Null): Unit = ()
+
+  /** Waits until `ready`, and not for ever: whether it came to be. */
+  private def eventually(ready: => Boolean)(using AsyncOperations, Async): Boolean =
+    val until = System.nanoTime() + 2.seconds.toNanos
+    while !ready && System.nanoTime() < until do summon[AsyncOperations].sleep(1)
+    ready
+
+  /** What another request is answered with, where the one that reads the connection stops for as long as `stopped`
+    * says, with the first `at` bytes of that answer read.
+    */
+  private def interrupted(answer: Array[Byte], at: Int, cancelled: Boolean)(using
+      Io[backend.Interface],
+      Async.Spawn
+  ): Option[Try[String]] =
+    val connection = new Fed
+    val http2 = new Http2(connection, client = true, Chunk.empty, 64 * 1024)
+    def request = HttpRequest("GET", "http", "localhost", "/", Nil, HttpBody.Empty)
+    connection.feed(ByteChunk.wrap(frame(4, 0, 0, Array.emptyByteArray) ++ frame(1, 4, 1, Array(0x88.toByte))))
+    val first = http2.exchange(request)
+    val before = connection.readsBegun.get
+    val reading = Future(first.body.readOrNull())
+    val begun = eventually(connection.readsBegun.get > before)
+    assert(begun, "the first reads the connection")
+    val written = connection.writes.get
+    val second = Future:
+      val its = http2.exchange(request)
+      its.headers.find(_.name == "x-long").fold("none")(_.value) + ", " + new String(Http1.all(its.body), "UTF-8")
+    val asked = eventually(connection.writes.get > written)
+    assert(asked, "the second is asked for")
+    if at > 0 then
+      val read = connection.readsBegun.get
+      connection.feed(ByteChunk.wrap(answer.take(at)))
+      val more = eventually(connection.readsBegun.get > read)
+      assert(more, s"what was fed is read, to $at")
+    if cancelled then
+      reading.cancel()
+      reading.awaitResult: Unit
+    else connection.feed(new TimeoutException("nothing in time"))
+    if at < answer.length then connection.feed(ByteChunk.wrap(answer.drop(at)))
+    eventually(second.poll().isDefined)
+    val outcome = second.poll()
+    second.cancel()
+    reading.cancel()
+    outcome
+
+  test("a frame that whoever reads the connection stops in the middle of is read on by the next") {
+    Io.run(using backend):
+      def literal(name: String, value: String) =
+        Array[Byte](0, name.length.toByte) ++ name.getBytes ++ Array(value.length.toByte) ++ value.getBytes
+      // Headers in two frames, a body in another, and its end.
+      val answer = frame(1, 0, 3, Array(0x88.toByte)) ++ frame(9, 4, 3, literal("x-long", "yes")) ++
+        frame(0, 0, 3, "hello".getBytes) ++ frame(0, 1, 3, Array.emptyByteArray)
+      for cancelled <- List(true, false); at <- 0 until answer.length do
+        val outcome = interrupted(answer, at, cancelled)
+        assertEquals(outcome, Some(scala.util.Success("yes, hello")), s"stopped at $at, cancelled: $cancelled")
   }
 
   private def frame(kind: Int, flags: Int, stream: Int, payload: Array[Byte]): Array[Byte] =
