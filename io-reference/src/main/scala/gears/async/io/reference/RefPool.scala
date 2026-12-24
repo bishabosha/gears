@@ -24,7 +24,10 @@ final class RefPool(val bufferSize: Int, val buffers: Int) extends BufferPool {
 
   private[reference] def received(filled: ByteBuffer): Received = new Received {
     private val released = new AtomicBoolean()
-    def buffer: ByteBuffer = filled
+    def buffer: ByteBuffer = {
+      if released.get() then throw new IllegalStateException("Released already: its buffer is the pool's")
+      filled
+    }
     def release(): Unit = {
       if !released.compareAndSet(false, true) then throw new IllegalStateException("Released already")
       give(filled)

@@ -33,7 +33,10 @@ private[node] final class NodePool(val bufferSize: Int, val buffers: Int) extend
     held += 1
     new Received {
       private var released = false
-      def buffer: ByteBuffer = bytes
+      def buffer: ByteBuffer = {
+        if released then throw new IllegalStateException("Released already: its buffer is the pool's")
+        bytes
+      }
       def release(): Unit = {
         if released then throw new IllegalStateException("Released already")
         released = true

@@ -22,7 +22,8 @@ trait BufferPool extends AutoCloseable {
 
 /** Bytes a pooled read received: `buffer` is one of the pool's, positioned at 0 with its limit at the bytes received, 0
   * at the end of the stream. It is the caller's until `release` gives it back to the pool, which must happen exactly
-  * once, from any thread; the `Received` is not to be used after.
+  * once, from any thread; the `Received` is not to be used after, and asking it for its `buffer` then fails with an
+  * `IllegalStateException`. A `ByteBuffer` that was asked for before is not to be used either, which nothing checks.
   */
 trait Received {
   def buffer: ByteBuffer
