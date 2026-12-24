@@ -76,6 +76,7 @@ final class Buffers(val bufferSize: Int, val count: Int)(allocate: Int => ByteBu
     */
   private[async] def hold(count: Int = 1, turns: Turns = Turns())(using o: Scope^, a: Async^): Held^{o} =
     val held = holding(takeTogether(count), turns)
+    shelf.holds(held)
     Scope.bracket(held)(_.end())
 
   /** Two of the buffers, each for what is done with it a turn at a time, as `hold` gives one: to be taken so by whoever
@@ -83,13 +84,25 @@ final class Buffers(val bufferSize: Int, val count: Int)(allocate: Int => ByteBu
     */
   private[async] def holdTwo(first: Turns, second: Turns)(using o: Scope^, a: Async^): (Held^{o}, Held^{o}) =
     val taken = takeTogether(2)
-    val one = Scope.bracket(holding(taken.take(1), first))(_.end())
-    val other = Scope.bracket(holding(taken.drop(1), second))(_.end())
-    (one, other)
+    val (one, other) = (holding(taken.take(1), first), holding(taken.drop(1), second))
+    shelf.holds(one, other)
+    (Scope.bracket(one)(_.end()), Scope.bracket(other)(_.end()))
 
   private def holding(taken: List[(ByteBuffer, Semaphore.Guard)], turns: Turns): Held =
     val shelf = this.shelf
-    new Held(taken.map(_(0)).toIndexedSeq, turns, () => taken.foreach(shelf.giveBack(_, _)))
+    new Held(
+      taken.map(_(0)).toIndexedSeq,
+      turns,
+      held =>
+        taken.foreach(shelf.giveBack(_, _))
+        shelf.heldNoMore(held)
+    )
+
+  /** Lends no more, has what is held of it be held no more, and returns once nothing is being done with any of either:
+    * the buffers' memory may be freed then. Done as the scope of the pool ends (`within`), and before that by whoever
+    * has something else to free that is used along with the buffers.
+    */
+  private[async] def close()(using Async^): Unit = shelf.close()
 
   /** `count` of the buffers, once there are as many. Those who want several gather them one after another: if they did
     * at once, each could have some of what is left and wait for ever for the rest, which the others have.
@@ -112,7 +125,9 @@ final class Buffers(val bufferSize: Int, val count: Int)(allocate: Int => ByteBu
 object Buffers:
 
   /** A pool that is used within the scope alone, as where the memory of its buffers is the scope's: once it has ended
-    * nothing is borrowed of it, and a read or write that would be fails, with a `ClosedChannelException`.
+    * nothing is borrowed of it, and a read or write that would be fails, with a `ClosedChannelException`. So does one
+    * with a buffer that is held from before, as by a connection that goes on after the server that accepted it: the
+    * scope waits, as it ends, for the read or the write that is under way with one, and no other is begun.
     */
   private[async] def within(bufferSize: Int, count: Int)(using
       s: Scope^,
@@ -133,6 +148,7 @@ object Buffers:
     // it has been closed, for the last of those to be over.
     private var closed = false
     private var lending = 0
+    private var held = Set.empty[Held] // until their buffers are given back, which is after the last turn with them
     private var quiet: Future.Promise[Unit] | Null = null
 
     /** A buffer that was used before, if there is one. */
@@ -146,6 +162,18 @@ object Buffers:
       free.add(buffer)
       permit.release()
 
+    /** Has these be ended when the pool is closed. If it has been, their buffers are given back, and this fails. */
+    def holds(these: Held*): Unit =
+      val late = synchronized {
+        if !closed then held = held ++ these
+        closed
+      }
+      if late then
+        these.foreach(_.end())
+        throw new ClosedChannelException()
+
+    def heldNoMore(one: Held): Unit = synchronized { held = held - one }
+
     def lent(): Unit = synchronized { lending += 1 }
 
     def lentNoMore(): Unit =
@@ -155,8 +183,9 @@ object Buffers:
       }
       if waiting != null then waiting.complete(Success(()))
 
-    /** Gives no more, and returns once what was lent for one read or write is not used any longer: the buffers' memory
-      * may be freed then. What is under way with them is to have been stopped, by closing what it reads or writes.
+    /** Gives no more, and returns once what was lent for one read or write is not used any longer, nor what is held:
+      * the buffers' memory may be freed then. What is under way with them is to have been stopped, by closing what it
+      * reads or writes, or by cancelling whoever does.
       */
     def close()(using Async^): Unit =
       val waited = synchronized {
@@ -168,18 +197,21 @@ object Buffers:
         else null
       }
       if waited != null then waited.asFuture.awaitResult: Unit
+      synchronized(held).foreach(_.over())
 
 /** Buffers of a pool's, for what is done with them a turn at a time by whoever has the turn: the reads of a connection,
   * say, each into the one buffer. They are the pool's again once this has ended and no turn is being taken, and not
   * before: what is under way with them as their scope ends, begun by one who does not end with it, goes on with buffers
-  * that are nobody else's, and they are given back as it ends its turn.
+  * that are nobody else's, and they are given back as it ends its turn. They are ended by the pool too, as it is
+  * closed, however long whoever holds them means to.
   */
 private[async] final class Held private[streams] (
     val buffers: IndexedSeq[ByteBuffer],
     val turns: Turns,
-    giveBack: () -> Unit
+    giveBack: Held -> Unit
 ):
-  @volatile private var over = false
+  @volatile private var ended = false
+  private var last: (() -> Unit) | Null = null // under this one's lock
 
   /** The one, where one is held. */
   def buffer: ByteBuffer = buffers(0)
@@ -187,11 +219,36 @@ private[async] final class Held private[streams] (
   /** Fails, with a `ClosedChannelException`, once this has ended. For whoever has the turn: if this does not fail, the
     * buffers are theirs until it is over.
     */
-  def check(): Unit = if over then throw new ClosedChannelException()
+  def check(): Unit = if ended then throw new ClosedChannelException()
 
+  /** Has `stop` done as the pool ends this, before it says that it is closed: for who uses the buffers outside of the
+    * turns, to do so no more once `stop` returns. Done at once if the pool has ended it already.
+    */
+  def stopping(stop: () -> Unit): Unit =
+    val now = synchronized {
+      if !ended then last = stop
+      ended
+    }
+    if now then stop()
+
+  /** By who holds them: they are given back after the turn that is under way, if there is one. */
   private[streams] def end(): Unit =
-    over = true
-    turns.afterwards(giveBack)
+    synchronized {
+      ended = true
+      last = null
+    }
+    turns.afterwards(() => giveBack(this))
+
+  /** By the pool: once this returns nothing is done with the buffers, nor will be. */
+  private[streams] def over()(using Async^): Unit =
+    val mine = turns.take()
+    try
+      val stop = synchronized {
+        ended = true
+        last
+      }
+      if stop != null then stop()
+    finally turns.done(mine)
 
 /** Turns, taken one after another in the order they are asked for. */
 private[async] final class Turns:
