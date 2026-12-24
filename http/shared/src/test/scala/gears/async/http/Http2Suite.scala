@@ -323,13 +323,19 @@ class Http2Suite extends IoSuite:
     def writeWithin(limit: FiniteDuration | Null): Unit = this.limit = limit
 
     /** The kinds of the frames that were sent of `stream`, after the preface. */
-    def sent(stream: Int): Seq[Int] =
-      val kinds = Seq.newBuilder[Int]
+    def sent(stream: Int): Seq[Int] = frames(stream).map(_(0))
+
+    /** How many bytes of data were sent of `stream`. */
+    def data(stream: Int): Int = frames(stream).collect { case (0, size) => size }.sum
+
+    private def frames(stream: Int): Seq[(Int, Int)] =
+      val kinds = Seq.newBuilder[(Int, Int)]
       var at = Http2.Preface.length
       while at + 9 <= written.length do
         def byte(i: Int) = written(at + i) & 0xff
-        if ((byte(5) << 24) | (byte(6) << 16) | (byte(7) << 8) | byte(8)) == stream then kinds += byte(3)
-        at += 9 + ((byte(0) << 16) | (byte(1) << 8) | byte(2))
+        val size = (byte(0) << 16) | (byte(1) << 8) | byte(2)
+        if ((byte(5) << 24) | (byte(6) << 16) | (byte(7) << 8) | byte(8)) == stream then kinds += ((byte(3), size))
+        at += 9 + size
       kinds.result()
 
   test("a server is told of a request that is cancelled, as its head is written or as its response is waited for") {
@@ -387,6 +393,41 @@ class Http2Suite extends IoSuite:
       second.cancel()
       val rest = second.awaitResult
       assert(rest.isFailure)
+  }
+
+  test("what a request that is cancelled was to send, and did not, is room for the others") {
+    Io.run(using backend):
+      val connection = new Scripted()
+      val http2 = new Http2(connection, client = true, Chunk.empty, 64 * 1024)
+      def post(body: HttpBody) = HttpRequest("POST", "http", "localhost", "/", Nil, body)
+      def of(size: Int) = new Array[Byte](size)
+      val room = Future.Promise[Unit]()
+      connection.room = room.asFuture
+      // The one that is to be cancelled has its head sent, and its body only once another has the turn to write.
+      val go = Future.Promise[Unit]()
+      val cancelled = Future:
+        http2
+          .exchange(post(HttpBody.Streamed(Stream.evalSink(go.asFuture.await) ++ Stream(ByteChunk.wrap(of(60000))))))
+          .status
+      val begun = eventually(connection.sent(1).nonEmpty)
+      assert(begun, "the first has its head sent")
+      val writer = Future(http2.exchange(post(HttpBody.Bytes(of(100)))).status)
+      val turn = eventually(connection.waitsForRoom)
+      assert(turn, "the second has the turn to write")
+      go.complete(scala.util.Success(()))
+      summon[AsyncOperations].sleep(50) // by when it waits for the turn, with what it is to write counted
+      cancelled.cancel()
+      val outcome = cancelled.awaitResult
+      assert(outcome.isFailure)
+      room.complete(scala.util.Success(()))
+      // All that a connection has room for to begin with, but for what the second sent.
+      val rest = 65535 - 100
+      val last = Future(http2.exchange(post(HttpBody.Bytes(of(rest)))).status)
+      eventually(connection.data(5) == rest)
+      val sent = (connection.data(1), connection.data(3), connection.data(5))
+      writer.cancel()
+      last.cancel()
+      assertEquals(sent, (0, 100, rest))
   }
 
   test("a reader that is cancelled as it makes room for more of every stream has it made all the same") {
