@@ -203,15 +203,18 @@ private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held
 
   /** Ends the output, if that was not done, and lets go of the engine: no call to it is under way after, and none is
     * made, so that the scope can release it next. The peer is waited for only to take the notice of the end, and what
-    * is being written before it, and not for long: one that takes nothing meanwhile is told by a reset that it was cut.
+    * is being written before it, as long as writes have been given (`writeWithin`), and not for long where they have
+    * not: one that takes nothing meanwhile is told by a reset that it was cut.
     */
   def release()(using Ending^, Async^): Unit =
     try
       val unended = engine.synchronized(!released && !outputEnded)
       // Its notice only: the connection underneath is its opener's to end.
       if unended then
-        under.writeWithin(Secured.Notice)
-        val mine = sending.takeWithin(Secured.Notice)
+        val had = under.writeLimit
+        val limit = if had == null then Secured.Notice else had
+        under.writeWithin(limit)
+        val mine = sending.takeWithin(limit)
         if mine == null then under.reset()
         else
           try
@@ -242,7 +245,9 @@ private[tls] object Secured:
   /** The most a TLS record carries. */
   inline val RecordSize = 16384
 
-  /** How long a peer has to take the notice of the end as the connection is released, and what is written before it. */
+  /** How long a peer has to take the notice of the end as the connection is released, and what is written before it,
+    * where writes have been given no time.
+    */
   private val Notice: FiniteDuration = 2.seconds
 
   /** `under` secured by an engine over `count` buffers of `pool`, borrowed for as long as the connection is: the engine

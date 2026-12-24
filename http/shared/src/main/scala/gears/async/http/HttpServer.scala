@@ -296,7 +296,30 @@ object HttpServer:
   )(using Async^): Unit =
     serveSession(connection, secure, handler, settings, Shutdown(), null)
 
+  // How long a client has to take the end of a connection whose serving was cut short.
+  private val Leaving = 2.seconds
+
   private def serveSession[C^](
+      connection: Connection^,
+      secure: Boolean,
+      handler: HttpHandlerOf[C]^{C},
+      settings: Settings,
+      shutdown: Shutdown,
+      session: (Session | Null)^
+  )(using Async^): Unit =
+    connection.writeWithin(settings.writeTimeout)
+    var served = false
+    try
+      serveSpoken(connection, secure, handler, settings, shutdown, session)
+      served = true
+    finally
+      // Stopped, or failed: the end of a secured connection is written as it is released, which nothing interrupts,
+      // and a server that is stopped does not wait `writeTimeout` for a client that takes nothing.
+      if !served then
+        val limit = settings.writeTimeout
+        if limit == null || limit > Leaving then connection.writeWithin(Leaving)
+
+  private def serveSpoken[C^](
       connection: Connection^,
       secure: Boolean,
       handler: HttpHandlerOf[C]^{C},
@@ -309,7 +332,6 @@ object HttpServer:
     val agreed = connection match
       case secured: SecureConnection => secured.protocol.contains("h2")
       case _                         => false
-    connection.writeWithin(settings.writeTimeout)
     var seen = Chunk.empty[Byte]
     var matching = !secure && !agreed
     while matching && seen.size < Http2.Preface.length do

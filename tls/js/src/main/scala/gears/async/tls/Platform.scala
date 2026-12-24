@@ -420,8 +420,10 @@ private final class NodeSecured(
       try
         // Its notice only: the connection underneath is its opener's to end.
         if secured && !outputEnded && failure == null then
-          under.writeWithin(NodeSecured.Notice)
-          val mine = sending.takeWithin(NodeSecured.Notice)
+          val had = under.writeLimit
+          val limit = if had == null then NodeSecured.Notice else had
+          under.writeWithin(limit)
+          val mine = sending.takeWithin(limit)
           if mine == null then under.reset()
           else
             sending.done(mine)
