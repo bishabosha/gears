@@ -78,11 +78,18 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Ch
     text
 
   /** The headers that follow a first line, to the empty line that ends the head. */
-  private def headers(first: Int)(using Async^): Seq[Header] =
-    val read = Seq.newBuilder[Header]
-    var taken = first
-    var more = true
-    while more do
+  private def headers(first: Int)(using Async^): Seq[Header] = new Headers(first).all()
+
+  /** Headers as they are read: with those there were so far, where a read of the next had nothing in time. */
+  private final class Headers(first: Int):
+    private val read = Seq.newBuilder[Header]
+    private var taken = first
+    private var more = true
+    def all()(using Async^): Seq[Header] =
+      while more do next()
+      read.result()
+
+    private def next()(using Async^): Unit =
       val text = line(maxHead - taken)
       if text == null then throw new HttpException("The connection ended within a head")
       taken += text.length + 2
@@ -98,7 +105,6 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Ch
         if value.exists(c => (c < ' ' && c != '\t') || c == 127) then
           throw new HttpException(s"Not a header: `${shown(text)}`")
         read += Header(text.substring(0, colon), value)
-    read.result()
 
   /** The head of the next request, or `null` if the client ended the connection where one would begin. */
   def readRequestHead()(using Async^): RequestHead | Null =
@@ -209,11 +215,15 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Ch
       if bytes == null && (reading eq this) then reading = null
       bytes
 
-  /** A body in chunks, each after its length, to a chunk of no length and what trails it. */
+  /** A body in chunks, each after its length, to a chunk of no length and what trails it. Each part of that is taken
+    * whole or not at all, and where it is in them is kept: a read that had nothing in time, or was cancelled, may be
+    * made again.
+    */
   private final class ChunkedBody extends Body:
     private var left = 0L // of the chunk being read
     private var ended = false
-    private var begun = false
+    private var within = false // a chunk's bytes, or the end of the line after them, are next
+    private var after: (Headers^{Http1.this}) | Null = null // what trails it, once that is what is being read
     private var trailing = Seq.empty[Header]
     override def trailers: Seq[Header] = trailing
 
@@ -232,16 +242,17 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Ch
     def readOrNull()(using Async^): Chunk[Byte] | Null =
       if ended then null
       else
-        if left == 0 then
+        if left == 0 && after == null then
           // Each chunk's bytes are followed by the end of a line, before the next one's length.
-          if begun then
-            val after = line(2)
-            if after == null || after.nonEmpty || bare then throw new HttpException("A chunk did not end where it said")
-          begun = true
+          if within then
+            val end = line(2)
+            if end == null || end.nonEmpty || bare then throw new HttpException("A chunk did not end where it said")
+            within = false
           left = size()
-        if left == 0 then
+          if left == 0 then after = new Headers(0) else within = true
+        if after != null then
           // What trails the last chunk is headers, to an empty line: but for what only a head may say.
-          trailing = headers(0).filterNot(header => HttpServer.Own.exists(header.name.equalsIgnoreCase))
+          trailing = after.nn.all().filterNot(header => HttpServer.Own.exists(header.name.equalsIgnoreCase))
           ended = true
           if reading eq this then reading = null
           null
