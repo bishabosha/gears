@@ -45,7 +45,8 @@ sealed trait StreamServer:
 
   /** Listens no more, from here on: a client that connects then is refused, where it would have waited with the system
     * for an accept that was never to come. The connections that were accepted are not touched, nor what they read into;
-    * an accept after this fails. It is what a server that is stopping does first, and its scope does at its end.
+    * an accept after this fails, and so does one that is waiting for a client. It is what a server that is stopping
+    * does first, and its scope does at its end.
     */
   def unlisten()(using Async^): Unit
 
@@ -162,6 +163,8 @@ object StreamServer:
         waiting.add(conns(i))
         i += 1
 
+    // Asked for once it is to listen no more: whoever has the turn then waits for no client.
+    val unlistened = Shutdown()
     // Whether it still listens, and where it did when it stopped: both the turn's.
     var listening = true
     var listened: IpSocketAddress | UnixAddress | Null = null
@@ -169,12 +172,16 @@ object StreamServer:
     def next()(using Async^): io.ops.Connection =
       val mine = turn.acquire()
       try
-        if !listening || ended.get() then throw new IOException("The server listens no more")
+        if unlistened.requested || ended.get() then listensNoMore()
         var conn = waiting.poll()
         var failures = 0 // accepts that have failed since one last succeeded
         while conn == null do
           try
-            io.perform(acceptAll)
+            // Where it is stopped as the op had accepted all the same, those wait here, to be closed with the server.
+            if unlistened.interrupts(io.perform(acceptAll)).isEmpty then
+              try keep(accepted.clear(), from = 0)
+              catch case _: IllegalStateException => ()
+              listensNoMore()
             failures = 0
             val conns = accepted.clear()
             conn = conns(0)
@@ -182,13 +189,15 @@ object StreamServer:
           catch
             // Of a listener that is closed, for good.
             case e: ClosedChannelException => throw e
+            case e: ListensNoMore          => throw e
             // A failed accept is most often of the moment: a connection that was gone before it was taken, or no
             // descriptors left until some are closed. So it is tried again, after a pause that grows, and only one
             // that keeps failing is the failure of whoever is acquiring.
             case e: IOException =>
               failures += 1
               if failures > AcceptRetries then throw e
-              io.sleep(math.min(AcceptPauseMillis << (failures - 1), MaxAcceptPauseMillis))
+              val pause = math.min(AcceptPauseMillis << (failures - 1), MaxAcceptPauseMillis)
+              if unlistened.interrupts(io.sleep(pause)).isEmpty then listensNoMore()
             // Cancelled, or failed otherwise: if the op had accepted all the same, those are kept for the next turn.
             case e: Throwable =>
               try keep(accepted.clear(), from = 0)
@@ -204,8 +213,9 @@ object StreamServer:
       def address: IpSocketAddress | UnixAddress =
         val was = listened
         if was != null then was else io.ops.localAddress(l)
-      // With the turn, so that no accept is under way on what is closed.
+      // With the turn, so that no accept is under way on what is closed: one that waits for a client is stopped.
       def unlisten()(using async: Async^): Unit =
+        unlistened.request()
         val mine = turn.acquire()
         try
           if listening then
@@ -215,6 +225,10 @@ object StreamServer:
         finally mine.release()
       // The socket first, so that it is closed whatever becomes of the rest, and after its buffers are given back.
       def accept()(using s: Scope^, a: Async^): Connection^{s, this} = Connection.opened(buffers)(next())
+
+  /** What an accept of a server that was told to listen no more fails with. */
+  private final class ListensNoMore extends IOException("The server listens no more")
+  private def listensNoMore(): Nothing = throw new ListensNoMore
 
   /** How many accepts may fail one after another before the server fails with the last of their failures, and how long
     * it pauses after the first of them: twice as long after each, up to the most.
