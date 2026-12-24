@@ -827,12 +827,12 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
       // A body has the time its client gives bodies, and a protocol's stream what it was given itself, if any.
       if !tunnel then waitingUntil(flow, bodyWithin)
       else
-        synchronized {
+        Http2.this.synchronized {
           val limit = flow.within
           flow.due = math.min(if limit == null then Long.MaxValue else System.nanoTime() + limit.toNanos, flow.until)
         }
       await(!flow.inbound.isEmpty || flow.ended || flow.released || flow.reset != null || dead || flow.late)
-      val bytes = synchronized {
+      val bytes = Http2.this.synchronized {
         val late = overdue(flow)
         if !flow.inbound.isEmpty then flow.inbound.pollFirst()
         else if flow.cut then
@@ -869,12 +869,13 @@ private[http] final class Http2(connection: Connection^, client: Boolean, alread
     private val source = new Body(flow, tunnel = true)
     def readOrNull()(using Async^): Chunk[Byte] | Null = source.readOrNull()
     def write(bytes: Chunk[Byte])(using Async^): Unit =
-      if synchronized(flow.sent) then throw new IOException("Nothing more is written of a stream that was ended")
+      if Http2.this.synchronized(flow.sent) then
+        throw new IOException("Nothing more is written of a stream that was ended")
       if bytes.nonEmpty then putData(flow, bytes, last = false)
     def endOfOutput()(using Async^): Unit =
-      if !synchronized(flow.sent) then putData(flow, Chunk.empty, last = true)
-    def abandon(): Unit = synchronized { flow.dropped = true }
-    def reset(): Unit = synchronized { flow.dropped = true }
+      if !Http2.this.synchronized(flow.sent) then putData(flow, Chunk.empty, last = true)
+    def abandon(): Unit = Http2.this.synchronized { flow.dropped = true }
+    def reset(): Unit = Http2.this.synchronized { flow.dropped = true }
     def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = connection.localAddress
     def peerAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = connection.peerAddress
     def readWithin(limit: FiniteDuration | Null): Unit =
