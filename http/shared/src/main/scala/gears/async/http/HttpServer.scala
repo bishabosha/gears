@@ -347,14 +347,15 @@ object HttpServer:
       http2.limiting(settings.http2Limits)
       http2.tunnelling(settings.http2Protocols)
       if session != null then session.idle = true
-      Async.group:
-        // Beside the serving of it: the client is told when the server is stopping, HTTP/2 having a way to say so
-        // while the connection is used, and goes on with nothing it began after that.
-        Future:
-          shutdown.join()
-          try http2.goAway()
-          catch case _: IOException => ()
-        served2(http2)
+      http2.stoppable:
+        Async.group:
+          // Beside the serving of it: the client is told when the server is stopping, HTTP/2 having a way to say so
+          // while the connection is used, and goes on with nothing it began after that.
+          Future:
+            shutdown.join()
+            try http2.goAway()
+            catch case _: IOException => ()
+          served2(http2)
       connection.endOfOutput()
     else serve1(new Http1(connection, settings.maxHead, seen), secure, handler, settings, shutdown, session, connection)
 

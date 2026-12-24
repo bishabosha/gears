@@ -1,8 +1,11 @@
 package gears.async.http
 
 import gears.async.Async
+import gears.async.Cancellable
+import gears.async.CompletionGroup
 import gears.async.Future
 import gears.async.Semaphore
+import gears.async.cancellationScope
 import gears.async.streams.Binary
 import gears.async.streams.ByteChunk
 import gears.async.streams.ByteReader
@@ -21,6 +24,7 @@ import java.util.HashMap
 import java.util.concurrent.CancellationException
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.*
 import scala.util.Success
 import scala.util.control.NonFatal
@@ -624,9 +628,9 @@ private[http] final class Http2(
     *
     * Where the peer is given a time to take what is sent (`sendingWithin`), the writer's cancellation does not
     * interrupt the write, which that time bounds: the writer is cancelled at what it next waits for, and so one that is
-    * cancelled here has written nothing, or has ended the connection. Where it is given none, a cancelled writer is not
-    * kept waiting on the peer: the write is interrupted, and if that cut a frame short the connection is given up, for
-    * all who wait on it, and reset.
+    * cancelled here has written nothing, or has ended the connection. That time is short once the whole connection is
+    * being stopped (`stoppable`). Where it is given none, a cancelled writer is not kept waiting on the peer: the write
+    * is interrupted, and if that cut a frame short the connection is given up, for all who wait on it, and reset.
     */
   private def put(made: => Chunk[Byte])(using Async^): Unit =
     val guard = writing.acquire()
@@ -636,7 +640,7 @@ private[http] final class Http2(
       val frames = made
       if stallWithin != null then
         uninterruptible:
-          connection.write(frames)
+          writeInTime(frames)
           whole = true
       else
         connection.write(frames)
@@ -650,12 +654,55 @@ private[http] final class Http2(
         throw e
       // Part of a frame may have gone: nothing more can be said over the connection, by anyone.
       case e: TimeoutException =>
-        fail(new IOException(s"The peer took nothing of what was written within $stallWithin", e))
+        fail(new IOException("The peer did not take what was written in the time it had", e))
         told()
         throw e
     finally
       guard.release()
       settle()
+
+  // Under the lock: the write to the connection that is under way, where it is to be over in time (`writeInTime`), and
+  // whether the time it had is up, the connection having been stopped.
+  private var underWay: CompletionGroup | Null = null
+  private var stopped = false
+
+  /** Writes `frames` to the connection, which has the time that writes have to take them, and once the connection is
+    * being stopped (`stoppable`) no more than a little: it then fails with a `TimeoutException`, as it does where the
+    * other is up, and the connection is reset. It is only the write that is given up so, and not whoever asked for it.
+    */
+  private def writeInTime(frames: Chunk[Byte])(using Async^): Unit =
+    val group = CompletionGroup()
+    val late = synchronized {
+      underWay = group
+      stopped
+    }
+    if late then group.cancel()
+    try Async.withNewCompletionGroup(group)(connection.write(frames))
+    catch
+      case e: CancellationException if synchronized(stopped) =>
+        connection.reset()
+        throw new TimeoutException(s"The peer did not take what was being written within $Notice of the end")
+    finally synchronized { underWay = null }
+
+  private def stop(): Unit =
+    val group = synchronized {
+      stopped = true
+      underWay
+    }
+    if group != null then group.cancel()
+
+  /** Does `serving`, which is all that is done with the connection: where it is cancelled, there is no other stream to
+    * keep the connection for, and the peer has a little time, and not all that writes have, to take what is being
+    * written. After that it is cut, and the connection reset.
+    */
+  def stoppable(serving: Async^ ?=> Unit)(using async: Async^): Unit =
+    val timer = AtomicReference[Cancellable | Null](null)
+    val stopping = new Cancellable:
+      def cancel(): Unit = timer.set(async.scheduler.schedule(Notice, () => stop()))
+    try cancellationScope(stopping)(serving)
+    finally
+      val due = timer.get()
+      if due != null then due.cancel()
 
   // Whole frames that are to be written by whoever next has the turn to write, or has it now: under the lock.
   private var owed = Chunk.empty[Byte]
@@ -692,7 +739,7 @@ private[http] final class Http2(
             if frames.nonEmpty then
               uninterruptible:
                 if stall == null then connection.writeWithin(within)
-                try connection.write(frames)
+                try writeInTime(frames)
                 finally if stall == null then connection.writeWithin(null)
           catch
             case _: CancellationException => () // once it was written
