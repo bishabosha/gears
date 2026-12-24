@@ -266,7 +266,7 @@ object Pool:
       capacity: R -> Int = (_: R) => 1,
       awaited: K -> Boolean = (_: K) => false
   )[C^](
-      open: K ->{C} (s: Scope^, a: Async^) ?->{C} R^{s, a, C}
+      open: K ->{C} (s: Scope^, a: Async^) ?->{C} R^{s, C}
   )(using
       s: Scope^,
       a: Async^
