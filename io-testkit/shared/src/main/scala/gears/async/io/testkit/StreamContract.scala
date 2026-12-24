@@ -371,6 +371,28 @@ trait StreamContract extends StreamFixture {
     finally pool.close()
   }
 
+  test("a Received that is released has no buffer: it is the pool's, for what is read next") {
+    val pool = backend.pool(bufferSize = 16, buffers = 1)
+    try
+      running { io ?=>
+        val (in, out) = stream(io)
+        try {
+          val received = receivedOf(io, in, out, pool, "a")
+          received.release()
+          val next = receivedOf(io, in, out, pool, "b")
+          val kept = scala.util.Try(received.buffer)
+          val text = textOf(next)
+          next.release()
+          assertEquals(text, "b")
+          assert(kept.failed.toOption.exists(_.isInstanceOf[IllegalStateException]), kept.toString)
+        } finally {
+          close(io, in)
+          close(io, out)
+        }
+      }
+    finally pool.close()
+  }
+
   test("closing a pool with a buffer held fails, leaving it open, for the buffer to be released and the close done") {
     val pool = backend.pool(bufferSize = 16, buffers = 1)
     try
