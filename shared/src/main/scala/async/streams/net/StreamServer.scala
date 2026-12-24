@@ -40,7 +40,7 @@ sealed trait StreamServer:
     * Scope(serve(server.accept())) // serves one client
     * }}}
     */
-  def accept()(using s: Scope^, a: Async^): Connection^{s}
+  def accept()(using s: Scope^, a: Async^): Connection^{s, this}
 
   /** Listens no more, from here on: a client that connects then is refused, where it would have waited with the system
     * for an accept that was never to come. The connections that were accepted are not touched, nor what they read into;
@@ -196,7 +196,7 @@ object StreamServer:
             close(async)
         finally mine.release()
       // The socket first, so that it is closed whatever becomes of the rest, and after its buffers are given back.
-      def accept()(using s: Scope^, a: Async^): Connection^{s} = Connection.opened(buffers)(next())
+      def accept()(using s: Scope^, a: Async^): Connection^{s, this} = Connection.opened(buffers)(next())
 
   /** How many accepts may fail one after another before the server fails with the last of their failures, and how long
     * it pauses after the first of them: twice as long after each, up to the most.

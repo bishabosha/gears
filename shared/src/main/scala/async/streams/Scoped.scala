@@ -71,3 +71,9 @@ object Scoped:
     */
   def borrowing[A <: Scoped](using s: Scope^)(from: AnyRef^)(make: s.OpensOf[A, {from}])(using a: Async^): A^{s, from} =
     s.scoped[A, {from}](make)
+
+  /** As `borrowing`, of a resource made of `one` and of `other`: its `release` is to bear either's having ended. */
+  def borrowingBoth[A <: Scoped](using s: Scope^)(one: AnyRef^, other: AnyRef^)(make: s.OpensOf[A, {one, other}])(using
+      a: Async^
+  ): A^{s, one, other} =
+    s.scoped[A, {one, other}](make)

@@ -255,7 +255,8 @@ private[tls] object Secured:
     val engine = held.turns.taking:
       held.check()
       Scoped.open(make(held.buffers))
-    // Made of `under`, which may end before the scope: `release` bears that, a peer it cannot tell is not told.
-    val secured = Scoped.borrowing(under)(new Secured(engine, under, held))
+    // Made of `under`, which may end before the scope: `release` bears that, a peer it cannot tell is not told. And of
+    // the buffers of `pool`, which may be closed before it: the engine is stopped as it is (`Held.stopping`).
+    val secured = Scoped.borrowingBoth(under, pool)(new Secured(engine, under, held))
     secured.handshake()
     secured

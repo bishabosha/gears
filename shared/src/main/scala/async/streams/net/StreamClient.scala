@@ -36,7 +36,7 @@ sealed trait StreamClient[-Address]:
   /** A connection to `address`. It is closed gracefully when the scope ends: its output is ended, and what the peer
     * still sends is read to its end, so that the peer reads all that was written.
     */
-  def connect(address: Address)(using s: Scope^, a: Async^): Connection^{s}
+  def connect(address: Address)(using s: Scope^, a: Async^): Connection^{s, this}
 
   /** A connection to whichever of `addresses` answers first, as Happy Eyeballs has it (RFC 8305 §5): they are tried in
     * the order given, each begun when the one before it has failed, or has gone `attemptDelay` without connecting,
@@ -52,7 +52,7 @@ sealed trait StreamClient[-Address]:
       addresses: Seq[Address],
       attemptDelay: FiniteDuration = StreamClient.AttemptDelay,
       timeout: FiniteDuration = StreamClient.ConnectTimeout
-  )(using s: Scope^, a: Async^): Connection^{s}
+  )(using s: Scope^, a: Async^): Connection^{s, this}
 
 object StreamClient:
 
@@ -74,7 +74,7 @@ object StreamClient:
         port: Int,
         attemptDelay: FiniteDuration = AttemptDelay,
         timeout: FiniteDuration = ConnectTimeout
-    )(using io: Io[Resolving], s: Scope^, a: Async^): Connection^{s} =
+    )(using io: Io[Resolving], s: Scope^, a: Async^): Connection^{s, client} =
       client.connectFirst(tcp.resolve(host, port), attemptDelay, timeout)
 
   /** A client whose connections are opened by the op `connect` makes of an address and the slot the socket is put in:
@@ -160,11 +160,11 @@ object StreamClient:
 
       new StreamClient[Address]:
         val buffers: Buffers^{pool} = pool
-        def connect(address: Address)(using s: Scope^, a: Async^): Connection^{s} =
+        def connect(address: Address)(using s: Scope^, a: Async^): Connection^{s, this} =
           Connection.opened(buffers)(socket(address))
         def connectFirst(
             addresses: Seq[Address],
             attemptDelay: FiniteDuration,
             timeout: FiniteDuration
-        )(using s: Scope^, a: Async^): Connection^{s} =
+        )(using s: Scope^, a: Async^): Connection^{s, this} =
           Connection.opened(buffers)(first(addresses, attemptDelay, timeout))

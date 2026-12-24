@@ -19,7 +19,7 @@ def serve(server: StreamServer^)(using Async^): Unit =
   val sizes2 = server.sessions(c => Stream.untilNull(c.readOrNull()).map(_.size))
   (Stream(0) ++ sizes2.parJoin(4)).take(8).foreachDrop
   // Each taken into something of the caller's making, closed with whatever else was opened for it.
-  def framed()(using s: Scope^, a: Async^): Framed^{s} = Scope.extend(Framed(server.accept()))
+  def framed()(using s: Scope^, a: Async^): Framed^{s, server} = Scope.extend(Framed(server.accept()))
   Stream(()).repeat.parEvalSink(4)(_ => Scope(println(framed().size()))).foreachDrop
   // Two accepted in one scope, which closes both.
   Scope { val (a, b) = (server.accept(), server.accept()); println(a.read().size + b.read().size) }

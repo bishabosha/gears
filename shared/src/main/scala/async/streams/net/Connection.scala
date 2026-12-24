@@ -86,7 +86,7 @@ object Connection:
     */
   private[net] def opened(using
       io: Io[StreamSockets]
-  )(buffers: Buffers^)(open: => io.ops.Connection)(using s: Scope^, a: Async^): Connection^{s} =
+  )(buffers: Buffers^)(open: => io.ops.Connection)(using s: Scope^, a: Async^): Connection^{s, buffers} =
     Scope.extend:
       // The socket first, so that it is closed whatever becomes of the rest, and after the buffers are given back.
       // How it is to be closed: 0 as one whose peer is told its end and heard to its own, 1 at once, 2 with a reset.
@@ -109,7 +109,7 @@ object Connection:
   )(buffers: Buffers^, sock: io.ops.Connection^, reads: Turns, leaving: Int -> Unit)(using
       o: Scope^,
       a: Async^
-  ): Connection^{o, sock} =
+  ): Connection^{o, sock, buffers} =
     // Two buffers for as long as the connection is open, one for each direction: an op is of one buffer, and each
     // direction has one op. Taken together: of two connections with one each, neither would ever have its other.
     val (forReads, forWrites) = buffers.holdTwo(reads, Turns())

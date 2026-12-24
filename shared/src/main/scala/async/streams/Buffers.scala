@@ -65,7 +65,7 @@ final class Buffers(val bufferSize: Int, val count: Int)(allocate: Int => ByteBu
     finally lendingOver(buffer, permit)
 
   /** One of the buffers, cleared, until the scope ends. Waits while all of them are out. */
-  def borrow()(using o: Scope^, a: Async^): ByteBuffer^{o} =
+  def borrow()(using o: Scope^, a: Async^): ByteBuffer^{o, this} =
     val shelf = this.shelf
     val permit = shelf.out.acquire()
     val buffer = take(permit)
@@ -74,7 +74,7 @@ final class Buffers(val bufferSize: Int, val count: Int)(allocate: Int => ByteBu
   /** `count` of the buffers, for what is done with them a turn at a time, of `turns`, until the scope ends: see `Held`.
     * Waits while there are not as many.
     */
-  private[async] def hold(count: Int = 1, turns: Turns = Turns())(using o: Scope^, a: Async^): Held^{o} =
+  private[async] def hold(count: Int = 1, turns: Turns = Turns())(using o: Scope^, a: Async^): Held^{o, this} =
     val held = holding(takeTogether(count), turns)
     shelf.holds(held)
     Scope.bracket(held)(_.end())
@@ -82,7 +82,10 @@ final class Buffers(val bufferSize: Int, val count: Int)(allocate: Int => ByteBu
   /** Two of the buffers, each for what is done with it a turn at a time, as `hold` gives one: to be taken so by whoever
     * needs both, where two calls of `hold` could each wait for what another who has made one of theirs has.
     */
-  private[async] def holdTwo(first: Turns, second: Turns)(using o: Scope^, a: Async^): (Held^{o}, Held^{o}) =
+  private[async] def holdTwo(first: Turns, second: Turns)(using
+      o: Scope^,
+      a: Async^
+  ): (Held^{o, this}, Held^{o, this}) =
     val taken = takeTogether(2)
     val (one, other) = (holding(taken.take(1), first), holding(taken.drop(1), second))
     shelf.holds(one, other)
