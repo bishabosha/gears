@@ -151,6 +151,36 @@ trait StreamDatagramContract extends ContractSuite {
     }
   }
 
+  test("a client's socket has a buffer to send from, whatever others are asked for") {
+    running { io ?=>
+      echoing(io) { address =>
+        Scope {
+          val client = udp.client(sockets = 1, maxPacketSize = 512)(using io)
+          val release = Future.Promise[Unit]()
+          val opened = Future.Promise[Unit]()
+          val first = Future(Scope {
+            val socket = client.connect(address)
+            opened.complete(Success(()))
+            release.asFuture.await
+            withTimeout(Limit) {
+              socket.send(packet("first"))
+              message(socket.receive())
+            }(using io)
+          })
+          opened.asFuture.await
+          // Asked for before the first has sent anything.
+          val second = Future(Scope(client.connect(address).maxPacketSize))
+          settle(io)
+          val early = second.poll().isDefined
+          release.complete(Success(()))
+          assertEquals(first.await, "first")
+          assertEquals(second.await, 512)
+          assert(!early, "a second socket of one was open at once")
+        }
+      }
+    }
+  }
+
   test("a socket that hears nothing is stopped by its time, and closed: its address can be bound again") {
     running { io ?=>
       Scope {
