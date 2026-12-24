@@ -196,6 +196,52 @@ class HttpConnectionSuite extends IoSuite:
         assert(over, "it is over")
   }
 
+  // Over a connection of the socket's own, over one that was opened to find out what the server speaks, and over one
+  // that is known to speak HTTP/2, whose settings are waited for first.
+  for over <- List("HTTP/1.1", "a secured connection", "HTTP/2") do
+    test(s"a server that does not answer a request for a web socket is given up on in time, over $over") {
+      Io.run(using backend):
+        Scope:
+          val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+          val secured = over == "a secured connection"
+          val silent = Future:
+            Scope:
+              val tls = Tls.server(TlsFixtures.localhost)
+              val accepted = listener.accept()
+              val connection = if secured then tls.secure(accepted) else accepted
+              while connection.readOrNull() != null do ()
+          val authority = s"localhost:${listener.address.asInstanceOf[IpSocketAddress].port}"
+          val settings = HttpClient.Settings(responseTimeout = 200.millis, priorKnowledge = over == "HTTP/2")
+          val client = HttpClient(TlsFixtures.trusting, settings = settings)
+          val asking =
+            Future(Scope(WebSocket.connect(client, s"${if secured then "wss" else "ws"}://$authority/"): Unit))
+          val until = System.nanoTime() + 5.seconds.toNanos
+          while asking.poll().isEmpty && System.nanoTime() < until do summon[gears.async.AsyncOperations].sleep(1)
+          val outcome = asking.poll()
+          asking.cancel()
+          silent.cancel()
+          val late = outcome.exists(_.failed.toOption.exists(_.isInstanceOf[TimeoutException]))
+          assert(late, s"what came of it: $outcome")
+    }
+
+  test("a web socket that was opened is waited on for longer than its server had to answer") {
+    Io.run(using backend):
+      Scope:
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+        val handler = HttpHandler(request =>
+          WebSocket.accept(request.request) { socket =>
+            summon[gears.async.AsyncOperations].sleep(500)
+            socket.sendText("at last")
+          }
+        )
+        val serving = Future(HttpServer.serve(listener, handler))
+        val authority = s"localhost:${listener.address.asInstanceOf[IpSocketAddress].port}"
+        val client = HttpClient(settings = HttpClient.Settings(responseTimeout = 200.millis))
+        val said = Scope(WebSocket.connect(client, s"ws://$authority/").receive())
+        serving.cancel()
+        assertEquals(said, WebSocketMessage.Text("at last"))
+  }
+
   test("a server that is secured a little at a time, for longer than a connection has, is given up on in time") {
     Io.run(using backend):
       serving(TlsFixtures.localhost) { address =>
