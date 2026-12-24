@@ -32,6 +32,28 @@ class Http1Suite extends munit.FunSuite:
     def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = ()
     def written: String = new String(out.toByteArray, ISO_8859_1)
 
+  /** A connection that is read a byte at a time, and has nothing in time once, before the byte at `late`. */
+  private final class Late(text: String, late: Int) extends Connection:
+    private var at = 0
+    private var failed = false
+    def readOrNull()(using Async): Chunk[Byte] | Null =
+      if at == late && !failed then
+        failed = true
+        throw new java.util.concurrent.TimeoutException("nothing in time")
+      else if at == text.length then null
+      else
+        at += 1
+        ByteChunk.wrap(Array(text.charAt(at - 1).toByte))
+    def write(bytes: Chunk[Byte])(using Async): Unit = ()
+    def endOfOutput()(using Async): Unit = ()
+    def abandon(): Unit = ()
+    def reset(): Unit = ()
+    def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = gears.async.io.UnixAddress("")
+    def peerAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = gears.async.io.UnixAddress("")
+    def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = ()
+    def readUntil(nanoTime: Long): Unit = ()
+    def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = ()
+
   private def whole(text: String): Wire = new Wire(Seq(text.getBytes(ISO_8859_1)))
 
   /** `text` as it arrives a byte at a time: nothing may depend on where what is read was split. */
@@ -42,6 +64,27 @@ class Http1Suite extends munit.FunSuite:
   private val Two =
     "POST /first?x=1 HTTP/1.1\r\nHost: example.org\r\nContent-Length: 5\r\n\r\nhello" +
       "GET /second HTTP/1.1\r\nhost: example.org\r\n\r\n"
+
+  test("a read of a body that had nothing in time may be made again, wherever in the body that was") {
+    Async.fromSync:
+      val head = "POST / HTTP/1.1\r\nHost: example.org\r\nTransfer-Encoding: chunked\r\n\r\n"
+      val sent = head + "5\r\nhello\r\n6;x=y\r\n world\r\n0\r\nX-One: 1\r\nX-Two: 2\r\n\r\n"
+      for late <- head.length until sent.length do
+        val http = new Http1(new Late(sent, late))
+        val body = http.requestBody(http.readRequestHead().nn)
+        val read = new ByteArrayOutputStream
+        var failures = 0
+        var ended = false
+        while !ended do
+          try
+            val chunk = body.readOrNull()
+            if chunk == null then ended = true else read.write(chunk.toArray)
+          catch case _: java.util.concurrent.TimeoutException => failures += 1
+        val clue = s"late at ${late - head.length}"
+        assertEquals(failures, 1, clue)
+        assertEquals(text(read.toByteArray), "hello world", clue)
+        assertEquals(body.trailers, Seq(Header("X-One", "1"), Header("X-Two", "2")), clue)
+  }
 
   test("requests that follow each other are read, each with its body, wherever what arrives is split") {
     Async.fromSync:
