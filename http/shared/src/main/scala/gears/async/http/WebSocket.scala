@@ -100,12 +100,18 @@ final class WebSocket private[http] (
 
   /** Closes the socket, if it was not, and frees what compressing holds, once no message is being compressed or read
     * with it, and none is after. The socket's end, on either side. The peer has a time to take the close in, whatever
-    * it is given for the rest, as nothing interrupts this.
+    * it is given for the rest, as nothing interrupts this. Where a frame is still being written, by one who goes on
+    * after the socket's scope, the peer is not told: how long that takes is not known, and the connection's end ends
+    * it.
     */
   def release()(using Ending^, Async^): Unit =
     try
       connection.writeWithin(Notice)
-      close()
+      writing.poll() match
+        case Some(turn) =>
+          turn.release()
+          close()
+        case None => closeSent = true
     catch case _: IOException | _: TimeoutException => () // a peer that has gone, or reads nothing, is not told
     finally free()
 
