@@ -158,40 +158,44 @@ object GearsKeyValue {
       val inbox = arena.allocate(BufferSize)
       println(s"connection in progress to: $address")
       val socket = Sockets.connect(address)
-      try {
-        val sender = Future {
-          val write = io.ops.write(socket, outbox)
-          var sent = 0
-          while sent < batch.length do {
-            outbox.clear()
-            while sent < batch.length && StreamProtocol.append(batch(sent), outbox) do sent += 1
-            outbox.flip()
-            while outbox.hasRemaining() do io.perform(write)
-          }
-          println(s"Pipelined ${batch.length} commands.")
-        }
-        val receiver = Future {
-          val parser = new FrameParser
-          val read = io.ops.read(socket, inbox)
-          var received = 0
-          var lastReply = ""
-          while received < batch.length do {
-            inbox.clear()
-            io.perform(read)
-            if inbox.position() == 0 then throw new IOException(s"Server closed the connection after $received replies")
-            inbox.flip()
-            parser.feed(inbox)
-            var reply = parser.next()
-            while reply != null do {
-              received += 1
-              lastReply = reply
-              reply = parser.next()
+      // A group of their own: neither goes on with the arena's buffers, or the socket, after this.
+      try
+        Async.group {
+          val sender = Future {
+            val write = io.ops.write(socket, outbox)
+            var sent = 0
+            while sent < batch.length do {
+              outbox.clear()
+              while sent < batch.length && StreamProtocol.append(batch(sent), outbox) do sent += 1
+              outbox.flip()
+              while outbox.hasRemaining() do io.perform(write)
             }
+            println(s"Pipelined ${batch.length} commands.")
           }
-          println(s"Received $received replies; last reply: `$lastReply`")
+          val receiver = Future {
+            val parser = new FrameParser
+            val read = io.ops.read(socket, inbox)
+            var received = 0
+            var lastReply = ""
+            while received < batch.length do {
+              inbox.clear()
+              io.perform(read)
+              if inbox.position() == 0 then
+                throw new IOException(s"Server closed the connection after $received replies")
+              inbox.flip()
+              parser.feed(inbox)
+              var reply = parser.next()
+              while reply != null do {
+                received += 1
+                lastReply = reply
+                reply = parser.next()
+              }
+            }
+            println(s"Received $received replies; last reply: `$lastReply`")
+          }
+          Seq(sender, receiver).awaitAllOrCancel
         }
-        Seq(sender, receiver).awaitAllOrCancel
-      } finally io.perform(io.ops.close(socket))
+      finally io.perform(io.ops.close(socket))
     }
   }
 }
