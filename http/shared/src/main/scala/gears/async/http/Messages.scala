@@ -213,20 +213,30 @@ object HttpHandler:
   * answered, and a failure to read after that.
   */
 private[http] final class Lent(body: ByteSource^) extends ReceivedBody:
-  @volatile private var over = false
+  // Under this object's lock.
+  private var over = false
+  private var underWay = 0
 
   def readOrNull()(using Async^): Chunk[Byte] | Null =
-    if over then throw new IllegalStateException("The body of a request that has been answered is not read")
-    body.readOrNull()
+    synchronized {
+      if over then throw new IllegalStateException("The body of a request that has been answered is not read")
+      underWay += 1
+    }
+    try body.readOrNull()
+    finally synchronized(underWay -= 1)
 
   def trailers: Seq[Header] = ReceivedBody.trailers(body)
 
-  def end(): Unit = over = true
+  /** No read of it begins after this: whether none is under way either. */
+  def end(): Boolean = synchronized {
+    over = true
+    underWay == 0
+  }
 
 private[http] object Lent:
   /** `body`, for as long as the scope: the scope of the one request. */
-  def apply(body: ByteSource^)(using s: Scope^, a: Async^): ByteSource^{s, body} =
-    Scope.borrowing(body)(new Lent(body))(_.end())
+  def apply(body: ByteSource^)(using s: Scope^, a: Async^): Lent^{s, body} =
+    Scope.borrowing(body)(new Lent(body))(_.end(): Unit)
 
 /** The body of a message that is to be written: bytes, as a stream of them (`chunks`), and what is known of them before
   * they are written. Each kind of body says what it is itself, so that what one is made of stays what it is of.

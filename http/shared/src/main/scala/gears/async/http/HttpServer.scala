@@ -576,6 +576,7 @@ object HttpServer:
         )
     // The request's own scope: its body is of it, and so may its answer be, which is written before it ends.
     Scope:
+      val asked = Lent(lent)
       val incoming = Incoming(
         HttpRequest(
           head.method,
@@ -585,7 +586,7 @@ object HttpServer:
           head.headers.filterNot(header => Own.exists(header.name.equalsIgnoreCase)),
           NoBody
         ),
-        Lent(lent),
+        asked,
         info,
         declared
       )
@@ -613,7 +614,10 @@ object HttpServer:
         // And neither is one cut off for its length.
         val kept =
           !waiting && (limited == null || !limited.exceeded) && !stopping && Http1.keptAlive(head.version, head.headers)
-        try write(http, response, head.method, head.version, kept)
+        try
+          // What reads the body still, as a future that goes on after its request may, is reading the connection: where
+          // that is to stop, and the next request to begin, is not known, and there is none.
+          write(http, response, head.method, head.version, kept) && asked.end()
         catch
           case e: Throwable =>
             // A response that was begun and not finished: the client is told by a reset that this is not all of it,
