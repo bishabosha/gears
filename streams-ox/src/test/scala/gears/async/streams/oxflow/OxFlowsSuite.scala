@@ -204,6 +204,26 @@ class OxFlowsSuite extends munit.FunSuite:
     assertEquals(took.get, 499)
   }
 
+  test("a stream is gone before its flow goes on, though the flow's thread is interrupted as it stops") {
+    val released = AtomicInteger()
+    val slow = Stream.scoped {
+      gears.async.streams.Scope.bracket(()) { _ =>
+        AsyncOperations.sleep(300.millis)
+        released.incrementAndGet()
+      }
+      Stream(1).repeat
+    }
+    val broken = new IllegalStateException("broken")
+    val failed = scala.util.Try(slow.toFlow.runForeach { _ =>
+      Thread.currentThread.interrupt()
+      throw broken
+    })
+    val interrupted = Thread.interrupted()
+    assertEquals(released.get, 1)
+    assertEquals(failed.failed.toOption, Some(broken))
+    assert(interrupted, "that the thread was interrupted is lost")
+  }
+
   test("a failure of one is the failure of the other") {
     val broken = new IllegalStateException("broken")
     val failing = Stream(numbers*).map(x => if x == 500 then throw broken else x)
