@@ -124,6 +124,7 @@ private[http] final class Http2(
     var dropped = false // let go of from this end, which the peer is to be told whatever it has sent
     var due = Long.MaxValue // a client's: when whoever waits on the stream has waited long enough
     var late = false // it has
+    var sendWithin: FiniteDuration | Null = null // a protocol's stream: how long each write of it may wait, if told
     var sendDue = Long.MaxValue // when whoever waits for room to send more of it has waited long enough
     var sendLate = false // it has
 
@@ -235,7 +236,7 @@ private[http] final class Http2(
     stallWithin = limit
     connection.writeWithin(limit)
 
-  // Whether a stream that is another protocol's has ever had its reads given a limit.
+  // Whether a stream that is another protocol's has ever had its reads or its writes given a limit.
   @volatile private var limited = false
 
   // How long the read that is about to be made may take: until the first of those who wait has waited enough, or the
@@ -658,13 +659,17 @@ private[http] final class Http2(
 
   // Whole frames that are to be written by whoever next has the turn to write, or has it now: under the lock.
   private var owed = Chunk.empty[Byte]
+  private var owedWithin = Notice // how long the peer has to take them in: the longest any of them was given
 
   /** Has `frames` written, whether or not the caller is cancelled, and without waiting for the turn to write: whoever
     * has it writes them when it is done. What is said of a stream that is let go of, which is most often because
     * whoever asked for it was cancelled.
     */
-  private def owe(frames: Chunk[Byte])(using Async^): Unit =
-    synchronized { owed = owed ++ frames }
+  private def owe(frames: Chunk[Byte], within: FiniteDuration = Notice)(using Async^): Unit =
+    synchronized {
+      owed = owed ++ frames
+      if within > owedWithin then owedWithin = within
+    }
     settle()
 
   /** Writes what is owed, if nobody has the turn to write: whoever has it does this after. The peer has a time to take
@@ -677,15 +682,16 @@ private[http] final class Http2(
         case None        => trying = false
         case Some(guard) =>
           try
-            val frames = synchronized {
-              val frames = owed
+            val (frames, within) = synchronized {
+              val taken = (owed, owedWithin)
               owed = Chunk.empty
-              frames
+              owedWithin = Notice
+              taken
             }
             val stall = stallWithin
             if frames.nonEmpty then
               uninterruptible:
-                if stall == null then connection.writeWithin(Notice)
+                if stall == null then connection.writeWithin(within)
                 try connection.write(frames)
                 finally if stall == null then connection.writeWithin(null)
           catch
@@ -769,9 +775,31 @@ private[http] final class Http2(
     while left.nonEmpty do
       // A head that was held for this is not kept waiting for room that the peer has yet to make.
       if flow.ahead != null && !synchronized(sendWindow > 0 && flow.sendWindow > 0) then put(ahead(flow))
-      val stall = stallWithin
-      if stall != null then synchronized { flow.sendDue = System.nanoTime() + stall.toNanos }
-      await(dead || flow.released || flow.reset != null || (sendWindow > 0 && flow.sendWindow > 0) || flow.sendLate)
+      val own = synchronized(flow.sendWithin)
+      val stall = if own != null then own else stallWithin
+      val due = if stall == null then Long.MaxValue else System.nanoTime() + stall.toNanos
+      if stall != null then synchronized { flow.sendDue = due }
+      // The stream's own time is told by a timer: a read of another's may be under way that began with no limit, and
+      // would not see that it is over.
+      val timer =
+        if own == null then null
+        else
+          summon[Async].scheduler.schedule(
+            own,
+            () =>
+              synchronized { if flow.sendDue == due then flow.sendLate = true }
+              told()
+          )
+      try await(dead || flow.released || flow.reset != null || (sendWindow > 0 && flow.sendWindow > 0) || flow.sendLate)
+      catch
+        // Stopped as it waited: it is nobody's time any more, which whoever reads on would go by.
+        case e: Throwable =>
+          synchronized {
+            flow.sendDue = Long.MaxValue
+            flow.sendLate = false
+          }
+          throw e
+      finally if timer != null then timer.cancel()
       val size = synchronized {
         val late = flow.sendLate
         flow.sendDue = Long.MaxValue
@@ -793,7 +821,7 @@ private[http] final class Http2(
       var frames = 0
       var begun = false
       try
-        put {
+        send(flow) {
           // Looked at again with the turn, which may have been waited for: nothing follows a stream's end.
           synchronized {
             if flow.released then throw new IOException("Nothing more is written of a stream that is over")
@@ -829,8 +857,16 @@ private[http] final class Http2(
         if flow.reset != null then throw flow.reset.nn
         if failure != null then throw failure.nn
       }
-      put(ahead(flow) ++ framed(Data, EndStream, flow.id, Chunk.empty))
+      send(flow)(ahead(flow) ++ framed(Data, EndStream, flow.id, Chunk.empty))
       synchronized(flow.sent = true)
+
+  /** Writes frames of `flow`'s data. Those of a stream that has a time of its own do not wait for the turn to write,
+    * which another may have for as long as the peer takes nothing: they are owed, and go out after what is being
+    * written. Such a stream has no head held, which would have to be made with the turn.
+    */
+  private def send(flow: Flow)(made: => Chunk[Byte])(using Async^): Unit =
+    val own = synchronized(flow.sendWithin)
+    if own == null || flow.ahead != null then put(made) else owe(made, own)
 
   /** The head that was held for the first of `flow`'s data, if one was, as its frames: held no more. With the turn to
     * write.
@@ -933,7 +969,8 @@ private[http] final class Http2(
     * what is written is sent as the peer has room. Its ends are the stream's, and the connection's own are not touched:
     * to give it up is to have the peer told so when the stream is let go of. A read waits as long as it takes unless
     * told (`readWithin`, `readUntil`), and one that had nothing in time leaves the stream as it was. What is written
-    * has the time the connection's writes have, and none of its own.
+    * has the time the connection's writes have, unless it is given its own (`writeWithin`): the peer then has that to
+    * make room for it, and it is written after what others are writing, without waiting for them.
     */
   private final class Tunnel(flow: Flow) extends Connection:
     private val source = new Body(flow, tunnel = true)
@@ -954,7 +991,9 @@ private[http] final class Http2(
     def readUntil(nanoTime: Long): Unit =
       limited = true
       Http2.this.synchronized { flow.until = nanoTime }
-    def writeWithin(limit: FiniteDuration | Null): Unit = ()
+    def writeWithin(limit: FiniteDuration | Null): Unit =
+      limited = true // whoever reads as it waits is to stop in time
+      Http2.this.synchronized { flow.sendWithin = limit }
 
   private def body(flow: Flow): ReceivedBody^{this} = new Body(flow)
 
