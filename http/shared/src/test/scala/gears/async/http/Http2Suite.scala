@@ -297,6 +297,7 @@ class Http2Suite extends IoSuite:
     private var writes = 0
     private val never = Future.Promise[Unit]()
     var room: Future[Unit] | Null = null
+    @volatile var waitsForRoom = false
     // How long it is given to take a write: now, and as each write was made.
     var limit: FiniteDuration | Null = null
     var limits = Seq.empty[FiniteDuration | Null]
@@ -305,7 +306,9 @@ class Http2Suite extends IoSuite:
       if said == null then never.asFuture.await
       said
     def write(bytes: Chunk[Byte])(using Async): Unit =
-      if room != null && bytes.size > 9 && bytes(3) == 0 then room.nn.await
+      if room != null && bytes.size > 9 && bytes(3) == 0 then
+        waitsForRoom = true
+        room.nn.await
       limits = limits :+ limit
       written = written ++ bytes.toArray
       writes += 1
@@ -411,6 +414,60 @@ class Http2Suite extends IoSuite:
       assertEquals(said, pieces + 1)
       // The first is of the window that every connection begins with.
       assertEquals(connection.sent(0).count(_ == 8), 2)
+  }
+
+  /** Has a reader of a body cancelled as the `last` of what the server says of it has been read, while another request
+    * has the turn to write: what is written after, of the connection and of the body's stream, and what the next read
+    * of the body gives, if anything.
+    */
+  private def cancelledWithNoTurn(before: Int, last: Array[Byte])(using
+      Io[backend.Interface],
+      Async.Spawn
+  ): (Seq[Int], Seq[Int], Option[Try[Chunk[Byte] | Null]]) =
+    var asking: Future[Unit] | Null = null
+    var said = 0
+    val connection = new Scripted(says = () =>
+      said += 1
+      if said == 1 then ByteChunk.wrap(frame(4, 0, 0, Array.emptyByteArray) ++ frame(1, 4, 1, Array(0x88.toByte)))
+      else if said <= before + 1 then ByteChunk.wrap(frame(0, 0, 1, new Array[Byte](16 * 1024)))
+      else if said == before + 2 then
+        asking.nn.cancel()
+        ByteChunk.wrap(last)
+      else null)
+    val room = Future.Promise[Unit]()
+    connection.room = room.asFuture
+    val http2 = new Http2(connection, client = true, Chunk.empty, 64 * 1024)
+    val answer = http2.exchange(HttpRequest("GET", "http", "localhost", "/", Nil, HttpBody.Empty))
+    val other = Future:
+      http2.exchange(HttpRequest("POST", "http", "localhost", "/", Nil, HttpBody.text("no room for this"))).status
+    val turn = eventually(connection.waitsForRoom)
+    assert(turn, "the other has the turn to write")
+    val (all, own) = (connection.sent(0).size, connection.sent(1).size)
+    val go = Future.Promise[Unit]()
+    val reading = Future:
+      go.asFuture.await
+      while answer.body.readOrNull() != null do ()
+    asking = reading
+    go.complete(scala.util.Success(()))
+    val outcome = reading.awaitResult
+    assert(outcome.isFailure)
+    assertEquals(said, before + 2)
+    room.complete(scala.util.Success(()))
+    val next = Future(answer.body.readOrNull())
+    eventually(next.poll().isDefined && connection.sent(0).size > all)
+    val result = (connection.sent(0).drop(all), connection.sent(1).drop(own), next.poll())
+    next.cancel()
+    other.cancel()
+    result
+
+  test("a read of a body that is cancelled as it says there is room again has taken nothing") {
+    Io.run(using backend):
+      // The peer is told of a stream's room once half of it has been taken.
+      val last = Array.tabulate[Byte](16 * 1024)(i => (i % 100 + 1).toByte)
+      val before = Http2.Window / 2 / (16 * 1024) - 1
+      val (_, stream, next) = cancelledWithNoTurn(before, frame(0, 0, 1, last))
+      assertEquals(next.map(_.get.nn.toArray.toSeq), Some(last.toSeq))
+      assertEquals(stream, Seq(8), "the peer is told of the room, and once")
   }
 
   /** A connection that is read of what it is fed: bytes, or a failure for one read. */
