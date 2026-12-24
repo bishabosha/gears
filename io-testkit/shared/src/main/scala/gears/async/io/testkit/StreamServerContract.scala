@@ -850,6 +850,24 @@ trait StreamServerContract extends ContractSuite {
     }
   }
 
+  test("a stream that is given a time for each element may be run again, later and at once") {
+    running { io ?=>
+      given Io[backend.Interface] = io
+      val stream = Stream
+        .withEmitter[Int](emit =>
+          for n <- 1 to 3 do
+            io.sleep(20)
+            emit(n)
+        )
+        .idleTimeout(200.millis)
+      assertEquals(stream.runToList, List(1, 2, 3))
+      io.sleep(300) // for longer than which the first run has had nothing
+      assertEquals(stream.runToList, List(1, 2, 3))
+      val both = List.fill(2)(Future(stream.runToList)).map(_.await)
+      assertEquals(both, List.fill(2)(List(1, 2, 3)))
+    }
+  }
+
   test("a stream that has nothing for too long fails, and one that keeps having something does not") {
     running { io ?=>
       given Io[backend.Interface] = io
