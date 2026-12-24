@@ -139,6 +139,7 @@ object Tls:
   )(using s: Scope^, a: Async^): TlsClient^{s} = Scope.extend:
     val buffers = pool(connections)
     val made = Scoped.open(Platform.clientContext(context, buffers))
+    ending(buffers)
     new TlsClient:
       private val context: Context^{made} = made
       def secure(connection: Connection^, serverName: String)(using
@@ -161,6 +162,7 @@ object Tls:
   )(using s: Scope^, a: Async^): TlsServer^{s} = Scope.extend:
     val buffers = pool(connections)
     val made = Scoped.open(Platform.serverContext(context, buffers))
+    ending(buffers)
     new TlsServer:
       private val context: Context^{made} = made
       def secure(connection: Connection^)(using s: Scope^, a: Async^): SecureConnection^{s, connection, this} =
@@ -175,6 +177,12 @@ object Tls:
     require(connections > 0, s"A client or a server secures connections: $connections")
     if Platform.BuffersEach == 0 then null
     else Buffers.within(Platform.BufferSize, connections * Platform.BuffersEach)(Platform.allocator(support.buffers()))
+
+  /** Has `buffers` closed before what was opened by now is released: a connection that goes on after its client or
+    * server uses the context those share as it uses the buffers, and is stopped from using either while both are there.
+    */
+  private def ending(using s: Scope^)(buffers: (Buffers | Null)^{s})(using a: Async^): Unit =
+    if buffers != null then Scope.defer(buffers.close())
 
   /** The TLS library in use, as it describes itself. */
   def library: String = Platform.library
