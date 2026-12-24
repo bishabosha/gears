@@ -516,9 +516,9 @@ sealed trait Stream[+A]:
     * ended from its reads alone.
     *
     * The future is cancelled when the `Async.Spawn` it was started in ends: then the channel is closed with no failure
-    * in it.
+    * in it. The channel is typed for what the stream uses, as it has something to read only while that lasts.
     */
-  def runToChannel(using Async.Spawn): ReadableChannel[A | Stream.Failed] =
+  def runToChannel(using Async.Spawn): ReadableChannel[A | Stream.Failed]^{this} =
     val handover = SyncChannel[A | Stream.Failed]()
     Future {
       try
