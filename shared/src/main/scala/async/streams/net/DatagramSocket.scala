@@ -1,6 +1,7 @@
 package gears.async.streams.net
 
 import gears.async.Async
+import gears.async.Semaphore
 import gears.async.io.Handles
 import gears.async.io.Io
 import gears.async.io.Slot
@@ -130,13 +131,18 @@ private[net] object DatagramSocket:
       connecting: Connecting[Address]
   )(using s: Scope^, a: Async^): DatagramClient[Address]^{s} = Scope.extend:
     val shared = pool(sockets, maxPacketSize)
+    // A socket holds one buffer, to receive into, and borrows another for each packet it sends. So how many are open is
+    // counted: with a buffer for each of the pool's, none would be left that any of them could send from.
+    val open = Semaphore(sockets)
     new DatagramClient[Address]:
       val buffers: Buffers^{shared} = shared
       def connect(remote: Address, local: Address | Null)(using
           s: Scope^,
           a: Async^
       ): ConnectedDatagramSocket[Address]^{s, this} =
-        connecting(this.buffers, remote, local)
+        Scope.extend:
+          Scope.bracket(open.acquire())(_.release()): Unit
+          connecting(this.buffers, remote, local)
 
   /** What both kinds of socket are made of: the socket, opened by `open` and closed by `close`, and one of a pool's
     * buffers, which packets are received into, held for as long as it is open. A packet is sent from another of the
