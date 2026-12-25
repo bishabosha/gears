@@ -64,4 +64,13 @@ class InterruptedWaitBehavior extends munit.FunSuite {
     }(() => go.complete(Success(())))
     assert(seen.get(), s"the group ended before its future: $outcome")
   }
+
+  test("a wait that was ended by an interrupt takes nothing that comes later") {
+    val channel = UnboundedChannel[Int]()
+    val (ended, _) = interrupted(channel.read())(() => ())
+    assert(ended.failed.toOption.exists(_.isInstanceOf[InterruptedException]), ended.toString)
+    channel.sendImmediately(1)
+    val next = channel.readSource.poll()
+    assertEquals(next, Some(Right(1)))
+  }
 }
