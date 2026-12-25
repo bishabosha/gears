@@ -45,13 +45,18 @@ trait Async private[async] (using val support: AsyncSupport, val scheduler: supp
   /** Returns an [[Async]] context of the same kind as this one, with a new cancellation group. */
   def withGroup(group: CompletionGroup): Async
 
+  /** This context, except that its waits end only when their sources complete. Where a wait blocks its thread,
+    * interrupting the thread does not end the wait: the interrupt is kept for the next wait that can be interrupted.
+    */
+  private[async] def uninterrupted: Async = this
+
 object Async extends AsyncImpl:
   /** The [[Async]] implementation based on blocking locks.
     *
     * @note
     *   Does not currently work on Scala.js, due to locks and condvars not being available.
     */
-  private[async] class LockingAsync(val group: CompletionGroup)(using
+  private[async] class LockingAsync(val group: CompletionGroup, interruptible: Boolean = true)(using
       support: AsyncSupport,
       scheduler: support.Scheduler
   ) extends Async(using support, scheduler):
@@ -74,12 +79,15 @@ object Async extends AsyncImpl:
 
           lock.lock()
           try
-            while result.isEmpty do condVar.await()
+            while result.isEmpty do if interruptible then condVar.await() else condVar.awaitUninterruptibly()
             result.get
           finally lock.unlock()
 
     /** An Async of the same kind as this one, with a new cancellation group */
-    override def withGroup(group: CompletionGroup): Async = Async.LockingAsync(group)
+    override def withGroup(group: CompletionGroup): Async = Async.LockingAsync(group, interruptible)
+
+    override private[async] def uninterrupted: Async =
+      if interruptible then Async.LockingAsync(group, interruptible = false) else this
 
   /** A way to introduce asynchronicity into a synchronous environment. */
   trait FromSync private[async] ():
@@ -131,7 +139,7 @@ object Async extends AsyncImpl:
       then async
       else async.withGroup(CompletionGroup.Unlinked)
     group.cancel()
-    group.waitCompletion()(using completionAsync)
+    group.waitCompletion()(using completionAsync.uninterrupted)
 
   /** Runs a body within another completion group. When the body returns, the group is cancelled and its completion
     * awaited with the `Unlinked` group.
