@@ -509,7 +509,8 @@ sealed trait Stream[+A]:
     * ended from its reads alone.
     *
     * The future is cancelled when the `Async.Spawn` it was started in ends: then the channel is closed with no failure
-    * in it. The channel is typed for what the stream uses, as it has something to read only while that lasts.
+    * in it. A reader that wants no more cancels the channel, and the stream is stopped at its next element. The channel
+    * is typed for what the stream uses, as it has something to read only while that lasts.
     */
   def runToChannel(using Async.Spawn): ReadableChannel[A | Stream.Failed]^{this} =
     val handover = SyncChannel[A | Stream.Failed]()
@@ -574,7 +575,7 @@ object Stream:
               case Left(_)  => open = false
         finally
           ended(Group.this)
-          channel.close()
+          channel.cancel() // who still sends to it is told, and begins the next group
     }
 
   /** What `conflate`'s upstream has emitted and its downstream has not yet taken, joined: one putter's and one taker's.

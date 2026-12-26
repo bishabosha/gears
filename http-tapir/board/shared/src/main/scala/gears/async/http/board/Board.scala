@@ -98,7 +98,7 @@ final class Board:
   private def leave(watcher: Watcher): Unit = synchronized:
     val before = named
     watchers -= watcher.id
-    watcher.events.close()
+    watcher.events.cancel()
     if named != before then tell(seq => BoardEvent("people", seq, people = named))
 
   private def named: List[String] = watchers.values.flatMap(_.who).toList.distinct.sorted

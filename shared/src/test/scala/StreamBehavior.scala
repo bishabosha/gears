@@ -719,6 +719,27 @@ class StreamBehavior extends munit.FunSuite {
       assert(!handled)
   }
 
+  test("runToChannel's stream is stopped when its reader cancels the channel") {
+    Async.fromSync:
+      val released = Future.Promise[Unit]()
+      val endless = Stream.withEmitter[Int] { emit =>
+        try
+          var n = 0
+          while true do
+            emit(n)
+            n += 1
+        finally released.complete(Success(()))
+      }
+      val ch = endless.runToChannel
+      val first = ch.read()
+      assertEquals(first, Right(0))
+      ch.cancel()
+      val stopped = withTimeoutOption(5.seconds)(released.asFuture.await)
+      assertEquals(stopped, Some(()))
+      val after = ch.read()
+      assert(after.isLeft)
+  }
+
   test("runToChannel closes its channel when the stream ends") {
     Async.fromSync:
       val ch = of(1, 2).runToChannel
@@ -857,6 +878,19 @@ class StreamBehavior extends munit.FunSuite {
       }
       assertEquals(out, Some(List(1, 2, 3)))
       assertEquals(groups.get(), 3)
+  }
+
+  test("groupBy goes on where a group's runner ends while upstream waits for room in the group") {
+    Async.fromSync:
+      val grouped = of((1 to 6)*)
+        .groupBy(_ => "one key", buffer = 1)
+        .map((_, group) =>
+          group.take(1).map { n => sleep(50); n }
+        ) // meanwhile one waits in it, and upstream with the next
+        .parJoin(2)
+      val firsts = withTimeoutOption(5.seconds)(grouped.runToList)
+      assertEquals(firsts.map(_.head), Some(1))
+      assert(firsts.exists(_.length > 1), s"the elements after the first group were lost: $firsts")
   }
 
   test("groupBy holds upstream back while a group that is not read has its buffer full") {
