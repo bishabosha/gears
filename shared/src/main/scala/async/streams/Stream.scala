@@ -504,32 +504,18 @@ sealed trait Stream[+A]:
       def apply(x: A)(using Async^): Unit = f(x)
     })
 
-  /** Runs the stream in a future, into a channel that is closed when the stream is over. If the stream failed, the last
-    * thing read before the channel is found closed is its failure, a `Stream.Failed`, so a reader knows how the stream
-    * ended from its reads alone.
+  /** Runs the stream in a future, into a channel that is closed when the stream is over. If the stream failed, so does
+    * the channel (`Channel.fail`), once its last element was read: a reader knows how the stream ended from its reads
+    * alone.
     *
-    * The future is cancelled when the `Async.Spawn` it was started in ends: then the channel is closed with no failure
-    * in it. A reader that wants no more cancels the channel, and the stream is stopped at its next element. The channel
-    * is typed for what the stream uses, as it has something to read only while that lasts.
+    * The future is cancelled when the `Async.Spawn` it was started in ends: then the channel fails too, with a
+    * `ChannelCancelledException`, as the stream was cut short. A reader that wants no more cancels the channel, and the
+    * stream is stopped at its next element. The channel is typed for what the stream uses, as it has something to read
+    * only while that lasts.
     */
-  def runToChannel(using Async.Spawn): ReadableChannel[A | Stream.Failed]^{this} =
-    val handover = SyncChannel[A | Stream.Failed]()
-    Future {
-      try
-        val failed: Stream.Failed | Null =
-          try
-            run(
-              new Sink[A] {
-                def apply(x: A)(using Async^): Unit = handover.send(x)
-              }
-            )
-            null
-          catch
-            case e: CancellationException => throw e // no one is reading any longer
-            case NonFatal(e)              => Stream.Failed(e)
-        if failed != null then handover.send(failed)
-      finally handover.close()
-    }
+  def runToChannel(using Async.Spawn): ReadableChannel[A]^{this} =
+    val handover = SyncChannel[A]()
+    Future(Stream.sendAll(this, handover))
     handover.asReadable
 
   def runToList(using Async^): List[A] =
@@ -671,11 +657,6 @@ object Stream:
     * handler of failures (`handleErrorWith`) leaves it alone by name.
     */
   private[streams] final class Stop extends RuntimeException(null, null, false, false)
-
-  /** How a stream that failed ended, for the reader of the channel it was run into (`runToChannel`): read after its
-    * last element, and before the channel is found closed.
-    */
-  final class Failed(val cause: Throwable)
 
   /** A stream of what `read` gives each time an element is wanted, as its run emits it. */
   private def reading[A](read: Async^ ?=> A | End.type): Stream[A]^{read} = new Stream[A] {
@@ -866,14 +847,23 @@ object Stream:
   }
 
   /** Sends each element to `ch`, waiting while it has no room for one, and then closes it, which is how its reader
-    * (`fromChannel`) knows the stream has ended once it has read all of it; emits nothing. The channel is closed too if
-    * the stream fails, or is stopped: its reader has what was sent, and is not told of the failure.
+    * (`fromChannel`) knows the stream has ended once it has read all of it; emits nothing. If the stream fails, so does
+    * the channel (`Channel.fail`), and if it is cancelled, the channel fails with a `ChannelCancelledException`: its
+    * reader has what was sent, and then the failure.
     */
   def toChannel[A](ch: Channel[A])(upstream: Stream[A]^): Stream[Nothing]^{upstream} =
-    evalSink {
-      try for x <- upstream do ch.send(x)
-      finally ch.close()
-    }
+    evalSink(sendAll(upstream, ch))
+
+  /** Sends what `stream` emits to `ch`, and ends it as the stream ends. */
+  private def sendAll[A](stream: Stream[A]^, ch: Channel[A])(using Async^): Unit =
+    try
+      stream.foreach(ch.send(_))
+      ch.close()
+    catch
+      case e: Throwable =>
+        // A cancellation is the sender's own: a reader that failed with it would be taken to be cancelled itself.
+        ch.fail(if e.isInstanceOf[CancellationException] then ChannelCancelledException() else e)
+        throw e
 
   /** A publisher of the JDK's (`java.util.concurrent.Flow`) as a stream. Each run of the stream subscribes, asks for
     * `buffer` elements, and for as many again as the stream has taken: so the publisher runs ahead of the stream by up
@@ -893,10 +883,12 @@ object Stream:
       finally inbox.cancel()
 
   /** The stream of what is read from `ch`, until it is closed (as by `toChannel`) and all that was sent is read. If the
-    * channel is cancelled before that, the stream fails with a `ChannelCancelledException`, as it is not all there.
+    * channel failed, the stream does, with the same failure, after what was sent. If it is cancelled before all was
+    * read, the stream fails with a `ChannelCancelledException`, as it is not all there.
     */
   def fromChannel[A](ch: ReadableChannel[A]): Stream[A] = reading:
     ch.read() match
-      case Right(value)            => value
-      case Left(Channel.Closed)    => End
-      case Left(Channel.Cancelled) => throw ChannelCancelledException()
+      case Right(value)                => value
+      case Left(Channel.Closed)        => End
+      case Left(Channel.Failed(cause)) => throw cause
+      case Left(Channel.Cancelled)     => throw ChannelCancelledException()

@@ -256,14 +256,51 @@ class StreamBehavior extends munit.FunSuite {
       assertEquals(Stream.fromChannel(whole).runToList, Nil)
   }
 
-  test("toChannel closes the channel when its stream fails, and its reader has what was sent") {
+  test("toChannel fails the channel when its stream fails, and its reader has what was sent and then the failure") {
     Async.fromSync:
       val ch = gears.async.BufferedChannel[Int](2)
       val failing = Stream.withEmitter[Int] { emit => emit(1); throw new IllegalStateException("boom") }
       val failure = intercept[IllegalStateException](failing.through(Stream.toChannel(ch)).foreachDrop)
       assertEquals(failure.getMessage, "boom")
-      assertEquals(Stream.fromChannel(ch).runToList, List(1)) // and ends, as the channel was closed
+      var read = List.empty[Int]
+      val told = intercept[IllegalStateException](Stream.fromChannel(ch).foreach(n => read ::= n))
+      assertEquals(read, List(1))
+      assert(told eq failure)
   }
+
+  test("a stream and the one that feeds its channel, run together, fail with the one failure") {
+    Async.fromSync:
+      val ch = gears.async.SyncChannel[Int]()
+      val failing = Stream.withEmitter[Int] { emit => emit(1); throw new IllegalStateException("boom") }
+      val together = Stream.fromChannel(ch).concurrently(failing.through(Stream.toChannel(ch)))
+      assertEquals(intercept[IllegalStateException](together.runToList).getMessage, "boom")
+  }
+
+  test("a stream that is cancelled as it is sent to a channel fails its reader, which is not cancelled") {
+    Async.fromSync:
+      val ch = gears.async.BufferedChannel[Int](2)
+      val sent = Future.Promise[Unit]()
+      val endless = Stream.withEmitter[Int] { emit =>
+        emit(1)
+        sent.complete(Success(()))
+        Future.Promise[Unit]().asFuture.await
+      }
+      val sending = Future(endless.through(Stream.toChannel(ch)).foreachDrop)
+      sent.asFuture.await
+      sending.cancel()
+      var read = List.empty[Int]
+      intercept[gears.async.ChannelCancelledException](Stream.fromChannel(ch).foreach(n => read ::= n))
+      assertEquals(read, List(1))
+
+      val outlived = Async.group(endlessly.runToChannel)
+      val last = outlived.read()
+      last match
+        case Left(gears.async.Channel.Failed(_: gears.async.ChannelCancelledException)) => ()
+        case other                                                                      => fail(s"read $other")
+  }
+
+  private def endlessly: Stream[Int] =
+    Stream.evalSink(Future.Promise[Unit]().asFuture.await)
 
   test("++ is one stream's elements and then the other's, which is not begun until the first has ended") {
     Async.fromSync:
@@ -554,25 +591,22 @@ class StreamBehavior extends munit.FunSuite {
       assertEquals(stage.runToList, List(3, 4))
   }
 
-  test("runToChannel hands a stream's failure over after its last element, then closes") {
+  test("runToChannel's channel fails as its stream does, after its last element") {
     Async.fromSync:
       val ended = of(1, 2).runToChannel
       assertEquals(List(ended.read(), ended.read()), List(Right(1), Right(2)))
-      val held2 = ended.read().isLeft
-      assert(held2)
+      assertEquals(ended.read(), Left(gears.async.Channel.Closed))
       var closed = 0
       val failing = holding(Scope.bracket(1)(_ => closed += 1))
         .flatMap(n => Stream.withEmitter[Int] { emit => emit(n); throw new IllegalStateException("boom") })
         .runToChannel
       assertEquals(failing.read(), Right(1))
       failing.read() match
-        case Right(failed: Stream.Failed) => assertEquals(failed.cause.getMessage, "boom")
-        case other                        => fail(s"read $other")
+        case Left(gears.async.Channel.Failed(cause)) => assertEquals(cause.getMessage, "boom")
+        case other                                   => fail(s"read $other")
       assertEquals(closed, 1) // what the stream held was released before its failure was handed over
-      val held3 = failing.read().isLeft
-      assert(held3)
-      val held4 = failing.read().isLeft
-      assert(held4)
+      val again = failing.read()
+      assert(again.isLeft)
   }
 
   test("parEvalSink works on elements in parallel, emits nothing, and what its work uses is open until it is done") {
