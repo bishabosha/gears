@@ -4,7 +4,7 @@ import gears.async.Async
 import gears.async.AsyncOperations
 import gears.async.BufferedChannel
 import gears.async.Channel
-import gears.async.Channel.Closed
+import gears.async.ChannelCancelledException
 import gears.async.ChannelClosedException
 import gears.async.Future
 import gears.async.GearsCancellationException
@@ -892,8 +892,11 @@ object Stream:
       try inbox.drain(emit(_))
       finally inbox.cancel()
 
-  /** The stream of what is read from `ch`, until it is closed (as by `toChannel`) and all that was sent is read. */
+  /** The stream of what is read from `ch`, until it is closed (as by `toChannel`) and all that was sent is read. If the
+    * channel is cancelled before that, the stream fails with a `ChannelCancelledException`, as it is not all there.
+    */
   def fromChannel[A](ch: ReadableChannel[A]): Stream[A] = reading:
     ch.read() match
-      case Right(value) => value
-      case Left(_)      => End
+      case Right(value)            => value
+      case Left(Channel.Closed)    => End
+      case Left(Channel.Cancelled) => throw ChannelCancelledException()

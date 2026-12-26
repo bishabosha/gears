@@ -237,6 +237,25 @@ class StreamBehavior extends munit.FunSuite {
       assert(out.forall((n, sentBy) => sentBy - n <= 3), s"the sender ran ahead of the channel's room: $out")
   }
 
+  test("fromChannel fails where the channel is cancelled before it was read to its end, and not after") {
+    Async.fromSync:
+      val cut = gears.async.BufferedChannel[Int](2)
+      of(1, 2).through(Stream.toChannel(cut)).foreachDrop
+      var read = List.empty[Int]
+      intercept[gears.async.ChannelCancelledException]:
+        Stream.fromChannel(cut).foreach { n =>
+          read ::= n
+          cut.cancel()
+        }
+      assertEquals(read, List(1))
+
+      val whole = gears.async.BufferedChannel[Int](2)
+      of(1, 2).through(Stream.toChannel(whole)).foreachDrop
+      assertEquals(Stream.fromChannel(whole).runToList, List(1, 2))
+      whole.cancel()
+      assertEquals(Stream.fromChannel(whole).runToList, Nil)
+  }
+
   test("toChannel closes the channel when its stream fails, and its reader has what was sent") {
     Async.fromSync:
       val ch = gears.async.BufferedChannel[Int](2)
