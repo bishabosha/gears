@@ -2,8 +2,8 @@ package gears.async.http.tapirserver
 
 import gears.async.Async
 import gears.async.AsyncOperations
-import gears.async.BufferedChannel
 import gears.async.Future
+import gears.async.SyncChannel
 import gears.async.http.ContentEncoding
 import gears.async.http.Http1
 import gears.async.http.HttpBody
@@ -406,7 +406,8 @@ object GearsServer:
       opened: WebSocket,
       shutdown: Shutdown
   )(using Async, AsyncOperations): Unit =
-    val received = BufferedChannel[REQ | Stream.End.type](1)
+    // Of no buffer, so that the last message has been taken by the pipe when the reading is done.
+    val received = SyncChannel[REQ]()
     def read(frame: WebSocketFrame): REQ =
       o.requests.decode(frame) match
         case DecodeResult.Value(value)     => value
@@ -431,9 +432,9 @@ object GearsServer:
               if !o.autoPongOnPing then received.send(read(WebSocketFrame.Ping(payload)))
             case WebSocketControl.Pong(payload) =>
               if !o.ignorePong then received.send(read(WebSocketFrame.Pong(payload)))
-        received.send(Stream.End)
+        received.close()
       val sending = Future:
-        pipe(Stream.fromChannel[REQ](received)).sink { sent =>
+        pipe(Stream.fromChannel(received)).sink { sent =>
           // What is to be sent after the socket was closed for a server that is stopping is dropped.
           if !shutdown.requested then
             try

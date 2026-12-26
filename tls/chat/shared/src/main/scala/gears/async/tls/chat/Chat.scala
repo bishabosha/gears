@@ -1,6 +1,7 @@
 package gears.async.tls.chat
 
 import gears.async.Async
+import gears.async.ChannelClosedException
 import gears.async.Future
 import gears.async.UnboundedChannel
 import gears.async.io.Io
@@ -48,13 +49,17 @@ object Chat:
 
   /** Someone in the room: the name they were given, and what they are to be told, a line at a time. */
   final class Member(val name: String):
-    private[Chat] val inbox = UnboundedChannel[String | Stream.End.type]()
+    private[Chat] val inbox = UnboundedChannel[String]()
 
-    /** Tells them `line`. Nobody waits for them to read it: one who reads slowly has more waiting for them. */
-    def tell(line: String): Unit = inbox.sendImmediately(line)
+    /** Tells them `line`. Nobody waits for them to read it: one who reads slowly has more waiting for them. After
+      * `done` it goes nowhere: the others may speak until they have left the room.
+      */
+    def tell(line: String): Unit =
+      try inbox.sendImmediately(line)
+      catch case _: ChannelClosedException => ()
 
     /** Nothing more is to be told them. */
-    def done(): Unit = inbox.sendImmediately(Stream.End)
+    def done(): Unit = inbox.close()
 
     /** What they are told, until `done`. */
     def told: Stream[String] = Stream.fromChannel(inbox)

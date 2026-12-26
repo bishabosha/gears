@@ -1,8 +1,8 @@
 package gears.async.http.sttpclient
 
 import gears.async.Async
-import gears.async.BufferedChannel
 import gears.async.Future
+import gears.async.SyncChannel
 import gears.async.http.Http1
 import gears.async.http.HttpBody
 import gears.async.http.HttpClient
@@ -300,7 +300,8 @@ object GearsBackend:
       socket: WebSocket,
       pipe: Stream[WebSocketFrame.Data[?]] => Stream[WebSocketFrame]
   )(using Async): Unit =
-    val received = BufferedChannel[WebSocketFrame.Data[?] | Stream.End.type](1)
+    // Of no buffer, so that the last message has been taken by the pipe when the reading is done.
+    val received = SyncChannel[WebSocketFrame.Data[?]]()
     Async.group:
       val reading = Future:
         var open = true
@@ -309,9 +310,9 @@ object GearsBackend:
             case null                           => open = false
             case WebSocketMessage.Text(text)    => received.send(WebSocketFrame.Text(text, true, None))
             case WebSocketMessage.Binary(bytes) => received.send(WebSocketFrame.Binary(bytes, true, None))
-        received.send(Stream.End)
+        received.close()
       val sending = Future:
-        pipe(Stream.fromChannel[WebSocketFrame.Data[?]](received)).sink {
+        pipe(Stream.fromChannel(received)).sink {
           case WebSocketFrame.Text(text, _, _)    => socket.sendText(text)
           case WebSocketFrame.Binary(bytes, _, _) => socket.sendBinary(bytes)
           case WebSocketFrame.Close(code, reason) => socket.close(code, reason)

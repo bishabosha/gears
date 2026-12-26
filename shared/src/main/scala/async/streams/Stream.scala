@@ -24,7 +24,6 @@ import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.Duration
 import scala.concurrent.duration.FiniteDuration
 import scala.util.Failure
-import scala.util.NotGiven
 import scala.util.Success
 import scala.util.Try
 import scala.util.control.NonFatal
@@ -294,7 +293,6 @@ sealed trait Stream[+A]:
       require(maxGroups > 0, s"There is room for a group: $maxGroups")
       protected def run(downstream: Sink[(K, Stream[A])]^)(using Async^): Unit =
         val groups = new java.util.HashMap[K, Stream.Group[A]]() // under its own lock
-        var ended = false
         try
           Stream.this.run(Sink.emitter { x =>
             val k = key(x)
@@ -320,18 +318,13 @@ sealed trait Stream[+A]:
                 catch case _: ChannelClosedException => () // it ended as this came: the element begins the next
                 if fresh && sent then downstream(k -> group.stream)
           })
-          ended = true
         finally
           val all = groups.synchronized {
             val left = groups.values().toArray(new Array[Stream.Group[A]](0))
             groups.clear()
             left
           }
-          for group <- all do
-            if ended then
-              try group.channel.send(Stream.End)
-              catch case _: ChannelClosedException => ()
-            else group.channel.close() // failed or stopped: the groups' runners are being stopped too
+          for group <- all do group.channel.close() // its runner still has what waits in it
     }
 
   /** Performs `f` on each element and emits nothing: a stream run for what it does. `f` is given upstream's `Async`,
@@ -568,7 +561,7 @@ object Stream:
   /** One of `groupBy`'s groups: the channel its elements wait in, and the stream that reads them, once, and says
     * (`ended`) when its runner is done.
     */
-  private final class Group[A](val channel: BufferedChannel[A | End.type], ended: Group[A]^ => Unit):
+  private final class Group[A](val channel: BufferedChannel[A], ended: Group[A]^ => Unit):
     private val begun = AtomicBoolean(false)
     val stream: Stream[A]^{this} = new Stream[A] {
       protected def run(downstream: Sink[A]^)(using Async^): Unit =
@@ -577,8 +570,8 @@ object Stream:
           var open = true
           while open do
             channel.read() match
-              case Right(x) if x != End => downstream(x.asInstanceOf[A])
-              case _                    => open = false
+              case Right(x) => downstream(x)
+              case Left(_)  => open = false
         finally
           ended(Group.this)
           channel.close()
@@ -750,10 +743,10 @@ object Stream:
     protected def run(downstream: Sink[A]^)(using Async^): Unit = xs.foreach(downstream(_))
   }
 
-  /** The end of a stream, handed to a channel's reader as an element is: what `toChannel` sends last, and what
-    * `fromChannel` ends at.
+  /** What stands for an element where there is none: that `reading` has read all, or that nothing waits in a
+    * `Conflated`.
     */
-  object End
+  private object End
 
   extension [A, C^](streams: Stream[Stream[A]^{C}]^{C})
     /** Runs up to `parallelism` of the streams at once, each in its own future, and emits their elements one at a time,
@@ -871,19 +864,14 @@ object Stream:
       op
   }
 
-  /** Sends each element to `ch`, waiting while it has no room for one, and then `Stream.End`, which is how its reader
-    * (`fromChannel`) knows the stream has ended once it has read all of it; emits nothing. The end is sent, and the
-    * channel not closed, since a channel that is closed drops what it still holds. If the stream fails, or is stopped,
-    * the channel is closed, and what it holds is dropped.
+  /** Sends each element to `ch`, waiting while it has no room for one, and then closes it, which is how its reader
+    * (`fromChannel`) knows the stream has ended once it has read all of it; emits nothing. The channel is closed too if
+    * the stream fails, or is stopped: its reader has what was sent, and is not told of the failure.
     */
-  def toChannel[A](ch: Channel[A | End.type])(upstream: Stream[A]^): Stream[Nothing]^{upstream} =
+  def toChannel[A](ch: Channel[A])(upstream: Stream[A]^): Stream[Nothing]^{upstream} =
     evalSink {
-      var ended = false
-      try
-        for x <- upstream do ch.send(x)
-        ch.send(End)
-        ended = true
-      finally if !ended then ch.close()
+      try for x <- upstream do ch.send(x)
+      finally ch.close()
     }
 
   /** A publisher of the JDK's (`java.util.concurrent.Flow`) as a stream. Each run of the stream subscribes, asks for
@@ -903,8 +891,8 @@ object Stream:
       try inbox.drain(emit(_))
       finally inbox.cancel()
 
-  /** The stream of what is read from `ch`, until `Stream.End` is read from it (`toChannel`), or it is closed. */
-  def fromChannel[A](ch: ReadableChannel[A | End.type])(using NotGiven[End.type <:< A]): Stream[A] = reading:
+  /** The stream of what is read from `ch`, until it is closed (as by `toChannel`) and all that was sent is read. */
+  def fromChannel[A](ch: ReadableChannel[A]): Stream[A] = reading:
     ch.read() match
       case Right(value) => value
       case Left(_)      => End

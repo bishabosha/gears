@@ -222,12 +222,12 @@ class StreamBehavior extends munit.FunSuite {
       assertEquals(withTimeoutOption(5.seconds)(of(endless, slow).raceJoin(2).take(3).runToList), Some(List(0, 1, 2)))
   }
 
-  test("toChannel sends each element, waits for room, and then the end, which its reader ends at") {
+  test("toChannel sends each element, waits for room, and closes the channel, whose reader has all of them") {
     Async.fromSync:
-      val ch = gears.async.BufferedChannel[Int | Stream.End.type](2)
+      val ch = gears.async.BufferedChannel[Int](2)
       val sent = AtomicInteger(0)
       val out = Stream
-        .fromChannel[Int](ch)
+        .fromChannel(ch)
         .map { n => sleep(20); (n, sent.get()) }
         .concurrently(of((1 to 10)*).map { n => sent.incrementAndGet(); n }.through(Stream.toChannel(ch)))
         .runToList
@@ -237,15 +237,13 @@ class StreamBehavior extends munit.FunSuite {
       assert(out.forall((n, sentBy) => sentBy - n <= 3), s"the sender ran ahead of the channel's room: $out")
   }
 
-  test("toChannel closes the channel when its stream fails") {
+  test("toChannel closes the channel when its stream fails, and its reader has what was sent") {
     Async.fromSync:
-      val ch = gears.async.BufferedChannel[Int | Stream.End.type](2)
+      val ch = gears.async.BufferedChannel[Int](2)
       val failing = Stream.withEmitter[Int] { emit => emit(1); throw new IllegalStateException("boom") }
       val failure = intercept[IllegalStateException](failing.through(Stream.toChannel(ch)).foreachDrop)
       assertEquals(failure.getMessage, "boom")
-      val held1 = ch.read().isLeft
-      assert(held1, "the channel was left open")
-      assertEquals(Stream.fromChannel[Int](ch).runToList, Nil) // closed is an end too
+      assertEquals(Stream.fromChannel(ch).runToList, List(1)) // and ends, as the channel was closed
   }
 
   test("++ is one stream's elements and then the other's, which is not begun until the first has ended") {

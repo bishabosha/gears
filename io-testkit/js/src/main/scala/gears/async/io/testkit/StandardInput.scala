@@ -19,10 +19,10 @@ object StandardInput:
     * arrives, which waits here until it is read.
     */
   def reads(): Stream[Chunk[Byte]] =
-    val arrived = UnboundedChannel[Chunk[Byte] | Stream.End.type]()
+    val arrived = UnboundedChannel[Chunk[Byte]]()
     val onData: js.Function1[Uint8Array, Unit] = bytes =>
       arrived.sendImmediately(ByteChunk.wrap(new Int8Array(bytes.buffer, bytes.byteOffset, bytes.length).toArray))
-    val onEnd: js.Function0[Unit] = () => arrived.sendImmediately(Stream.End)
+    val onEnd: js.Function0[Unit] = () => arrived.close()
     process.stdin.on("data", onData)
     process.stdin.on("end", onEnd)
     Stream.fromChannel(arrived)

@@ -50,7 +50,7 @@ object GearsStreamKeyValue {
       support: StreamApp.IoSupport
   ): Stream[Nothing]^{client} = {
     // The reader and the writer, joined by a channel of reply batches with room for `Backlog` of them.
-    val pending = BufferedChannel[Vector[String] | Stream.End.type](Backlog)
+    val pending = BufferedChannel[Vector[String]](Backlog)
     val reading = client.reads
       .through(StreamFrames.decodeBatches()) // the commands each read completed
       .map(_.map(store.execute)) // replies in the order of their commands; no isolation from other sessions

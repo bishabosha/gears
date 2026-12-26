@@ -20,15 +20,25 @@ class ChatSuite extends munit.FunSuite with TlsTestSupport:
 
   /** A client of the test's: what it is to say is sent to it, and what it shows is read from it. */
   private final class Guest(tls: TlsClient, address: IpSocketAddress)(using Io[gears.async.io.IpStreams], Async.Spawn):
-    private val saying = UnboundedChannel[String | Stream.End.type]()
+    private val saying = UnboundedChannel[String]()
     private val shown = UnboundedChannel[String]()
     val running: Future[Unit] = Future:
       Scope:
         val server = tls.secure(tcp.connect(address), "localhost")
         Chat.client(server, Stream.fromChannel(saying), shown.sendImmediately)
     def say(text: String): Unit = saying.sendImmediately(text)
-    def leave(): Unit = saying.sendImmediately(Stream.End)
+    def leave(): Unit = saying.close()
     def next()(using Async): String = shown.read().toOption.get
+
+  test("a member who is done is told what was said before, and may still be spoken to") {
+    Io.run(using NioBackend):
+      val member = Chat.Member("guest-1")
+      member.tell("before")
+      member.done()
+      member.tell("after")
+      val told = member.told.runToList
+      assertEquals(told, List("before"))
+  }
 
   test("each client is given a name, says things under it, and hears the others and their coming and going") {
     Io.run(using NioBackend):

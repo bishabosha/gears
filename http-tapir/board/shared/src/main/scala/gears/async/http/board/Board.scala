@@ -81,8 +81,8 @@ final class Board:
       tell(seq => BoardEvent("moving", seq, id = Some(id), who = who, x = Some(within(x)), y = Some(within(y))), by)
 
   /** What happens on the board from now, after the board as it is now: for as long as the scope, when the watcher is no
-    * longer one. A watcher that does not keep up, by as many events as `Behind`, is told no more: its stream ends, and
-    * it is for the watcher to ask again and be told the board anew.
+    * longer one. A watcher that does not keep up, by as many events as `Behind`, is told no more: its stream ends after
+    * those, and it is for the watcher to ask again and be told the board anew.
     */
   def watch(who: Option[String])(using Scope, Async): Watching = synchronized:
     lastWatcher += 1
@@ -93,7 +93,7 @@ final class Board:
     seq += 1
     watcher.told(BoardEvent("snapshot", seq, notes = notes.values.toList, people = named))
     if named != before then tell(seq => BoardEvent("people", seq, people = named), watcher.id)
-    new Watching(watcher.id, Stream.fromChannel[BoardEvent](watcher.events))
+    new Watching(watcher.id, Stream.fromChannel(watcher.events))
 
   private def leave(watcher: Watcher): Unit = synchronized:
     val before = named
@@ -131,7 +131,7 @@ object Board:
   final class Watching(val id: Int, val events: Stream[BoardEvent])
 
   private final class Watcher(val id: Int, val who: Option[String]):
-    val events = BufferedChannel[BoardEvent | Stream.End.type](Behind)
+    val events = BufferedChannel[BoardEvent](Behind)
 
     /** Whether there was room for the event: it is put where the watcher reads it from, and not waited on. */
     def told(event: BoardEvent): Boolean = events.sendSource(event).poll().exists(_.isRight)
