@@ -10,7 +10,9 @@ import gears.async.withTimeoutOption
 
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicInteger
+import scala.util.Failure
 import scala.util.Success
+import scala.util.Try
 
 import concurrent.duration.DurationInt
 
@@ -990,6 +992,45 @@ class StreamBehavior extends munit.FunSuite {
       val failure = intercept[IllegalStateException]:
         Stream.merge(after(60_000, 1), Stream.eval(throw new IllegalStateException("boom"))).runToList
       assertEquals(failure.getMessage, "boom")
+  }
+
+  /** Runs each group of `stream` in a future of its own: how the stream ended, and what each was given and how it did.
+    */
+  private def eachGroup(stream: Stream[Int], most: Int = Int.MaxValue)(using
+      spawn: Async.Spawn
+  ): (Try[Unit], List[(List[Int], Try[Unit])]) =
+    val groups = List.newBuilder[Future[(List[Int], Try[Unit])]]
+    def runs(group: Stream[Int]): Future[(List[Int], Try[Unit])] =
+      Future:
+        val read = List.newBuilder[Int]
+        val how = Try(group.foreach(n => read += n))
+        (read.result(), how)
+    val ended = Try(stream.groupBy(_ % 2).take(most).foreach((_, group) => groups += runs(group)))
+    (ended, groups.result().map(_.await))
+
+  test("groupBy fails each of its groups as upstream fails, after what the group was sent") {
+    Async.fromSync:
+      val boom = new IllegalStateException("boom")
+      val failing = Stream.withEmitter[Int] { emit => (1 to 5).foreach(emit(_)); throw boom }
+      val (ended, groups) = eachGroup(failing)
+      assertEquals(ended, Failure(boom))
+      assertEquals(groups, List((List(1, 3, 5), Failure(boom)), (List(2, 4), Failure(boom))))
+  }
+
+  test("groupBy's groups end where downstream wants no more of them, and fail where upstream is cancelled") {
+    Async.fromSync:
+      val (stopped, ends) = eachGroup(of(1, 2, 3, 4), most = 2)
+      assertEquals(stopped, Success(()))
+      assertEquals(ends, List((List(1), Success(())), (List(2), Success(()))))
+
+      val begun = Future.Promise[Stream[Int]]()
+      val waiting = Stream.withEmitter[Int] { emit => emit(1); Future.Promise[Unit]().asFuture.await }
+      val grouping = Future(waiting.groupBy(_ % 2).foreach((_, group) => begun.complete(Success(group))))
+      val group = begun.asFuture.await
+      grouping.cancel()
+      var read = List.empty[Int]
+      intercept[gears.async.ChannelCancelledException](group.foreach(n => read ::= n))
+      assertEquals(read, List(1))
   }
 
   test("groupBy with as many groups as it may have drops the elements of another key, and holds nothing back") {

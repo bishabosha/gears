@@ -274,9 +274,11 @@ sealed trait Stream[+A]:
     * for one runner, once, beside the others (`parJoin`): the elements of every key come from this one stream, so a
     * group that is not being read holds the others back once `buffer` of its elements are waiting.
     *
-    * A group lasts until this stream ends, when each group ends after its last element. One whose runner ends before
-    * that, wanting no more (`take`, `takeWhile`), is forgotten, with what it had not yet taken: the next element of its
-    * key begins a new group.
+    * A group lasts until this stream ends, when each group ends after its last element. If this stream fails, so does
+    * each group, after its last element and with the same failure, or with a `ChannelCancelledException` if this one
+    * was cancelled. Where it is stopped, as downstream wants no more groups (`take`), those there are end. One whose
+    * runner ends before that, wanting no more (`take`, `takeWhile`), is forgotten, with what it had not yet taken: the
+    * next element of its key begins a new group.
     *
     * There are at most `maxGroups` groups at once: an element whose key would begin one beyond that is dropped, for a
     * stream whose elements may be refused, as a packet is for a connection its endpoint has no room for. With the
@@ -293,6 +295,14 @@ sealed trait Stream[+A]:
       require(maxGroups > 0, s"There is room for a group: $maxGroups")
       protected def run(downstream: Sink[(K, Stream[A])]^)(using Async^): Unit =
         val groups = new java.util.HashMap[K, Stream.Group[A]]() // under its own lock
+        // Has each group end, by `end`: its runner still has what waits in it.
+        def endAll(end: Channel[A] => Unit): Unit =
+          val all = groups.synchronized {
+            val left = groups.values().toArray(new Array[Stream.Group[A]](0))
+            groups.clear()
+            left
+          }
+          for group <- all do end(group.channel)
         try
           Stream.this.run(Sink.emitter { x =>
             val k = key(x)
@@ -318,13 +328,15 @@ sealed trait Stream[+A]:
                 catch case _: ChannelClosedException => () // it ended as this came: the element begins the next
                 if fresh && sent then downstream(k -> group.stream)
           })
-        finally
-          val all = groups.synchronized {
-            val left = groups.values().toArray(new Array[Stream.Group[A]](0))
-            groups.clear()
-            left
-          }
-          for group <- all do group.channel.close() // its runner still has what waits in it
+          endAll(_.close())
+        catch
+          case stop: Stream.Stop =>
+            endAll(_.close())
+            throw stop
+          case e: Throwable =>
+            val failure = Stream.toldOf(e)
+            endAll(_.fail(failure))
+            throw e
     }
 
   /** Performs `f` on each element and emits nothing: a stream run for what it does. `f` is given upstream's `Async`,
@@ -557,8 +569,9 @@ object Stream:
           var open = true
           while open do
             channel.read() match
-              case Right(x) => downstream(x)
-              case Left(_)  => open = false
+              case Right(x)                    => downstream(x)
+              case Left(Channel.Failed(cause)) => throw cause
+              case Left(_)                     => open = false
         finally
           ended(Group.this)
           channel.cancel() // who still sends to it is told, and begins the next group
@@ -861,9 +874,14 @@ object Stream:
       ch.close()
     catch
       case e: Throwable =>
-        // A cancellation is the sender's own: a reader that failed with it would be taken to be cancelled itself.
-        ch.fail(if e.isInstanceOf[CancellationException] then ChannelCancelledException() else e)
+        ch.fail(toldOf(e))
         throw e
+
+  /** What the reader of a channel is told where its sender ended with `e`. A cancellation is the sender's own: a reader
+    * that failed with it would be taken to be cancelled itself.
+    */
+  private def toldOf(e: Throwable): Throwable =
+    if e.isInstanceOf[CancellationException] then ChannelCancelledException() else e
 
   /** A publisher of the JDK's (`java.util.concurrent.Flow`) as a stream. Each run of the stream subscribes, asks for
     * `buffer` elements, and for as many again as the stream has taken: so the publisher runs ahead of the stream by up
