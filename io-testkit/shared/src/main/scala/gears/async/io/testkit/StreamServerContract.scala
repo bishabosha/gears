@@ -261,15 +261,17 @@ trait StreamServerContract extends ContractSuite {
   test("connections that wait for the buffers of one that closes are served one after another") {
     running { io ?=>
       serving(io, connections = 1)(echo) { (address, _) =>
-        val clients = List.fill(4)(connect(io, address))
-        val first = clients.head
+        // Alone until it is replied to, so that it is the one with the buffers: of several that are accepted at once
+        // any may be the first to have them.
+        val first = connect(io, address)
         writeAll(io, first, frames("first"))
         assertEquals(readFrame(io, first), "first")
         // The others are accepted too, as many as are served at once, and wait for the two buffers it has.
-        assertEquals(next(io, clients(1), 200.millis), "open")
+        val others = List.fill(3)(connect(io, address))
+        assertEquals(next(io, others.head, 200.millis), "open")
         close(io, first)
         // Whichever of them has both is the one that is served, and no two have one each.
-        val served = clients.tail.map { client =>
+        val served = others.map { client =>
           Future {
             writeAll(io, client, frames("another"))
             val reply = readFrame(io, client)
