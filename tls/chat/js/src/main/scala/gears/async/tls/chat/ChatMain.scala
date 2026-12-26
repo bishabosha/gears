@@ -1,0 +1,43 @@
+package gears.async.tls.chat
+
+import gears.async.Async
+import gears.async.io.Io
+import gears.async.io.node.NodeBackend
+import gears.async.io.testkit.BufferArena
+import gears.async.io.testkit.StandardInput
+import gears.async.io.testkit.StandardOutput
+import gears.async.streams.Chunk
+import gears.async.streams.Scope
+import gears.async.streams.Stream
+import gears.async.streams.StreamApp
+
+import java.nio.ByteBuffer
+import java.nio.charset.Charset
+import scala.scalajs.js
+
+object ChatMain:
+  private val process = js.Dynamic.global.process
+
+  /** What the chat asks of the program that runs it: the console, whose input is this platform's, and the testkit's
+    * buffers.
+    */
+  private def support: StreamApp.IoSupport = new StreamApp.IoSupport:
+    object console extends Console:
+      def printLine(msg: String)(using Async): Unit = StandardOutput.printLine(msg)
+      val input: Stream[Chunk[Byte]] = StandardInput.reads()
+      def charset: Charset = StandardInput.charset
+    def buffers()(using Scope, Async): Int => ByteBuffer =
+      BufferArena.open().allocate
+
+  def main(args: Array[String]): Unit =
+    val arguments = process.argv.asInstanceOf[js.Array[String]].toSeq.drop(2)
+    val running = js.async {
+      try Io.run(using NodeBackend)(Chat.run(arguments)(using summon, support))
+      catch
+        case failure: Throwable =>
+          failure.printStackTrace() // here, where it is still an exception of ours and says what it is
+          throw failure
+    }
+    val done: js.Function1[Any, Unit] = _ => process.exit(0): Unit
+    val failed: js.Function1[Any, Unit] = _ => process.exit(1): Unit
+    running.`then`[Unit](done, failed): Unit

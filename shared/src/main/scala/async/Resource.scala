@@ -16,7 +16,7 @@ trait Resource[+T]:
   def use[V](body: T => V)(using Async): V =
     val res = allocated
     try body(res._1)
-    finally res._2
+    finally uninterruptible(res._2) // to its end, also where the user was cancelled
 
   /** Allocate the resource and leak it. **Use with caution**. The programmer is responsible for closing the resource
     * with the returned handle.
@@ -41,7 +41,7 @@ trait Resource[+T]:
         (fn(res._1), res._2)
       catch
         e =>
-          res._2
+          uninterruptible(res._2)
           throw e
     override def map[Q](fn2: U => (Async) ?=> Q): Resource[Q] = self.map(t => fn2(fn(t)))
 
@@ -68,7 +68,7 @@ trait Resource[+T]:
         )
       catch
         e =>
-          res._2
+          uninterruptible(res._2)
           throw e
 end Resource
 

@@ -1,0 +1,33 @@
+package gears.async.http.board
+
+import gears.async.Async
+import gears.async.io.Blocking
+import gears.async.io.Io
+import gears.async.io.eventpolling.EventPollingBackend
+import gears.async.io.testkit.BufferArena
+import gears.async.io.testkit.StandardInput
+import gears.async.io.testkit.StandardOutput
+import gears.async.streams.Chunk
+import gears.async.streams.Scope
+import gears.async.streams.Stream
+import gears.async.streams.StreamApp
+
+import java.nio.ByteBuffer
+import java.nio.charset.Charset
+
+object BoardMain:
+
+  /** What the board asks of the program that runs it: the console, files of its own, and the testkit's buffers.
+    */
+  private def support(using Io[Blocking]): StreamApp.IoSupport = new StreamApp.IoSupport:
+    object console extends Console:
+      def printLine(msg: String)(using Async): Unit = StandardOutput.printLine(msg)
+      def input: Stream[Chunk[Byte]] = Stream.empty
+      def charset: Charset = StandardInput.charset
+    def buffers()(using Scope, Async): Int => ByteBuffer =
+      BufferArena.open().allocate
+    override def temporaryFile()(using Scope, Async): String = gears.async.io.testkit.TemporaryFiles.make()
+
+  def main(args: Array[String]): Unit =
+    Io.run(using EventPollingBackend)(BoardApp.run(args.toSeq, "Scala Native")(using summon, support))
+    System.exit(0) // whatever threads the backend still has

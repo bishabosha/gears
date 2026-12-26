@@ -1,0 +1,221 @@
+import gears.async.Async
+import gears.async.AsyncOperations
+import gears.async.Future
+import gears.async.default.given
+import gears.async.streams.Pool
+import gears.async.streams.Scope
+
+import scala.concurrent.duration.*
+
+class PoolBehavior extends munit.FunSuite {
+
+  private class Log:
+    var entries = Vector.empty[String]
+    private var opened = 0
+    def open(key: String)(using Scope, Async): String =
+      opened += 1
+      val name = s"$key${opened}"
+      Scope.bracket { entries :+= s"open $name"; name }(_ => entries :+= s"close $name")
+
+  /** Room for any number, of what is named `s`, and for one of anything else. */
+  private val many: String => Int = name => if name.startsWith("s") then Int.MaxValue else 1
+
+  /** Borrows one of `key`'s for a scope, and gives it back to be kept, or not. */
+  private def use(pool: Pool[String, String], key: String, keep: Boolean = true, fresh: Boolean = false)(using
+      Async
+  ): (String, Boolean) = Scope:
+    val lease = pool.lease(key, fresh)
+    if keep then lease.keep()
+    (lease.value, lease.reused)
+
+  test("what is shared is lent to all who ask while anyone has it, and closed if one of them would not keep it") {
+    Async.fromSync:
+      val log = Log()
+      Scope:
+        val pool = Pool[String, String](idle = 1.minute, kept = 2, capacity = many)(log.open)
+        Scope:
+          val one = pool.lease("s")
+          val two = pool.lease("s")
+          assertEquals((one.value, two.value, one.reused, two.reused), ("s1", "s1", false, true))
+          // A fresh one is another, and what is not shared is each borrower's own.
+          val fresh = pool.lease("s", fresh = true)
+          assertEquals(fresh.value, "s2")
+          assertEquals((pool.lease("a").value, pool.lease("a").value), ("a3", "a4"))
+          one.keep()
+          two.keep()
+          fresh.keep()
+        // Given back by the last who had it, and kept: lent again, to as many as ask.
+        assertEquals(log.entries.filter(_.startsWith("close")).toSet, Set("close a3", "close a4"))
+        Scope:
+          val one = pool.lease("s")
+          val two = pool.lease("s")
+          assertEquals((one.value, two.value), ("s1", "s1"))
+          one.keep() // and the other does not: it is closed when both have done with it
+        assertEquals(log.entries.last, "close s1")
+        assertEquals(use(pool, "s"), ("s2", true))
+  }
+
+  test("what was given back to be kept is lent again, the last given back first, and what was not is closed") {
+    Async.fromSync:
+      val log = Log()
+      Scope:
+        val pool = Pool[String, String](idle = 1.minute, kept = 2)(log.open)
+        val first = use(pool, "a")
+        assertEquals(first, ("a1", false))
+        val again = use(pool, "a")
+        assertEquals(again, ("a1", true))
+        val other = use(pool, "b")
+        assertEquals(other, ("b2", false)) // each key has its own
+        // Two at once are two, and both wait afterwards: the last given back is the next lent.
+        Scope:
+          val one = pool.lease("a")
+          val two = pool.lease("a")
+          assertEquals((one.value, two.value, two.reused), ("a1", "a3", false))
+          one.keep()
+          two.keep()
+        val last = use(pool, "a")
+        assertEquals(last._1, "a1") // given back last, as the scope ends the last opened first
+        // One that is not said to be kept is closed as it is given back, and so is one whose user failed.
+        val dropped = use(pool, "a", keep = false)
+        assertEquals(dropped._1, "a1")
+        assertEquals(log.entries.last, "close a1")
+        val failed = scala.util.Try(Scope { pool.lease("a").value; throw new IllegalStateException("its user's") })
+        assert(failed.isFailure)
+        assertEquals(log.entries.last, "close a3")
+        // A fresh one is opened though one waits, which waits on.
+        val kept = use(pool, "b")
+        val fresh = use(pool, "b", fresh = true)
+        assertEquals((kept, fresh), (("b2", true), ("b4", false)))
+        log.entries :+= "the pool's scope ends"
+      // What waited is closed with the pool.
+      val after = log.entries.dropWhile(_ != "the pool's scope ends").tail.toSet
+      assertEquals(after, Set("close b2", "close b4"))
+  }
+
+  test("no more wait than are kept, and none for longer than it may") {
+    Async.fromSync:
+      val log = Log()
+      Scope:
+        val pool = Pool[String, String](idle = 100.millis, kept = 2)(log.open)
+        Scope:
+          val leases = List.fill(3)(pool.lease("a"))
+          leases.foreach(_.keep())
+        // Three were given back, the first opened last: it is the one too many.
+        assertEquals(log.entries.filter(_.startsWith("close")), Vector("close a3"))
+        val waited = System.nanoTime()
+        while (System.nanoTime() - waited).nanos < 200.millis do () // no thread to sleep, on one platform
+        val late = use(pool, "a")
+        assertEquals(late, ("a4", false))
+        assertEquals(log.entries.filter(_.startsWith("close")).toSet, Set("close a3", "close a2", "close a1"))
+        // A pool that keeps none opens each anew.
+        val none = Pool[String, String](idle = 1.minute, kept = 0)(log.open)
+        val one = use(none, "c")
+        val two = use(none, "c")
+        assertEquals((one, two), (("c5", false), ("c6", false)))
+  }
+
+  test(
+    "those who ask while the first of a key that may be shared is opened wait for it, and share it if it is shared"
+  ) {
+    Async.fromSync:
+      Scope:
+        val opened = java.util.concurrent.atomic.AtomicInteger(0)
+        val gate = Future.Promise[Unit]()
+        val pool = Pool[String, String](idle = 1.minute, kept = 8, capacity = many, awaited = _ != "n") { key =>
+          gate.asFuture.await
+          s"$key${opened.incrementAndGet()}"
+        }
+        val done = Future.Promise[Unit]()
+        def asking(key: String) = (1 to 4).map { _ =>
+          Future:
+            Scope:
+              val lease = pool.lease(key)
+              lease.keep()
+              done.asFuture.await
+              lease.value
+        }
+        val shared = asking("s")
+        val own = asking("a")
+        val never = asking("n")
+        summon[AsyncOperations].sleep(100)
+        // One of each key that may be shared is being opened, and each of the key that is not.
+        gate.complete(scala.util.Success(()))
+        summon[AsyncOperations].sleep(100)
+        done.complete(scala.util.Success(()))
+        assertEquals(shared.map(_.await).toSet.size, 1, "of what is shared")
+        assertEquals(own.map(_.await).toSet.size, 4, "of what turned out not to be")
+        assertEquals(never.map(_.await).toSet.size, 4, "of what never is")
+        assertEquals(opened.get(), 9)
+  }
+
+  test("those who waited for one that failed to open open their own") {
+    Async.fromSync:
+      Scope:
+        val opened = java.util.concurrent.atomic.AtomicInteger(0)
+        val pool = Pool[String, String](idle = 1.minute, kept = 8, capacity = _ => Int.MaxValue, awaited = _ => true) {
+          key =>
+            summon[AsyncOperations].sleep(50)
+            if opened.incrementAndGet() == 1 then throw new java.io.IOException("not this time")
+            s"$key${opened.get()}"
+        }
+        val all = (1 to 3).map { _ =>
+          Future:
+            Scope:
+              val lease = pool.lease("s")
+              lease.keep()
+              summon[AsyncOperations].sleep(100)
+              lease.value
+        }
+        val results = all.map(_.awaitResult)
+        assertEquals(results.count(_.isFailure), 1)
+        // The first failed, the next opened one, and the third was lent that.
+        assertEquals(results.collect { case scala.util.Success(value) => value }.toSet, Set("s2"))
+  }
+
+  test("what has room for some is lent to that many at once, and the next who asks has another") {
+    Async.fromSync:
+      val log = Log()
+      Scope:
+        val pool = Pool[String, String](idle = 1.minute, kept = 4, capacity = _ => 2)(log.open)
+        Scope:
+          val leases = List.fill(5)(pool.lease("a"))
+          assertEquals(leases.map(_.value), List("a1", "a1", "a2", "a2", "a3"))
+          assertEquals(leases.map(_.reused), List(false, true, false, true, false))
+          leases.foreach(_.keep())
+        assertEquals(log.entries.count(_.startsWith("close")), 0)
+        // One of two gives it back: there is room for one more, before any that waits is taken.
+        Scope:
+          val one = pool.lease("a")
+          val held = Scope { val two = pool.lease("a"); two.keep(); two.value }
+          val again = pool.lease("a")
+          assertEquals((one.value, held, again.value), (one.value, one.value, one.value))
+          one.keep()
+          again.keep()
+        assertEquals(log.entries.count(_.startsWith("close")), 0)
+  }
+
+  test("those who ask while one with room for some is opened have it between them, as many as it has room for") {
+    Async.fromSync:
+      Scope:
+        val opened = java.util.concurrent.atomic.AtomicInteger(0)
+        val pool = Pool[String, String](idle = 1.minute, kept = 8, capacity = _ => 2, awaited = _ => true) { key =>
+          summon[AsyncOperations].sleep(50)
+          s"$key${opened.incrementAndGet()}"
+        }
+        val done = Future.Promise[Unit]()
+        val all = (1 to 6).map { _ =>
+          Future:
+            Scope:
+              val lease = pool.lease("a")
+              lease.keep()
+              done.asFuture.await
+              lease.value
+        }
+        summon[AsyncOperations].sleep(400)
+        done.complete(scala.util.Success(()))
+        val values = all.map(_.await)
+        // Three were opened, one after another, and each was lent to two.
+        assertEquals(values.groupBy(identity).values.map(_.size).toList.sorted, List(2, 2, 2))
+        assertEquals(opened.get(), 3)
+  }
+}

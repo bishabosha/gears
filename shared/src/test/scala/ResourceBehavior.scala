@@ -14,6 +14,23 @@ import concurrent.duration.DurationInt
 
 class ResourceBehavior extends munit.FunSuite {
 
+  test("what is used as its user is cancelled is released to the end") {
+    Async.fromSync:
+      var released = false
+      val resource = new Resource[Unit]:
+        def allocated(using Async) =
+          ((), { sleep(50); released = true })
+      val inUse = Promise[Unit]()
+      val user = Future:
+        resource.use: _ =>
+          inUse.complete(Success(()))
+          sleep(10000)
+      inUse.asFuture.await
+      user.cancel()
+      user.awaitResult
+      assert(released, "the release was cut short")
+  }
+
   def use(container: Container) =
     Async.fromSync:
       container.assertInitial()

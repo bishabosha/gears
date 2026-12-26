@@ -3,9 +3,11 @@ import gears.async.default.given
 import gears.async.{
   Async,
   BufferedChannel,
+  Channel,
   ChannelClosedException,
   ChannelMultiplexer,
   Future,
+  Listener,
   SyncChannel,
   Task,
   TaskSchedule,
@@ -186,6 +188,113 @@ class ChannelBehavior extends munit.FunSuite {
         assertEquals(thrown, true)
   }
 
+  test("what was sent before a channel is closed can still be read") {
+    Async.fromSync:
+      for c <- List(BufferedChannel[Int](3), UnboundedChannel[Int]()) do
+        for i <- 1 to 3 do c.send(i)
+        c.close()
+        intercept[ChannelClosedException](c.send(4))
+        for i <- 1 to 3 do assertEquals(c.read(), Right(i))
+        assertEquals(c.read(), Left(Channel.Closed))
+        assertEquals(c.read(), Left(Channel.Closed))
+  }
+
+  test("a send that waits when the channel is closed finishes once there is a reader for it") {
+    Async.fromSync:
+      for c <- List(SyncChannel[Int](), BufferedChannel[Int](1)) do
+        c.sendSource(1).poll() // fills the buffer, if there is one
+        val held = c match
+          case _: BufferedChannel[?] => List(1)
+          case _                     => Nil
+        var sent = List.empty[Either[Channel.Closed, Unit]]
+        for i <- 2 to 3 do c.sendSource(i).onComplete(Listener.acceptingListener((result, _) => sent ::= result))
+        c.close()
+        assertEquals(sent, Nil)
+        intercept[ChannelClosedException](c.send(4))
+        for i <- held ++ List(2, 3) do assertEquals(c.read(), Right(i))
+        assertEquals(sent, List(Right(()), Right(())))
+        assertEquals(c.read(), Left(Channel.Closed))
+  }
+
+  test("cancelling a closed channel fails the senders that still wait") {
+    val c = BufferedChannel[Int](1)
+    c.sendSource(1).poll()
+    var sent: Option[Either[Channel.Closed, Unit]] = None
+    c.sendSource(2).onComplete(Listener.acceptingListener((result, _) => sent = Some(result)))
+    c.close()
+    assertEquals(sent, None)
+    c.cancel()
+    assertEquals(sent, Some(Left(Channel.Closed)))
+    assertEquals(c.readSource.poll(), Some(Left(Channel.Closed)))
+  }
+
+  test("a sender that waits on a closed channel may still withdraw") {
+    val c = SyncChannel[Int]()
+    val source = c.sendSource(1)
+    val listener = Listener.acceptingListener[Either[Channel.Closed, Unit]]((_, _) => fail("it had withdrawn"))
+    source.onComplete(listener)
+    c.close()
+    source.dropListener(listener)
+    assertEquals(c.readSource.poll(), Some(Left(Channel.Closed)))
+  }
+
+  test("cancelling a channel drops what it holds, and fails the senders") {
+    Async.fromSync:
+      for close <- List(false, true) do
+        for c <- List(BufferedChannel[Int](2), UnboundedChannel[Int]()) do
+          c.send(1)
+          c.send(2)
+          if close then c.close()
+          c.cancel()
+          assertEquals(c.read(), Left(Channel.Closed))
+          intercept[ChannelClosedException](c.send(3))
+          c.cancel()
+          assertEquals(c.read(), Left(Channel.Closed))
+  }
+
+  test("cancelling a channel ends the readers that wait") {
+    for c <- getChannels do
+      var got: Option[Either[Channel.Closed, Int]] = None
+      c.readSource.onComplete(Listener.acceptingListener((result, _) => got = Some(result)))
+      c.cancel()
+      assertEquals(got, Some(Left(Channel.Closed)))
+  }
+
+  test("a sender that is told of a cancelled channel may use it at once") {
+    val c = SyncChannel[Int]()
+    var again = List.empty[Option[Either[Channel.Closed, Unit]]]
+    for i <- 1 to 2 do
+      c.sendSource(i).onComplete(Listener.acceptingListener((_, _) => again ::= c.sendSource(3).poll()))
+    c.cancel()
+    assertEquals(again, List.fill(2)(Some(Left(Channel.Closed))))
+  }
+
+  test("closing a channel ends the readers that wait") {
+    for c <- getChannels do
+      var got: Option[Either[Channel.Closed, Int]] = None
+      c.readSource.onComplete(Listener.acceptingListener((result, _) => got = Some(result)))
+      assertEquals(got, None)
+      c.close()
+      assertEquals(got, Some(Left(Channel.Closed)))
+  }
+
+  test("every send that succeeds is read, whenever the channel is closed") {
+    Async.fromSync:
+      for c <- List(SyncChannel[Int](), BufferedChannel[Int](4), UnboundedChannel[Int]()) do
+        val accepted = AtomicInteger(0)
+        val senders = (1 to 4).map: _ =>
+          Future:
+            try
+              for i <- 1 to 1000 do
+                c.send(i)
+                if accepted.incrementAndGet() == 500 then c.close()
+            catch case _: ChannelClosedException => ()
+        var read = 0
+        while c.read().isRight do read += 1
+        senders.awaitAll
+        assertEquals(read, accepted.get())
+  }
+
   test("send a lot of values via a channel and check their sum") {
     Async.fromSync:
       for (c <- getChannels) {
@@ -317,7 +426,8 @@ class ChannelBehavior extends munit.FunSuite {
 
       a.close()
       b.close()
-      assert(Async.race(a.readSource, b.readSource).awaitResult.isLeft)
+      val held1 = Async.race(a.readSource, b.readSource).awaitResult.isLeft
+      assert(held1)
   }
 
   test("ChannelMultiplexer multiplexes - all subscribers read the same stream") {
@@ -379,6 +489,21 @@ class ChannelBehavior extends munit.FunSuite {
       (senders ++ receivers)
         .map(v => Future(v()))
         .awaitAll
+  }
+
+  test("select over two channels does not deadlock with their senders completing it from either") {
+    // A select in a future, whose wait has a lock of its own, dropped its listener from its other sources while still
+    // holding that lock: a sender pairing with it on one channel then waited for the other channel, whose own sender
+    // held that channel while waiting for the listener's lock.
+    Async.fromSync:
+      val rounds = 2000
+      val a = SyncChannel[Int]()
+      val b = SyncChannel[Int]()
+      val senders = Seq(a, b).map(c => Future { for i <- 1 to rounds do c.send(i) })
+      val reader = Future {
+        for _ <- 1 to 2 * rounds do Async.select(a.readSource.handle(_ => ()), b.readSource.handle(_ => ()))
+      }
+      (reader +: senders).awaitAll
   }
 
   def getChannels = List(SyncChannel[Int](), BufferedChannel[Int](1024), UnboundedChannel[Int]())

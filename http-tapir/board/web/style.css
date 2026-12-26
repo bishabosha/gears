@@ -1,0 +1,70 @@
+:root {
+  color-scheme: light dark;
+  --ground: #f4f1ea; --ink: #23201b; --line: #d9d3c5; --panel: #fffdf8; --quiet: #7a7467;
+  --yellow: #fff3a3; --pink: #ffc9d6; --blue: #c3e3ff; --green: #cdeec0; --orange: #ffd9a8;
+  font: 15px/1.4 system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --ground: #1d1c1a; --ink: #ece7dc; --line: #3a3833; --panel: #262522; --quiet: #9a9486; }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { display: flex; flex-direction: column; background: var(--ground); color: var(--ink); }
+header {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 14px;
+  background: var(--panel); border-bottom: 1px solid var(--line);
+}
+h1 { font-size: 18px; margin: 0 6px 0 0; }
+h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--quiet); margin: 0 0 8px; }
+.grow { flex: 1; }
+.badge { font-size: 12px; padding: 2px 8px; border-radius: 10px; border: 1px solid var(--line); white-space: nowrap; }
+.badge.on { border-color: #4a9d5b; color: #4a9d5b; }
+.badge.off { border-color: #c2703d; color: #c2703d; }
+.via { font-size: 12px; color: var(--quiet); }
+select, input, button {
+  font: inherit; color: inherit; background: var(--ground); border: 1px solid var(--line); border-radius: 6px;
+  padding: 3px 8px;
+}
+button { cursor: pointer; }
+#people { display: flex; gap: 4px; }
+.person {
+  width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 600;
+  color: #23201b; border: 1px solid rgba(0, 0, 0, .15);
+}
+main { flex: 1; display: flex; min-height: 0; }
+#board {
+  flex: 1; position: relative; overflow: auto; user-select: none;
+  background-image: radial-gradient(var(--line) 1px, transparent 1px); background-size: 22px 22px;
+}
+aside { width: 270px; padding: 12px 14px; background: var(--panel); border-left: 1px solid var(--line); overflow: auto; }
+#log { list-style: none; margin: 0 0 14px; padding: 0; font-size: 13px; }
+#log li { padding: 3px 0; border-bottom: 1px dotted var(--line); }
+#log time { color: var(--quiet); font-size: 11px; margin-right: 6px; }
+.hint { font-size: 12px; color: var(--quiet); }
+.note {
+  position: absolute; width: 190px; min-height: 120px; padding: 10px 10px 30px; color: #23201b;
+  border-radius: 3px; box-shadow: 0 2px 6px rgba(0, 0, 0, .25); cursor: grab; user-select: none;
+  transition: box-shadow .15s, transform .15s;
+}
+.note.dragging { cursor: grabbing; box-shadow: 0 10px 22px rgba(0, 0, 0, .35); transform: rotate(-1.5deg); z-index: 5; }
+.note.theirs { outline: 2px dashed rgba(0, 0, 0, .4); z-index: 4; }
+.note.over { outline: 3px solid #4a9d5b; }
+.note.yellow { background: var(--yellow); } .note.pink { background: var(--pink); }
+.note.blue { background: var(--blue); } .note.green { background: var(--green); }
+.note.orange { background: var(--orange); }
+.note .text { white-space: pre-wrap; overflow-wrap: anywhere; min-height: 40px; outline: none; }
+.note .text[contenteditable="true"] { cursor: text; user-select: text; background: rgba(255, 255, 255, .5); }
+.note .foot {
+  position: absolute; left: 10px; right: 6px; bottom: 5px; display: flex; align-items: center; gap: 4px;
+  font-size: 11px; color: rgba(0, 0, 0, .55);
+}
+.note .author { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.note .tools { display: none; gap: 3px; align-items: center; }
+.signed .note:hover .tools { display: flex; }
+.note .tools button { padding: 0 5px; border: none; background: rgba(0, 0, 0, .08); color: #23201b; border-radius: 4px; }
+.dot { width: 12px; height: 12px; border-radius: 50%; border: 1px solid rgba(0, 0, 0, .3); padding: 0; cursor: pointer; }
+.pinned { display: block; margin-top: 6px; font-size: 12px; color: #23201b; overflow-wrap: anywhere; }
+#toast {
+  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); padding: 8px 14px; border-radius: 8px;
+  background: #23201b; color: #fff; font-size: 13px; box-shadow: 0 4px 14px rgba(0, 0, 0, .4);
+}

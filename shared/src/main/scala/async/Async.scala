@@ -45,41 +45,86 @@ trait Async private[async] (using val support: AsyncSupport, val scheduler: supp
   /** Returns an [[Async]] context of the same kind as this one, with a new cancellation group. */
   def withGroup(group: CompletionGroup): Async
 
+  /** Whether a wait of this context's ends when its group is cancelled: as one in a [[Future]] does, and one of a
+    * program's root does not, which waits until its source has something for it.
+    */
+  private[async] def cancelsWaits: Boolean = true
+
+  /** This context, but for its waits, which nothing ends but their sources: where a wait blocks its thread, that is not
+    * the thread being interrupted, which is left for the next wait that may be.
+    */
+  private[async] def uninterrupted: Async = this
+
 object Async extends AsyncImpl:
   /** The [[Async]] implementation based on blocking locks.
     *
     * @note
     *   Does not currently work on Scala.js, due to locks and condvars not being available.
     */
-  private[async] class LockingAsync(val group: CompletionGroup)(using
+  private[async] class LockingAsync(val group: CompletionGroup, interruptible: Boolean = true)(using
       support: AsyncSupport,
       scheduler: support.Scheduler
   ) extends Async(using support, scheduler):
-    private val lock = ReentrantLock()
-    private val condVar = lock.newCondition()
+    /** A wait of the thread's for one thing, which it takes nothing for once it has it, or is interrupted. */
+    private final class Waiting[T] extends Listener[T], Listener.ListenerLock, Listener.NumberedLock:
+      private val come = numberedLock.newCondition()
+      private var over = false // these are the lock's
+      private var had: Option[T] = None
+
+      val lock: Listener.ListenerLock | Null = this
+      val selfNumber: Long = number
+
+      def acquire(): Boolean =
+        numberedLock.lock()
+        if over then numberedLock.unlock()
+        !over
+
+      def release(): Unit = numberedLock.unlock()
+
+      def complete(data: T, source: Async.Source[T]): Unit =
+        had = Some(data)
+        over = true
+        come.signalAll()
+        numberedLock.unlock()
+
+      def result(): T =
+        numberedLock.lock()
+        try
+          while had.isEmpty do
+            if !interruptible then come.awaitUninterruptibly()
+            else
+              try come.await()
+              catch
+                case e: InterruptedException =>
+                  // What came as it was interrupted is not lost: the next wait is the one that is interrupted.
+                  if had.isEmpty then throw e
+                  Thread.currentThread().interrupt()
+          had.get
+        finally
+          over = true
+          numberedLock.unlock()
+    end Waiting
 
     /** Wait for completion of async source `src` and return the result */
     override def await[T](src: Async.Source[T]): T =
       src
         .poll()
         .getOrElse:
-          var result: Option[T] = None
-          src.onComplete:
-            Listener.acceptingListener: (t, _) =>
-              lock.lock()
-              try
-                result = Some(t)
-                condVar.signalAll()
-              finally lock.unlock()
-
-          lock.lock()
-          try
-            while result.isEmpty do condVar.await()
-            result.get
-          finally lock.unlock()
+          val waiting = Waiting[T]()
+          src.onComplete(waiting)
+          try waiting.result()
+          catch
+            case e: InterruptedException =>
+              src.dropListener(waiting)
+              throw e
 
     /** An Async of the same kind as this one, with a new cancellation group */
-    override def withGroup(group: CompletionGroup): Async = Async.LockingAsync(group)
+    override def withGroup(group: CompletionGroup): Async = Async.LockingAsync(group, interruptible)
+
+    override private[async] def cancelsWaits: Boolean = false
+
+    override private[async] def uninterrupted: Async =
+      if interruptible then Async.LockingAsync(group, interruptible = false) else this
 
   /** A way to introduce asynchronicity into a synchronous environment. */
   trait FromSync private[async] ():
@@ -131,7 +176,7 @@ object Async extends AsyncImpl:
       then async
       else async.withGroup(CompletionGroup.Unlinked)
     group.cancel()
-    group.waitCompletion()(using completionAsync)
+    group.waitCompletion()(using completionAsync.uninterrupted)
 
   /** Runs a body within another completion group. When the body returns, the group is cancelled and its completion
     * awaited with the `Unlinked` group.
@@ -152,6 +197,12 @@ object Async extends AsyncImpl:
     override def allocated(using allocAsync: Async): (Spawn, (Async) ?=> Unit) =
       val group = CompletionGroup() // not linked to allocAsync's group because it would not unlink itself
       (allocAsync.withGroup(group), closeAsync ?=> cancelAndWaitGroup(group)(using closeAsync))
+
+  /** `spawning` in a streams' scope: what it spawns is cancelled and waited for when the scope ends. */
+  def streamSpawning(using streams.Scope, Async): Spawn =
+    // Not linked to the caller's group because it would not unlink itself.
+    val group = streams.Scope.bracket(CompletionGroup())(cancelAndWaitGroup(_))
+    summon[Async].withGroup(group)
 
   /** An asynchronous data source. Sources can be persistent or ephemeral. A persistent source will always pass same
     * data to calls of [[Source!.poll]] and [[Source!.onComplete]]. An ephemeral source can pass new data in every call.
@@ -193,7 +244,8 @@ object Async extends AsyncImpl:
       * from `onComplete` queues.
       *
       * This permits original, (i.e. non-derived) sources like futures or channels to drop the listener from their
-      * waiting sets.
+      * waiting sets. Removal is best effort: a source may leave the listener queued, so the listener must reject
+      * completion even if it is not removed.
       */
     def dropListener(k: Listener[T]): Unit
 
@@ -227,6 +279,8 @@ object Async extends AsyncImpl:
 
   /** An original source has a standard definition of [[Source.onComplete onComplete]] in terms of [[Source.poll poll]]
     * and [[OriginalSource.addListener addListener]].
+    *
+    * OriginalSource uses a monitor underneath, and may hold onto the monitor while the listener's callback is run.
     *
     * Implementations should be the resource owner to handle listener queue and completion using an object monitor on
     * the instance.
@@ -369,13 +423,16 @@ object Async extends AsyncImpl:
                 def release() =
                   numberedLock.unlock()
 
-          var found = false
+          // Read by whichever source comes in, on its own thread.
+          @volatile var found = false
 
           def complete(item: U, src: Async.Source[U]) =
             found = true
             if lockIsOurs then lock.release()
-            sources.foreach(s => if s != src then s.dropListener(self))
+            // Complete first so that k releases its listener lock before cleanup.
+            // Otherwise cleanup can wait for a source whose thread is waiting for k.
             k.complete(map(item, src), selfSrc)
+            sources.foreach(s => if s != src then s.dropListener(self))
         } // end listener
 
         sources.foreach(_.onComplete(listener))
