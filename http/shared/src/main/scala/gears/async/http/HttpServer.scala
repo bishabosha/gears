@@ -2,6 +2,7 @@ package gears.async.http
 
 import gears.async.Async
 import gears.async.CancelSignal
+import gears.async.CancelSource
 import gears.async.Future
 import gears.async.io.Interface
 import gears.async.io.Io
@@ -231,7 +232,7 @@ object HttpServer:
       handler: HttpHandlerOf[C]^{C},
       tls: (TlsServer | Null)^ = null,
       settings: Settings = Settings(),
-      shutdown: CancelSignal = CancelSignal()
+      shutdown: CancelSignal = CancelSignal.never
   )(using io: Io[Interface], async: Async^): Unit =
     val sessions = ConcurrentHashMap[Session, Session]()
     listener
@@ -294,7 +295,7 @@ object HttpServer:
       handler: HttpHandlerOf[C]^{C},
       settings: Settings = Settings()
   )(using Async^): Unit =
-    serveSession(connection, secure, handler, settings, CancelSignal(), null)
+    serveSession(connection, secure, handler, settings, CancelSignal.never, null)
 
   // How long a client has to take the end of a connection whose serving was cut short.
   private val Leaving = 2.seconds
@@ -421,11 +422,11 @@ object HttpServer:
     val serial = settings.pipelining == 1
     val most = if serial then 2 else settings.pipelining
     // Cancelled when no more requests are to be read: the server is stopping, or an answer ended the connection.
-    val stop = CancelSignal()
+    val stop = CancelSource()
     // Cancelled when the client has ended the connection with requests still being answered: they are given up.
-    val gone = CancelSignal()
+    val gone = CancelSource()
     // Cancelled when no more requests are read and none is being answered: the client's going is looked for no more.
-    val quiet = CancelSignal()
+    val quiet = CancelSource()
     val failure = AtomicReference[Throwable | Null](null)
 
     def refuse(unread: HttpException)(using Async^): Unit =
@@ -446,7 +447,7 @@ object HttpServer:
         }
         var refused = false
         val head: RequestHead | Null =
-          try stop.interrupts(http.readRequestHead()).getOrElse(null)
+          try stop.signal.interrupts(http.readRequestHead()).getOrElse(null)
           catch
             case unread: HttpException =>
               // What could not be read is answered, after what came before it, and nothing more is read.
@@ -470,7 +471,7 @@ object HttpServer:
         if !taken || head == null || turn == null then
           reading = false
           // The client ended the connection: what is being answered is given up, where the server is told to.
-          if head == null && !refused && !stop.isCancelled && http.connectionEnded && settings.stopWhenGone then
+          if head == null && !refused && !stop.signal.isCancelled && http.connectionEnded && settings.stopWhenGone then
             if pipeline.synchronized(pipeline.flying) > 0 then gone.cancel()
         else
           // Answered alone: what may write before its answer, or take the connection for another protocol.
@@ -495,9 +496,9 @@ object HttpServer:
           pipeline.flying == 0
         }
       then quiet.cancel()
-      if settings.stopWhenGone && !gone.isCancelled && !http.connectionEnded then
+      if settings.stopWhenGone && !gone.signal.isCancelled && !http.connectionEnded then
         val body = newest
-        val left = quiet.interrupts:
+        val left = quiet.signal.interrupts:
           if body != null then Async.either(body.read.asFuture, body.done.asFuture).awaitResult: Unit
           try http.gone()
           catch case _: IOException => true
@@ -509,7 +510,7 @@ object HttpServer:
       .parEvalSink(most): turn =>
         var keep = false
         try
-          keep = gone
+          keep = gone.signal
             .interrupts(answer(http, turn.head, secure, handler, settings, shutdown, connection, info, turn))
             .getOrElse(false)
         catch
@@ -536,7 +537,7 @@ object HttpServer:
       .foreachDrop
     val failed = failure.get()
     if failed != null then throw failed
-    if gone.isCancelled then connection.abandon() else connection.endOfOutput()
+    if gone.signal.isCancelled then connection.abandon() else connection.endOfOutput()
 
   /** Answers the request of `head`, which was just read: whether the connection is kept for another. With `turn`, it is
     * one of those of its connection that are answered at once, and is written when the one before it has been.

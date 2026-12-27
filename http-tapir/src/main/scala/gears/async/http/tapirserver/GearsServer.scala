@@ -3,6 +3,7 @@ package gears.async.http.tapirserver
 import gears.async.Async
 import gears.async.AsyncOperations
 import gears.async.CancelSignal
+import gears.async.CancelSource
 import gears.async.Future
 import gears.async.SyncChannel
 import gears.async.http.ContentEncoding
@@ -138,8 +139,9 @@ final case class GearsServer private (
       io: Io[IpStreams & Resolving & RegularFiles & BlockingOps],
       support: StreamApp.IoSupport
   )(using Scope, Async.Spawn): GearsServer.Binding =
-    val shutdown = CancelSignal()
-    val plain = GearsServer.handler(endpoints.toList, interceptors, shutdown, compressSockets = compression.isDefined)
+    val shutdown = CancelSource()
+    val plain =
+      GearsServer.handler(endpoints.toList, interceptors, shutdown.signal, compressSockets = compression.isDefined)
     val handler = compression.fold(plain)(minimum => ContentEncoding.handler(plain, minimum))
     // What it listens with is its own, and is closed when it stops serving, however it does: so it is made where it
     // serves, which says here where it listens, or that it could not.
@@ -155,7 +157,7 @@ final case class GearsServer private (
             (listener, secure)
           }
           bound.complete(opened.map(_(0).address.asInstanceOf[IpSocketAddress]))
-          for (listener, secure) <- opened do HttpServer.serve(listener, handler, secure, settings, shutdown)
+          for (listener, secure) <- opened do HttpServer.serve(listener, handler, secure, settings, shutdown.signal)
         }
       }
     } { serving =>
@@ -212,7 +214,7 @@ object GearsServer:
   /** A server that has started: where it listens, and the stopping of it. */
   final class Binding private[tapirserver] (
       val address: IpSocketAddress,
-      shutdown: CancelSignal,
+      shutdown: CancelSource,
       serving: Future[Unit]
   ):
     /** The port it listens on, which is the system's pick where none was said. */
@@ -317,7 +319,7 @@ object GearsServer:
   def handler(
       endpoints: List[ServerEndpoint[GearsStreams & WebSockets, Direct]],
       interceptors: List[Interceptor[Direct]] = interceptors,
-      shutdown: CancelSignal = CancelSignal(),
+      shutdown: CancelSignal = CancelSignal.never,
       compressSockets: Boolean = false
   )(using AsyncOperations, Io[RegularFiles & BlockingOps], StreamApp.IoSupport): HttpHandler =
     // What tapir says blocks, as its own reading of files does, is run as the backend runs what blocks.

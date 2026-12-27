@@ -7,22 +7,34 @@ import language.experimental.captureChecking
 
 /** Cancels chosen pieces of work, wherever they run, while what is around them goes on.
   *
-  * Cancelling a [[CompletionGroup]] cancels all that runs in it. A `CancelSignal` cancels only the bodies given to
-  * `interrupts`, which may be in any number of groups, and whoever called `interrupts` is told of it with `None` and
-  * not with a `CancellationException`. So a server can be told to accept no more, and still serve the requests it has:
+  * Cancelling a [[CompletionGroup]] cancels all that runs in it. A source cancels only the bodies that its `signal` is
+  * asked to run (`CancelSignal.interrupts`), which may be in any number of groups. So a server can be told to accept no
+  * more, and still serve the requests it has:
   * {{{
-  * val stop = CancelSignal()
+  * val stop = CancelSource()
   * Future { admin.stopAsked(); stop.cancel() }
-  * while stop.interrupts(accept()).map(serve).isDefined do ()
+  * while stop.signal.interrupts(accept()).map(serve).isDefined do ()
   * }}}
-  * It is cancelled once and for all, from any thread; cancelling it again does nothing.
+  * Whoever has the source can cancel, and whoever has only its signal cannot: keep the one, and pass on the other.
   */
-final class CancelSignal:
-  // Its members are the groups of the bodies being run, and whoever is in `join`.
+final class CancelSource:
   private val group = CompletionGroup()
 
-  /** Cancels what `interrupts` is running, and whatever it is given from now on. */
+  /** What is given to those who are to be told, or whose work is to stop. */
+  val signal: CancelSignal = new CancelSignal(group)
+
+  /** Cancels what the signal is running, and whatever it is given from now on. It is done once and for all, from any
+    * thread, and doing it again does nothing. It does not wait for what it cancels to have unwound.
+    */
   def cancel(): Unit = group.cancel()
+
+/** Whether a `CancelSource` was cancelled, and work that stops when it is.
+  *
+  * What is stopped has unwound before `interrupts` returns, and its caller is told with `None`, and not with a
+  * `CancellationException`.
+  */
+final class CancelSignal private[async] (group: CompletionGroup):
+  // The members of `group` are the groups of the bodies being run, and whoever is in `join`.
 
   /** Whether it has been cancelled. */
   def isCancelled: Boolean = group.isCancelled
@@ -57,3 +69,7 @@ final class CancelSignal:
           // Its cancellation by this, and not by whoever cancelled the caller.
           case _: CancellationException if running.isCancelled && !async.group.isCancelled => None
         finally group.drop(running)
+
+object CancelSignal:
+  /** A signal that is never cancelled. */
+  val never: CancelSignal = new CancelSignal(CompletionGroup.Unlinked) // which keeps no members

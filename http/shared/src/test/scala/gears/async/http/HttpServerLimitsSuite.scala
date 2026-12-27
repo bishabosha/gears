@@ -1,7 +1,7 @@
 package gears.async.http
 
 import gears.async.Async
-import gears.async.CancelSignal
+import gears.async.CancelSource
 import gears.async.Future
 import gears.async.io.Io
 import gears.async.io.IpAddress
@@ -148,7 +148,7 @@ class HttpServerLimitsSuite extends IoSuite:
     Io.run(using backend):
       Scope {
         val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
-        val shutdown = CancelSignal()
+        val shutdown = CancelSource()
         val asked = Future.Promise[Unit]()
         val answer = Future.Promise[Unit]()
         val handler: HttpHandler = HttpHandler: request =>
@@ -156,7 +156,7 @@ class HttpServerLimitsSuite extends IoSuite:
             asked.complete(Success(()))
             answer.asFuture.await
           HttpResponse(200, Nil, HttpBody.text(s"answered ${request.target}"))
-        val serving = Future(HttpServer.serve(listener, handler, shutdown = shutdown))
+        val serving = Future(HttpServer.serve(listener, handler, shutdown = shutdown.signal))
         val address = listener.address.asInstanceOf[IpSocketAddress]
         Scope {
           // One connection that waits between requests, and one whose request is being answered.
@@ -336,14 +336,14 @@ class HttpServerLimitsSuite extends IoSuite:
     Io.run(using backend):
       Scope {
         val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
-        val shutdown = CancelSignal()
+        val shutdown = CancelSource()
         val asked = Future.Promise[Unit]()
         val handler: HttpHandler = HttpHandler: request =>
           asked.complete(Success(()))
           Future.Promise[Unit]().asFuture.await
           HttpResponse(200)
         val settings = HttpServer.Settings(grace = 300.millis)
-        val serving = Future(HttpServer.serve(listener, handler, settings = settings, shutdown = shutdown))
+        val serving = Future(HttpServer.serve(listener, handler, settings = settings, shutdown = shutdown.signal))
         Scope {
           val connection = tcp.connect(listener.address.asInstanceOf[IpSocketAddress])
           new Http1(connection).writeRequestHead(RequestHead("GET", "/", Seq(Header("Host", "localhost"))))

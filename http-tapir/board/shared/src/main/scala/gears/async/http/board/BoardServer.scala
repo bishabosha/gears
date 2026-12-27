@@ -1,7 +1,7 @@
 package gears.async.http.board
 
 import gears.async.Async
-import gears.async.CancelSignal
+import gears.async.CancelSource
 import gears.async.http.ConnectionInfo
 import gears.async.http.HttpServer
 import gears.async.http.ServerSentEvent
@@ -187,11 +187,11 @@ final class BoardServer(platform: String, scope: Scope)(using
     Api.events.gearsSecurityLogic(said => Right(known(said).map(_(0)))).gearsLogicSuccess { who => _ =>
       Stream.scoped:
         val watching = board.watch(who)
-        val ended = CancelSignal()
+        val ended = CancelSource()
         val told = watching.events.map { event =>
           ServerSentEvents.encoded(ServerSentEvent(write(event), Some(event.kind), Some(event.seq.toString)))
         } ++ Stream.evalSink(ended.cancel())
-        Stream.merge(told, Stream.ticks(Beat).map(_ => StillThere).until(ended))
+        Stream.merge(told, Stream.ticks(Beat).map(_ => StillThere).until(ended.signal))
     }
 
   /** The board's events to a watcher, and what the watcher is doing to the others: until either end closes the socket,

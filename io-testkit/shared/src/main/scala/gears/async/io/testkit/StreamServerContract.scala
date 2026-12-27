@@ -3,6 +3,7 @@ package testkit
 
 import gears.async.Async
 import gears.async.CancelSignal
+import gears.async.CancelSource
 import gears.async.Future
 import gears.async.streams.Chunk
 import gears.async.streams.Scope
@@ -701,8 +702,8 @@ trait StreamServerContract extends ContractSuite {
 
   test("a server asked to stop accepts no more, serves those it has to their end, and then ends") {
     running { io ?=>
-      val shutdown = CancelSignal()
-      stopping(io, shutdown, grace = 20.seconds)(echo) { (address, server) =>
+      val shutdown = CancelSource()
+      stopping(io, shutdown.signal, grace = 20.seconds)(echo) { (address, server) =>
         val clients = List.fill(2)(connect(io, address))
         for client <- clients do {
           writeAll(io, client, frames("before"))
@@ -739,8 +740,8 @@ trait StreamServerContract extends ContractSuite {
 
   test("a server asked to stop, whose clients do not end in the time it gives them, stops them there") {
     running { io ?=>
-      val shutdown = CancelSignal()
-      stopping(io, shutdown, grace = 300.millis)(echo) { (address, server) =>
+      val shutdown = CancelSource()
+      stopping(io, shutdown.signal, grace = 300.millis)(echo) { (address, server) =>
         val client = connect(io, address)
         writeAll(io, client, frames("staying"))
         assertEquals(readFrame(io, client), "staying")
@@ -762,21 +763,21 @@ trait StreamServerContract extends ContractSuite {
 
   test("a wait is given up when a stop is asked for, and what was not waiting is not") {
     running { io ?=>
-      val shutdown = CancelSignal()
-      val done = shutdown.interrupts(1 + 1)
+      val shutdown = CancelSource()
+      val done = shutdown.signal.interrupts(1 + 1)
       assertEquals(done, Some(2))
-      val failed = scala.util.Try(shutdown.interrupts[Int](throw new IllegalStateException("its own")))
+      val failed = scala.util.Try(shutdown.signal.interrupts[Int](throw new IllegalStateException("its own")))
       assert(failed.failed.toOption.exists(_.isInstanceOf[IllegalStateException]), s"$failed")
       val released = AtomicInteger(0)
       val waiting = Future {
-        shutdown.interrupts {
+        shutdown.signal.interrupts {
           try Future.Promise[Unit]().asFuture.await
           finally released.incrementAndGet()
         }
       }
-      val counting = Future(Stream.ticks(10.millis)(using io).until(shutdown).runToList.size)
+      val counting = Future(Stream.ticks(10.millis)(using io).until(shutdown.signal).runToList.size)
       io.sleep(100)
-      assert(waiting.poll().isEmpty && !shutdown.isCancelled)
+      assert(waiting.poll().isEmpty && !shutdown.signal.isCancelled)
       shutdown.cancel()
       shutdown.cancel() // as often as it likes
       val gaveUp = waiting.await
@@ -784,11 +785,11 @@ trait StreamServerContract extends ContractSuite {
       val counted = counting.await
       assert(counted >= 2, s"$counted ticks before the stop")
       // And once it is asked for nothing is begun.
-      val after = shutdown.interrupts(released.incrementAndGet())
+      val after = shutdown.signal.interrupts(released.incrementAndGet())
       assertEquals((after, released.get()), (None, 1))
-      val none = Stream(1, 2, 3).until(shutdown).runToList
+      val none = Stream(1, 2, 3).until(shutdown.signal).runToList
       assertEquals(none, Nil)
-      shutdown.join()
+      shutdown.signal.join()
     }
   }
 

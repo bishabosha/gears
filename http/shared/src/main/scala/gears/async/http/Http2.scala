@@ -1,7 +1,7 @@
 package gears.async.http
 
 import gears.async.Async
-import gears.async.CancelSignal
+import gears.async.CancelSource
 import gears.async.Cancellable
 import gears.async.CompletionGroup
 import gears.async.Future
@@ -116,7 +116,7 @@ private[http] final class Http2(
     var ended = false // the peer has sent all it will
     var sent = false // and so has this end
     var ahead: Seq[Header] | Null = null // its writer's: its head, held to be written with the first of its data
-    var givenUp: CancelSignal | Null =
+    var givenUp: CancelSource | Null =
       null // a server's: cancelled when the peer gives the stream up, which stops what answers it
     var reset: IOException | Null = null
     var window = Window // how much more the peer may send
@@ -487,7 +487,7 @@ private[http] final class Http2(
       val headers = decoder.decode(block.toArray)
       val last = (flags & EndStream) != 0
       // Malformed headers end their stream and not the connection: they were decoded, so what follows still is.
-      var givenUp: CancelSignal | Null = null
+      var givenUp: CancelSource | Null = null
       val refused = synchronized {
         val flow = streams.get(stream)
         if flow != null then
@@ -1259,7 +1259,7 @@ private[http] final class Http2(
     opened
       .parEvalSink(Streams): serving =>
         // Given up already, or since: what answers it is stopped, as it is when that comes later.
-        val stop = CancelSignal()
+        val stop = CancelSource()
         if synchronized {
             serving.givenUp = stop
             serving.reset != null
@@ -1268,7 +1268,7 @@ private[http] final class Http2(
         // What the client is told if the stream is let go before its response has ended: that it was cut, where
         // the response failed, which is how it knows that what it has is not all of it.
         var code = NoError
-        try if stop.interrupts(respond(serving, secure, info, handler, maxBody)).isEmpty then code = Cancel
+        try if stop.signal.interrupts(respond(serving, secure, info, handler, maxBody)).isEmpty then code = Cancel
         catch
           case e: CancellationException =>
             code = Cancel

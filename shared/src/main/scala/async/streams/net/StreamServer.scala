@@ -2,6 +2,7 @@ package gears.async.streams.net
 
 import gears.async.Async
 import gears.async.CancelSignal
+import gears.async.CancelSource
 import gears.async.Semaphore
 import gears.async.io.ClosedChannelException
 import gears.async.io.Io
@@ -164,7 +165,7 @@ object StreamServer:
         i += 1
 
     // Cancelled once it is to listen no more: whoever has the turn then waits for no client.
-    val unlistened = CancelSignal()
+    val unlistened = CancelSource()
     // Whether it still listens, and where it did when it stopped: both the turn's.
     var listening = true
     var listened: IpSocketAddress | UnixAddress | Null = null
@@ -172,13 +173,13 @@ object StreamServer:
     def next()(using Async^): io.ops.Connection =
       val mine = turn.acquire()
       try
-        if unlistened.isCancelled || ended.get() then listensNoMore()
+        if unlistened.signal.isCancelled || ended.get() then listensNoMore()
         var conn = waiting.poll()
         var failures = 0 // accepts that have failed since one last succeeded
         while conn == null do
           try
             // Where it is stopped as the op had accepted all the same, those wait here, to be closed with the server.
-            if unlistened.interrupts(io.perform(acceptAll)).isEmpty then
+            if unlistened.signal.interrupts(io.perform(acceptAll)).isEmpty then
               try keep(accepted.clear(), from = 0)
               catch case _: IllegalStateException => ()
               listensNoMore()
@@ -197,7 +198,7 @@ object StreamServer:
               failures += 1
               if failures > AcceptRetries then throw e
               val pause = math.min(AcceptPauseMillis << (failures - 1), MaxAcceptPauseMillis)
-              if unlistened.interrupts(io.sleep(pause)).isEmpty then listensNoMore()
+              if unlistened.signal.interrupts(io.sleep(pause)).isEmpty then listensNoMore()
             // Cancelled, or failed otherwise: if the op had accepted all the same, those are kept for the next turn.
             case e: Throwable =>
               try keep(accepted.clear(), from = 0)
