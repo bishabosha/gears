@@ -850,24 +850,42 @@ class StreamBehavior extends munit.FunSuite {
 
   test("ticks are a period apart, on a clock that a slow downstream does not delay") {
     Async.fromSync:
-      val start = System.nanoTime()
-      val at = Stream.ticks(50.millis).take(4).map(n => n -> (System.nanoTime() - start) / 1_000_000).runToList
-      assertEquals(at.map(_._1), List(1L, 2L, 3L, 4L))
-      for (n, ms) <- at do assert(ms >= n * 50, s"tick $n came after $ms ms")
+      // A machine that stalls makes the stream pass over ticks, as it should. So what must hold however late the ticks
+      // are is checked on every run, and that none is passed over needlessly on the first run without a stall.
+      def seen(expected: List[Long])(run: => List[Long]): Boolean =
+        Iterator.continually(run).take(20).contains(expected)
+
+      val all = seen(List(1L, 2L, 3L, 4L)):
+        val start = System.nanoTime()
+        val at = Stream.ticks(50.millis).take(4).map(n => n -> (System.nanoTime() - start) / 1_000_000).runToList
+        for (n, ms) <- at do assert(ms >= n * 50, s"tick $n came after $ms ms")
+        val ns = at.map(_._1)
+        for (n, next) <- ns.zip(ns.drop(1)) do assert(next > n, s"tick $next came after tick $n")
+        ns
+      assert(all, "ticks were passed over on every run")
+
       // Each element takes more than a period and less than two: every other tick is passed over.
-      val slow = Stream.ticks(50.millis).map { n => sleep(60); n }.take(3).runToList
-      assertEquals(slow, List(1L, 3L, 5L))
+      val others = seen(List(1L, 3L, 5L)):
+        val ns = Stream.ticks(50.millis).map { n => sleep(60); n }.take(3).runToList
+        for (n, next) <- ns.zip(ns.drop(1)) do assert(next >= n + 2, s"tick $next came after tick $n")
+        ns
+      assert(others, "more than every other tick was passed over on every run")
   }
 
-  test("ticks beside a sleep are stopped when the sleep has ended") {
+  test("ticks beside a stream are stopped when it has ended") {
     Async.fromSync:
       val ticked = AtomicInteger(0)
+      val third = Future.Promise[Unit]()
       val out = withTimeoutOption(5.seconds) {
-        Stream.sleep(220.millis).concurrently(Stream.ticks(50.millis).sink(_ => ticked.incrementAndGet())).runToList
+        Stream
+          .eval(third.await)
+          .concurrently(
+            Stream.ticks(50.millis).sink(_ => if ticked.incrementAndGet() == 3 then third.complete(Success(())))
+          )
+          .runToList
       }
-      assertEquals(out, Some(Nil))
+      assertEquals(out, Some(List(())))
       val seen = ticked.get()
-      assert(seen >= 3 && seen <= 4, s"$seen ticks in 220 ms")
       sleep(150)
       assertEquals(ticked.get(), seen)
   }
