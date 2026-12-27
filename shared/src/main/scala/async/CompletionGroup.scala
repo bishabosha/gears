@@ -9,7 +9,7 @@ import Future.Promise
   */
 class CompletionGroup extends Cancellable.Tracking:
   private val members: mutable.Set[Cancellable] = mutable.Set()
-  private var canceled: Boolean = false
+  @volatile private var canceled: Boolean = false // written with the monitor held, and read by any thread
   private var cancelWait: Option[Promise[Unit]] = None
 
   /** Cancel all members */
