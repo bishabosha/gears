@@ -5,8 +5,7 @@ import gears.async.Future
 import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.tcp
@@ -16,8 +15,8 @@ import gears.async.streams.net.tcp
   */
 class HttpTrailersSuite extends IoSuite:
 
-  private def parts(count: Int): Stream[Chunk[Byte]] =
-    Stream((1 to count)*).map(n => ByteChunk.wrap(s"part $n\n".getBytes("UTF-8")))
+  private def parts(count: Int): Stream[Bytes] =
+    Stream((1 to count)*).map(n => Bytes.wrap(s"part $n\n".getBytes("UTF-8")))
 
   private val handler: HttpHandler = ContentEncoding.handler(
     HttpHandler: request =>

@@ -3,7 +3,7 @@ package gears.async.tls
 import gears.async.Async
 import gears.async.Future
 import gears.async.io.Io
-import gears.async.streams.ByteChunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 
 import java.io.ByteArrayInputStream
@@ -64,7 +64,7 @@ class JvmContextSuite extends OverBackend with TlsTestSupport:
           }
           Scope {
             val connection = client.secure(near, "localhost")
-            connection.write(ByteChunk.wrap("hello".getBytes("UTF-8")))
+            connection.write(Bytes.wrap("hello".getBytes("UTF-8")))
             val answer = new String(connection.readOrNull().nn.toArray, "UTF-8")
             assertEquals(answer, "hello")
             assertEquals(connection.protocol, Some("h2"))

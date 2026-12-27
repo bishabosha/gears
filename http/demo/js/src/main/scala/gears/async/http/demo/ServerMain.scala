@@ -6,7 +6,7 @@ import gears.async.io.node.NodeBackend
 import gears.async.io.testkit.BufferArena
 import gears.async.io.testkit.StandardInput
 import gears.async.io.testkit.StandardOutput
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -23,7 +23,7 @@ object ServerMain:
   private def support: StreamApp.IoSupport = new StreamApp.IoSupport:
     object console extends Console:
       def printLine(msg: String)(using Async): Unit = StandardOutput.printLine(msg)
-      def input: Stream[Chunk[Byte]] = Stream.empty
+      def input: Stream[Bytes] = Stream.empty
       def charset: Charset = StandardInput.charset
     def buffers()(using Scope, Async): Int => ByteBuffer =
       BufferArena.open().allocate

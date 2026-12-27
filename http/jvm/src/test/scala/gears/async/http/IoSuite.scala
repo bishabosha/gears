@@ -25,7 +25,7 @@ abstract class IoSuite extends munit.FunSuite with TlsTestSupport:
   protected def filing(using Io[backend.Interface]): StreamApp.IoSupport = new StreamApp.IoSupport:
     object console extends Console:
       def printLine(msg: String)(using Async): Unit = ()
-      def input: gears.async.streams.Stream[gears.async.streams.Chunk[Byte]] = gears.async.streams.Stream.empty
+      def input: gears.async.streams.Stream[gears.async.streams.Bytes] = gears.async.streams.Stream.empty
       def charset: java.nio.charset.Charset = java.nio.charset.StandardCharsets.UTF_8
     def buffers()(using Scope, Async): Int => ByteBuffer =
       BufferArena.open().allocate

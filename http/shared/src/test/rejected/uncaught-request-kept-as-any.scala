@@ -6,8 +6,8 @@
 import language.experimental.captureChecking
 
 import gears.async.*
-import gears.async.streams.Chunk
 import gears.async.http.*
+import gears.async.streams.Bytes
 
 var kept: Any = null
 
@@ -16,6 +16,6 @@ def handler: HttpHandler =
     kept = incoming
     HttpResponse(200)
 
-def later()(using Async): Chunk[Byte] | Null = kept match
+def later()(using Async): Bytes | Null = kept match
   case request: Incoming => request.body.readOrNull()
   case _                 => null

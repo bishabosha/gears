@@ -6,7 +6,7 @@ import gears.async.Future
 import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
-import gears.async.streams.ByteChunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.tcp
@@ -27,7 +27,7 @@ class HttpClientPoolSuite extends IoSuite:
       case "/echo"   => HttpResponse(200, Nil, HttpBody.Bytes(Http1.all(request.body)))
       case "/stream" => HttpResponse(200, Nil, HttpBody.Streamed(request.body.reads))
       case "/ticks"  =>
-        val line = ByteChunk.wrap("tick\n".getBytes("UTF-8"))
+        val line = Bytes.wrap("tick\n".getBytes("UTF-8"))
         HttpResponse(200, Nil, HttpBody.Streamed(Stream.ticks(5.millis).map(_ => line)))
       case "/slow" =>
         summon[AsyncOperations].sleep(1000)
@@ -57,7 +57,7 @@ class HttpClientPoolSuite extends IoSuite:
           assertEquals(hello, "hello")
         val echoed = text(request("/echo", HttpBody.text("a body")))
         assertEquals(echoed, "a body")
-        val streamed = text(request("/stream", HttpBody.Streamed(Stream(ByteChunk.wrap("in pieces".getBytes)))))
+        val streamed = text(request("/stream", HttpBody.Streamed(Stream(Bytes.wrap("in pieces".getBytes)))))
         assertEquals(streamed, "in pieces")
         val missing = Scope(client.send(request("/nowhere")).status)
         assertEquals(missing, 404)

@@ -6,10 +6,9 @@ import gears.async.io.IpSocketAddress
 import gears.async.io.StreamSockets
 import gears.async.io.UnixAddress
 import gears.async.streams.Buffers
-import gears.async.streams.ByteChunk
 import gears.async.streams.ByteSink
 import gears.async.streams.ByteSource
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.Turns
@@ -121,8 +120,8 @@ object Connection:
     val reader = ByteSource.reading(sock, forReads, endsOnce = true)
     val writer = ByteSink.writing(sock, forWrites)
     new Connection {
-      def readOrNull()(using Async^): Chunk[Byte] | Null = reader.readOrNull()
-      def write(bytes: Chunk[Byte])(using Async^): Unit =
+      def readOrNull()(using Async^): Bytes | Null = reader.readOrNull()
+      def write(bytes: Bytes)(using Async^): Unit =
         try writer.write(bytes)
         catch
           case e: java.util.concurrent.TimeoutException =>

@@ -9,17 +9,17 @@ import language.experimental.captureChecking
   * {{{
   * val reader = ByteReader(connection)
   * if reader.need(4) then
-  *   val length = Binary.decodeInt(reader.take(4))
+  *   val length = reader.take(4).intAt(0)
   *   if reader.need(length) then handle(reader.take(length))
   * }}}
-  * Nothing is copied: what it holds is the chunks that were read, joined, and what is taken is cut from them. It is one
+  * Nothing is copied: what it holds is the bytes that were read, joined, and what is taken is cut from them. It is one
   * reader's at a time.
   *
   * It is a source itself, of what it holds and then of what `source` gives: whoever reads it takes over where the
   * counts and the lines left off.
   */
-final class ByteReader(source: ByteSource^, already: Chunk[Byte] = Chunk.empty) extends ByteSource:
-  private var held: Chunk[Byte] = already
+final class ByteReader(source: ByteSource^, already: Bytes = Bytes.empty) extends ByteSource:
+  private var held: Bytes = already
   private var total = already.size.toLong
   private var ended = false
 
@@ -55,7 +55,7 @@ final class ByteReader(source: ByteSource^, already: Chunk[Byte] = Chunk.empty) 
   def indexOf(byte: Byte, from: Int = 0): Int = held.indexOf(byte, from)
 
   /** The first `count` bytes of what is held, which are held no more: all of it, if that is less. */
-  def take(count: Int): Chunk[Byte] =
+  def take(count: Int): Bytes =
     val (taken, rest) = held.splitAt(count)
     held = rest
     taken
@@ -66,13 +66,13 @@ final class ByteReader(source: ByteSource^, already: Chunk[Byte] = Chunk.empty) 
   /** Up to `most` bytes of what is next: of what is held, where something is, and else of one more read. `null` at the
     * end.
     */
-  def readOrNull(most: Long)(using Async^): Chunk[Byte] | Null =
+  def readOrNull(most: Long)(using Async^): Bytes | Null =
     // A read that gave no bytes is not the end, and is nothing to give.
     while held.isEmpty do if !fill() then return null
     if most >= held.size then
       val all = held
-      held = Chunk.empty
+      held = Bytes.empty
       all
     else take(most.toInt)
 
-  def readOrNull()(using Async^): Chunk[Byte] | Null = readOrNull(Long.MaxValue)
+  def readOrNull()(using Async^): Bytes | Null = readOrNull(Long.MaxValue)

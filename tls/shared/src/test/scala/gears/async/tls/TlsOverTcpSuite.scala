@@ -9,8 +9,7 @@ import gears.async.io.IpSocketAddress
 import gears.async.io.IpStreams
 import gears.async.io.Resolving
 import gears.async.io.testkit.BufferArena
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -72,8 +71,8 @@ abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams & 
 
     def ended()(using Async): Boolean = kept.isEmpty && !more()
 
-  private def latin1(text: String): Chunk[Byte] =
-    ByteChunk.wrap(text.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1))
+  private def latin1(text: String): Bytes =
+    Bytes.wrap(text.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1))
 
   test("a server secures the connections it accepts, and echoes what its clients send, by name and by address") {
     Io.run(using backend):
@@ -108,7 +107,7 @@ abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams & 
                 assertEquals(secure.protocol, Some("echo"))
                 // The echo comes back as it is sent: read beside the write, or both ends would wait on full buffers.
                 val echoed = Future(all(secure))
-                secure.write(ByteChunk.wrap(message))
+                secure.write(Bytes.wrap(message))
                 secure.endOfOutput()
                 val answer = echoed.await
                 assert(java.util.Arrays.equals(answer, message), name)
@@ -201,7 +200,7 @@ abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams & 
                 val length = reading.line().nn.stripPrefix("Content-Length: ").toInt
                 assertEquals(reading.line(), "")
                 connection.write(latin1(s"HTTP/1.1 200 OK\r\nContent-Length: $length\r\nX-Asked: $line\r\n\r\n"))
-                connection.write(ByteChunk.wrap(reading.bytes(length)))
+                connection.write(Bytes.wrap(reading.bytes(length)))
                 line = reading.line()
               connection.endOfOutput()
             val serving = Future {
@@ -227,7 +226,7 @@ abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams & 
                   assertEquals(reading.line(), "")
                   reading.bytes(size)
                 }
-                connection.write(ByteChunk.wrap(body))
+                connection.write(Bytes.wrap(body))
                 val answer = answered.await
                 assert(java.util.Arrays.equals(answer, body), s"request $index")
               connection.endOfOutput()
@@ -263,7 +262,7 @@ abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams & 
         var writing: Future[Unit] | Null = null
         val holding = Future(Scope {
           val connection = client.secure(tcp.connect(listener.address.asInstanceOf[IpSocketAddress]), "localhost")
-          writing = Future(connection.write(ByteChunk.wrap(message)))
+          writing = Future(connection.write(Bytes.wrap(message)))
           io.sleep(300)
         })
         val until = System.nanoTime() + 7_000_000_000L

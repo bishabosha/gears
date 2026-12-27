@@ -49,8 +49,8 @@ object Sink:
     def apply(x: A)(using Async^): Unit = f(x)
 
 /** A stage between streams: what `Stream.through` takes. It is a function of the stream before it, which captures `C`,
-  * to a stream that captures that one and `C`: `Pipe[Chunk[Byte], String, {}]` decodes, and a connection's `writes` is
-  * a `Pipe[Chunk[Byte], Nothing, {connection}]`. A method of that shape is one (`.through(Text.lines)`).
+  * to a stream that captures that one and `C`: `Pipe[Bytes, String, {}]` decodes, and a connection's `writes` is a
+  * `Pipe[Bytes, Nothing, {connection}]`. A method of that shape is one (`.through(Text.lines)`).
   */
 type Pipe[-A, +B, C^] = (upstream: Stream[A]^) ->{C} Stream[B]^{upstream, C}
 

@@ -1,8 +1,7 @@
 package gears.async.http
 
 import gears.async.Async
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 
 import java.io.IOException
 import java.util.zip.CRC32
@@ -20,12 +19,12 @@ private[http] object Zlib:
     /** What `bytes` come to, with all that came before: everything that can be told of them so far. One that reads
       * reads no further than the end of what was compressed.
       */
-    def apply(bytes: Array[Byte])(using Async): Chunk[Byte]
+    def apply(bytes: Array[Byte])(using Async): Bytes
 
     /** There is no more. Of one that writes, this is what was still held back; one that reads fails, with an
       * `IOException`, if it has not read the end of what was compressed.
       */
-    def end()(using Async): Chunk[Byte]
+    def end()(using Async): Bytes
 
     /** Of one that reads: whether it has read the end of what was compressed. */
     def ended: Boolean = false
@@ -44,17 +43,17 @@ private[http] object Zlib:
   /** What a coder made, in pieces of as much room as it is likely to need. */
   private final class Made(likely: Int):
     private val size = math.min(32 * 1024, math.max(256, likely))
-    private var out = Chunk.empty[Byte]
+    private var out = Bytes.empty
     var room = new Array[Byte](size)
 
     /** `count` bytes were put in `room`. */
     def took(count: Int): Unit = if count > 0 then
       if count >= size / 2 then
-        out = out ++ ByteChunk.wrap(room).take(count)
+        out = out ++ Bytes.wrap(room).take(count)
         room = new Array[Byte](size)
-      else out = out ++ ByteChunk.wrap(java.util.Arrays.copyOf(room, count))
+      else out = out ++ Bytes.wrap(java.util.Arrays.copyOf(room, count))
 
-    def result: Chunk[Byte] = out
+    def result: Bytes = out
 
   /** Writes deflate, in zlib's wrapping if `wrapped` and in none if not, each piece flushed (`Z_SYNC_FLUSH`), over one
     * window for as long as it is used. The window is of `bits` bits: 15, or where the platform can be asked for another
@@ -70,7 +69,7 @@ private[http] object Zlib:
 
         override def sum: Long = if crc == null then 0L else crc.getValue
 
-        def apply(bytes: Array[Byte])(using Async): Chunk[Byte] =
+        def apply(bytes: Array[Byte])(using Async): Bytes =
           val made = new Made(bytes.length / 2)
           if crc != null then crc.update(bytes)
           deflater.setInput(bytes)
@@ -82,7 +81,7 @@ private[http] object Zlib:
             more = count == room.length // filled: there may be more to come out
           made.result
 
-        def end()(using Async): Chunk[Byte] =
+        def end()(using Async): Bytes =
           val made = new Made(256)
           deflater.finish()
           while !deflater.finished() do
@@ -106,7 +105,7 @@ private[http] object Zlib:
     private var closed = false
     private var rest = 0
 
-    def apply(bytes: Array[Byte])(using Async): Chunk[Byte] =
+    def apply(bytes: Array[Byte])(using Async): Bytes =
       val made = new Made(bytes.length * 4)
       inflater.setInput(bytes)
       try
@@ -124,9 +123,9 @@ private[http] object Zlib:
       if inflater.finished() then rest = inflater.getRemaining
       made.result
 
-    def end()(using Async): Chunk[Byte] =
+    def end()(using Async): Bytes =
       if !inflater.finished() then throw new IOException("What was compressed cannot be read: it was cut short")
-      Chunk.empty
+      Bytes.empty
 
     override def ended: Boolean = inflater.finished()
 

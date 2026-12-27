@@ -6,9 +6,8 @@ import gears.async.Future
 import gears.async.UnboundedChannel
 import gears.async.io.Io
 import gears.async.io.UnixAddress
-import gears.async.streams.ByteChunk
 import gears.async.streams.ByteSource
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.net.Connection
 
 import java.nio.charset.StandardCharsets.ISO_8859_1
@@ -20,18 +19,18 @@ class LentBodySuite extends IoSuite:
 
   /** A connection that is read of what it is fed, and counts the reads that are under way. */
   private final class Fed extends Connection:
-    private val fed = UnboundedChannel[Chunk[Byte]]()
+    private val fed = UnboundedChannel[Bytes]()
     val begun = AtomicInteger()
     val underWay = AtomicInteger()
     val most = AtomicInteger()
-    def feed(text: String): Unit = fed.sendImmediately(ByteChunk.wrap(text.getBytes(ISO_8859_1)))
-    def readOrNull()(using Async): Chunk[Byte] | Null =
+    def feed(text: String): Unit = fed.sendImmediately(Bytes.wrap(text.getBytes(ISO_8859_1)))
+    def readOrNull()(using Async): Bytes | Null =
       val now = underWay.incrementAndGet()
       most.accumulateAndGet(now, math.max(_, _))
       begun.incrementAndGet()
       try fed.read().getOrElse(null)
       finally underWay.decrementAndGet(): Unit
-    def write(bytes: Chunk[Byte])(using Async): Unit = ()
+    def write(bytes: Bytes)(using Async): Unit = ()
     def endOfOutput()(using Async): Unit = ()
     def abandon(): Unit = ()
     def reset(): Unit = ()

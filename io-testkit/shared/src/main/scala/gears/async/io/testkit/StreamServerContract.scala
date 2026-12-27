@@ -5,7 +5,7 @@ import gears.async.Async
 import gears.async.CancelSignal
 import gears.async.CancelSource
 import gears.async.Future
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -37,7 +37,7 @@ trait StreamServerContract extends ContractSuite {
   private given StreamApp.IoSupport:
     object console extends Console:
       def printLine(msg: String)(using Async): Unit = ()
-      def input: gears.async.streams.Stream[gears.async.streams.Chunk[Byte]] = gears.async.streams.Stream.empty
+      def input: gears.async.streams.Stream[gears.async.streams.Bytes] = gears.async.streams.Stream.empty
       def charset: java.nio.charset.Charset = java.nio.charset.StandardCharsets.UTF_8
     // The server's buffers are an arena of its own, freed when the server is released.
     def buffers()(using Scope, Async): Int => ByteBuffer =
@@ -297,7 +297,7 @@ trait StreamServerContract extends ContractSuite {
         assert(marked.count > 0)
         writeAll(io, client, frames("late"))
         intercept[ClosedChannelException](connection.readOrNull())
-        intercept[ClosedChannelException](connection.write(Chunk(1.toByte)))
+        intercept[ClosedChannelException](connection.write(Bytes.wrap(Array(1.toByte))))
         assertEquals(marked.writtenSince, 0)
         connection.abandon()
         close(io, client)
@@ -338,8 +338,8 @@ trait StreamServerContract extends ContractSuite {
       def burst(client: Connection): Stream[Nothing] =
         Stream(messages*)
           .parEvalSink(16) { message =>
-            val body = gears.async.streams.Text.encode(message, StandardCharsets.UTF_8)
-            client.write(gears.async.streams.Binary.encodeInt(body.size) ++ body)
+            val body = Bytes.encode(message, StandardCharsets.UTF_8)
+            client.write(Bytes.fromInt(body.size) ++ body)
           }
       serving(io)(burst) { (address, _) =>
         val client = connect(io, address)
@@ -372,12 +372,11 @@ trait StreamServerContract extends ContractSuite {
         val reply = Scope {
           val server = tcp.connect(address)(using io)
           server.write(
-            Chunk.empty ++ gears.async.streams.Binary.encodeInt(2) ++ gears.async.streams.Text
-              .encode("hi", StandardCharsets.UTF_8)
+            Bytes.empty ++ Bytes.fromInt(2) ++ Bytes.encode("hi", StandardCharsets.UTF_8)
           )
-          var got: Chunk[Byte] = Chunk.empty
+          var got: Bytes = Bytes.empty
           while got.size < 6 do got ++= server.read().getOrElse(throw new EOFException("the server ended"))
-          gears.async.streams.Text.decode(got.drop(4), StandardCharsets.UTF_8)
+          got.drop(4).decode(StandardCharsets.UTF_8)
         }
         assertEquals(reply, "hi")
       }
@@ -388,11 +387,11 @@ trait StreamServerContract extends ContractSuite {
     running { io ?=>
       serving(io)(echo) { (address, _) =>
         def exchange(server: Connection, message: String)(using Async): String = {
-          val body = gears.async.streams.Text.encode(message, StandardCharsets.UTF_8)
-          server.write(gears.async.streams.Binary.encodeInt(body.size) ++ body)
-          var got: Chunk[Byte] = Chunk.empty
+          val body = Bytes.encode(message, StandardCharsets.UTF_8)
+          server.write(Bytes.fromInt(body.size) ++ body)
+          var got: Bytes = Bytes.empty
           while got.size < 4 + body.size do got ++= server.read().getOrElse(throw new EOFException("the server ended"))
-          gears.async.streams.Text.decode(got.drop(4), StandardCharsets.UTF_8)
+          got.drop(4).decode(StandardCharsets.UTF_8)
         }
         Scope {
           val client = tcp.client(connections = 2)(using io)
@@ -428,11 +427,11 @@ trait StreamServerContract extends ContractSuite {
 
   /** Sends `message` as a frame and reads the frame that comes back. */
   private def exchangeFrame(server: Connection, message: String)(using Async): String = {
-    val body = gears.async.streams.Text.encode(message, StandardCharsets.UTF_8)
-    server.write(gears.async.streams.Binary.encodeInt(body.size) ++ body)
-    var got: Chunk[Byte] = Chunk.empty
+    val body = Bytes.encode(message, StandardCharsets.UTF_8)
+    server.write(Bytes.fromInt(body.size) ++ body)
+    var got: Bytes = Bytes.empty
     while got.size < 4 + body.size do got ++= server.read().getOrElse(throw new EOFException("the server ended"))
-    gears.async.streams.Text.decode(got.drop(4), StandardCharsets.UTF_8)
+    got.drop(4).decode(StandardCharsets.UTF_8)
   }
 
   /** An address on the loopback that nothing listens on: a server's, once the server is gone. */
@@ -545,7 +544,7 @@ trait StreamServerContract extends ContractSuite {
     running { io ?=>
       val received = Future.Promise[Int]()
       def handler(client: Connection): Stream[Nothing] = Stream.evalSink {
-        client.write(gears.async.streams.Text.encode("bye", StandardCharsets.UTF_8))
+        client.write(Bytes.encode("bye", StandardCharsets.UTF_8))
         client.endOfOutput()
         client.endOfOutput() // asked for twice, done once
         var size = 0
@@ -951,7 +950,7 @@ trait StreamServerContract extends ContractSuite {
             var wrong = -1
             var chunk = second.readOrNull()
             while chunk != null do {
-              for b <- chunk do {
+              for b <- chunk.toArray do {
                 if wrong < 0 && b != byte(size) then wrong = size
                 size += 1
               }
@@ -963,12 +962,12 @@ trait StreamServerContract extends ContractSuite {
         val kept = Scope(client.connect(address)) // past its scope, as code whose captures are not checked can
         val writing = Future(Scope {
           val second = client.connect(address)
-          second.write(gears.async.streams.ByteChunk.wrap(message))
+          second.write(Bytes.wrap(message))
           second.endOfOutput()
         })
         io.sleep(300) // it waits for its peer, with some of the message in its buffer
         val read = scala.util.Try(kept.readOrNull())
-        val written = scala.util.Try(kept.write(gears.async.streams.ByteChunk.wrap(new Array[Byte](60000))))
+        val written = scala.util.Try(kept.write(Bytes.wrap(new Array[Byte](60000))))
         taking.complete(Success(()))
         assert(read.failed.toOption.exists(_.isInstanceOf[IOException]), read.toString)
         assert(written.failed.toOption.exists(_.isInstanceOf[IOException]), written.toString)
@@ -987,10 +986,10 @@ trait StreamServerContract extends ContractSuite {
         val peer = Future(Scope {
           val connection = listener.accept()
           val end = connection.readOrNull() // waits for the end that closing tells it of
-          connection.write(gears.async.streams.ByteChunk.wrap("bye".getBytes(StandardCharsets.UTF_8)))
+          connection.write(Bytes.wrap("bye".getBytes(StandardCharsets.UTF_8)))
           end == null
         })
-        var reading: Future[Chunk[Byte] | Null] | Null = null
+        var reading: Future[Bytes | Null] | Null = null
         val outcome = scala.util.Try(Scope {
           val connection = tcp.connect(address)(using io)
           reading = Future(connection.readOrNull())

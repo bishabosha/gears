@@ -4,8 +4,7 @@ import gears.async.Async
 import gears.async.io.Blocking
 import gears.async.io.Io
 import gears.async.io.Slot
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Stream
 
 import java.nio.ByteBuffer
@@ -20,18 +19,18 @@ object StandardInput:
     * wait for a line that nobody will type. Interrupting it closes the channel, as the JDK does: after a read that was
     * cancelled, nothing more is read of the input, and a read that is tried fails.
     */
-  def reads()(using io: Io[Blocking]): Stream[Chunk[Byte]] =
+  def reads()(using io: Io[Blocking]): Stream[Bytes] =
     val buffer = ByteBuffer.allocate(8192)
-    val read = Slot[Chunk[Byte]]()
+    val read = Slot[Bytes]()
     Stream.untilNull:
       io.perform(
         io.ops.blocking(
           () =>
             buffer.clear()
-            if in.read(buffer) < 0 then Chunk.empty
+            if in.read(buffer) < 0 then Bytes.empty
             else
               buffer.flip()
-              ByteChunk.fromBuffer(buffer)
+              Bytes.fromBuffer(buffer)
           ,
           read
         )

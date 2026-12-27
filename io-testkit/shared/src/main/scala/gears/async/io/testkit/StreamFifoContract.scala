@@ -3,11 +3,10 @@ package testkit
 
 import gears.async.Async
 import gears.async.Future
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
-import gears.async.streams.Text
 import gears.async.streams.files.fifo
 import gears.async.withTimeout
 
@@ -25,14 +24,14 @@ trait StreamFifoContract extends FileSystemFixture {
   private given StreamApp.IoSupport:
     object console extends Console:
       def printLine(msg: String)(using Async): Unit = ()
-      def input: gears.async.streams.Stream[gears.async.streams.Chunk[Byte]] = gears.async.streams.Stream.empty
+      def input: gears.async.streams.Stream[gears.async.streams.Bytes] = gears.async.streams.Stream.empty
       def charset: java.nio.charset.Charset = java.nio.charset.StandardCharsets.UTF_8
     def buffers()(using Scope, Async): Int => ByteBuffer =
       BufferArena.open().allocate
 
-  private def encoded(text: String): Chunk[Byte] = Text.encode(text, StandardCharsets.UTF_8)
-  private def decoded(chunks: List[Chunk[Byte]]): String =
-    Text.decode(chunks.foldLeft(Chunk.empty[Byte])(_ ++ _), StandardCharsets.UTF_8)
+  private def encoded(text: String): Bytes = Bytes.encode(text, StandardCharsets.UTF_8)
+  private def decoded(chunks: List[Bytes]): String =
+    chunks.foldLeft(Bytes.empty)(_ ++ _).decode(StandardCharsets.UTF_8)
 
   test("a FIFO's read end is a stream of what a writer's stream sends, which ends when the writer is released") {
     withTempDir { dir =>
@@ -49,7 +48,7 @@ trait StreamFifoContract extends FileSystemFixture {
               val sink = fifo.writer(path.toString, bufferSize = 16)(using io)
               Stream(parts.map(encoded)*).through(sink.writes).foreachDrop
           def hear()(using Async): String = withTimeout(Limit) {
-            var heard = List.empty[Chunk[Byte]]
+            var heard = List.empty[Bytes]
             // Nothing says a writer has come: looked for until one has, then read to its end.
             while heard.isEmpty do
               heard = source.reads.runToList

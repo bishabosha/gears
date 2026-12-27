@@ -6,8 +6,7 @@ import gears.async.io.Interface
 import gears.async.io.Io
 import gears.async.streams.BufferBytes
 import gears.async.streams.Buffers
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Opening
 import gears.async.streams.Scope
 import gears.async.streams.Scoped
@@ -334,9 +333,9 @@ private final class NodeSecured(
         throw failed
     finally turn.release()
 
-  def readOrNull()(using Async): Chunk[Byte] | Null =
+  def readOrNull()(using Async): Bytes | Null =
     val chunk = next()
-    if chunk == null then null else ByteChunk.wrap(BufferBytes.take(chunk))
+    if chunk == null then null else Bytes.wrap(BufferBytes.take(chunk))
 
   /** What the peer wrote, lent as Node gave it: a buffer over Node's own chunk. */
   override private[async] def readBuffer(f: ByteBuffer => Unit)(using Async): Boolean =
@@ -371,7 +370,7 @@ private final class NodeSecured(
         throw new IOException(Platform.describe(error.asInstanceOf[js.Dynamic]))
     finally turn.release()
 
-  def write(bytes: Chunk[Byte])(using Async): Unit =
+  def write(bytes: Bytes)(using Async): Unit =
     if bytes.nonEmpty then
       val values = bytes.toArray
       send(BufferBytes.chunkOf(values, 0, values.length))

@@ -2,8 +2,7 @@ package gears.async.http
 
 import gears.async.Async
 import gears.async.default.given
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Stream
 
 import java.nio.charset.StandardCharsets.UTF_8
@@ -108,9 +107,9 @@ class MultipartSuite extends munit.FunSuite:
   private def pieced(body: Array[Byte], boundary: String, size: Int)(using Async): Seq[MultipartPart] =
     val found = Seq.newBuilder[MultipartPart]
     var headers = Seq.empty[Header]
-    var carried: Chunk[Byte] = Chunk.empty
+    var carried: Bytes = Bytes.empty
     var open = false
-    Stream(body.grouped(size).map(ByteChunk.wrap).toSeq*)
+    Stream(body.grouped(size).map(Bytes.wrap).toSeq*)
       .through(Multipart.pieces(boundary))
       .foreach:
         case Multipart.Piece.Head(read) =>
@@ -124,7 +123,7 @@ class MultipartSuite extends munit.FunSuite:
           assert(open, "a part ended that never began")
           open = false
           found += MultipartPart(headers, carried.toArray)
-          carried = Chunk.empty
+          carried = Bytes.empty
     found.result()
 
   test("a body that arrives cut anywhere is read a piece at a time, into the same parts") {
@@ -153,7 +152,7 @@ class MultipartSuite extends munit.FunSuite:
       var seen = 0
       // The stream never ends the part: what it carried so far was given all the same, but for what may be a mark.
       val cut = status:
-        Stream(ByteChunk.wrap(head), ByteChunk.wrap(some), ByteChunk.wrap(some))
+        Stream(Bytes.wrap(head), Bytes.wrap(some), Bytes.wrap(some))
           .through(Multipart.pieces("b"))
           .foreach:
             case Multipart.Piece.Data(bytes) => seen += bytes.size

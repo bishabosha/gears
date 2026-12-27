@@ -11,8 +11,7 @@ import gears.async.http.tapirserver.GearsServer
 import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.tcp
@@ -259,8 +258,8 @@ class SttpAndTapirSuite extends IoSuite:
 
           // A body that is a stream, each way: neither end has it whole.
           val large = Array.tabulate[Byte](200_000)(i => (i * 13 + i / 512).toByte)
-          val parts: Stream[Chunk[Byte]] = Stream(large.grouped(5_000).map(ByteChunk.wrap).toSeq*)
-          val collect: Stream[Chunk[Byte]] => Direct[Array[Byte]] = bytes =>
+          val parts: Stream[Bytes] = Stream(large.grouped(5_000).map(Bytes.wrap).toSeq*)
+          val collect: Stream[Bytes] => Direct[Array[Byte]] = bytes =>
             val out = new java.io.ByteArrayOutputStream
             bytes.sink(chunk => out.write(chunk.toArray)).foreachDrop
             out.toByteArray

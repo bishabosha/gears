@@ -9,8 +9,7 @@ import gears.async.io.IpSocketAddress
 import gears.async.io.IpStreams
 import gears.async.io.RegularFiles
 import gears.async.io.Resolving
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -31,13 +30,13 @@ import gears.async.streams.net.tcp
 object HttpBench:
 
   private inline val Piece = 16 * 1024
-  private val piece: Chunk[Byte] = ByteChunk.wrap(Array.tabulate[Byte](Piece)(i => (i * 31 % 251).toByte))
-  private val words: Chunk[Byte] =
-    ByteChunk.wrap(("the quick brown fox jumps over the lazy dog, " * 400).take(Piece).getBytes("UTF-8"))
+  private val piece: Bytes = Bytes.wrap(Array.tabulate[Byte](Piece)(i => (i * 31 % 251).toByte))
+  private val words: Bytes =
+    Bytes.wrap(("the quick brown fox jumps over the lazy dog, " * 400).take(Piece).getBytes("UTF-8"))
   private val hello = HttpBody.Bytes("hello".getBytes)
 
   /** `megabytes` of `of`, a piece at a time. */
-  private def pieces(megabytes: Int, of: Chunk[Byte] = piece): Stream[Chunk[Byte]] =
+  private def pieces(megabytes: Int, of: Bytes = piece): Stream[Bytes] =
     Stream((0 until megabytes * (1 << 20) / Piece)*).map(_ => of)
 
   private def drained(body: ReceivedBody)(using Async): Long =
@@ -168,7 +167,7 @@ object HttpBench:
           while read != null do
             connection.write(read)
             read = connection.readOrNull()
-      val small = ByteChunk.wrap(new Array[Byte](100))
+      val small = Bytes.wrap(new Array[Byte](100))
       val raw = tcp.connect(echoAt)
 
       val scenarios = List(

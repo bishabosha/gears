@@ -9,8 +9,7 @@ import gears.async.UnboundedChannel
 import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.tcp
@@ -34,7 +33,7 @@ class Http2Suite extends IoSuite:
       case "/stream" => HttpResponse(200, Nil, HttpBody.Streamed(request.body.reads))
       case "/length" => HttpResponse(200, Nil, HttpBody.text(Http1.all(request.body).length.toString))
       case "/ticks"  =>
-        val line = ByteChunk.wrap("tick\n".getBytes("UTF-8"))
+        val line = Bytes.wrap("tick\n".getBytes("UTF-8"))
         HttpResponse(200, Nil, HttpBody.Streamed(Stream.ticks(5.millis).map(_ => line)))
       case "/slow" =>
         summon[AsyncOperations].sleep(400)
@@ -43,7 +42,7 @@ class Http2Suite extends IoSuite:
         summon[AsyncOperations].sleep(250)
         HttpResponse(200, Nil, HttpBody.text("at last"))
       case "/large" =>
-        val piece = ByteChunk.wrap(Array.fill[Byte](64 * 1024)('a'))
+        val piece = Bytes.wrap(Array.fill[Byte](64 * 1024)('a'))
         HttpResponse(200, Nil, HttpBody.Streamed(Stream((1 to 64)*).map(_ => piece)))
       case "/nothing" => HttpResponse(204)
       case _          => HttpResponse(404)
@@ -75,7 +74,7 @@ class Http2Suite extends IoSuite:
         assertEquals(hello, "hello")
         val echoed = text(client, request("/echo", HttpBody.text("a body")))
         assertEquals(echoed, "a body")
-        val streamed = text(client, request("/stream", HttpBody.Streamed(Stream(ByteChunk.wrap("in pieces".getBytes)))))
+        val streamed = text(client, request("/stream", HttpBody.Streamed(Stream(Bytes.wrap("in pieces".getBytes)))))
         assertEquals(streamed, "in pieces")
         val statuses = Scope:
           (client.send(request("/nowhere")).status, client.send(request("/nothing")).status)
@@ -117,7 +116,7 @@ class Http2Suite extends IoSuite:
         assert(java.util.Arrays.equals(back, large), s"${back.length} bytes came back, of ${large.length}")
         // In pieces, of no length said before.
         val pieces = Stream(0.until(large.length, 70_000)*).map { at =>
-          ByteChunk.wrap(java.util.Arrays.copyOfRange(large, at, math.min(at + 70_000, large.length)))
+          Bytes.wrap(java.util.Arrays.copyOfRange(large, at, math.min(at + 70_000, large.length)))
         }
         val counted = text(client, HttpRequest("POST", "http", authority, "/length", Nil, HttpBody.Streamed(pieces)))
         assertEquals(counted, large.length.toString)
@@ -219,7 +218,7 @@ class Http2Suite extends IoSuite:
     Io.run(using backend):
       Scope:
         val ended = Future.Promise[scala.util.Try[Unit]]()
-        val line = ByteChunk.wrap("tick\n".getBytes("UTF-8"))
+        val line = Bytes.wrap("tick\n".getBytes("UTF-8"))
         val held: HttpHandler = HttpHandler: request =>
           request.target match
             case "/held" =>
@@ -241,7 +240,7 @@ class Http2Suite extends IoSuite:
         assertEquals(client.opened, 1)
         // And one that has the head of a response and reads no more of it: nothing answers for it.
         Scope:
-          val http2 = new Http2(tcp.connect(address), client = true, Chunk.empty, 64 * 1024)
+          val http2 = new Http2(tcp.connect(address), client = true, Bytes.empty, 64 * 1024)
           val answer = http2.exchange(HttpRequest("GET", "http", authority, "/held", Nil, HttpBody.Empty))
           assertEquals(answer.status, 200)
           val began = System.nanoTime()
@@ -292,7 +291,7 @@ class Http2Suite extends IoSuite:
   /** A connection to a server that says what `says` gives, and then nothing: what was written to it, and `wrote` done
     * as each write has been taken, with how many there have been. It takes data once `room` is done, if it is anything.
     */
-  private final class Scripted(wrote: Int => Unit = _ => (), says: () => Chunk[Byte] | Null = () => null)
+  private final class Scripted(wrote: Int => Unit = _ => (), says: () => Bytes | Null = () => null)
       extends gears.async.streams.net.Connection:
     private var written = Array.emptyByteArray
     private var writes = 0
@@ -305,7 +304,7 @@ class Http2Suite extends IoSuite:
     // Whether a read that has nothing takes the time it is given, where it is given one, and not for ever.
     var timesReads = false
     private var readLimit: FiniteDuration | Null = null
-    def readOrNull()(using async: Async): Chunk[Byte] | Null =
+    def readOrNull()(using async: Async): Bytes | Null =
       val said = says()
       if said == null then
         val limit = readLimit
@@ -316,7 +315,7 @@ class Http2Suite extends IoSuite:
           throw new java.util.concurrent.TimeoutException(s"nothing within $limit")
         never.asFuture.await
       said
-    def write(bytes: Chunk[Byte])(using Async): Unit =
+    def write(bytes: Bytes)(using Async): Unit =
       if room != null && bytes.size > 9 && bytes(3) == 0 then
         waitsForRoom = true
         room.nn.await
@@ -356,7 +355,7 @@ class Http2Suite extends IoSuite:
         var asking: Future[Int] | Null = null
         // The first write is this end's settings, and the second the request's head.
         val connection = new Scripted(count => if asWritten && count == 2 then asking.nn.cancel())
-        val http2 = new Http2(connection, client = true, Chunk.empty, 64 * 1024)
+        val http2 = new Http2(connection, client = true, Bytes.empty, 64 * 1024)
         http2.sendingWithin(limit)
         val go = Future.Promise[Unit]()
         val request = Future:
@@ -381,7 +380,7 @@ class Http2Suite extends IoSuite:
   test("a request that is cancelled does not wait for another's write, after which the server is told of it") {
     Io.run(using backend):
       val connection = new Scripted()
-      val http2 = new Http2(connection, client = true, Chunk.empty, 64 * 1024)
+      val http2 = new Http2(connection, client = true, Bytes.empty, 64 * 1024)
       val room = Future.Promise[Unit]()
       connection.room = room.asFuture
       val first = Future:
@@ -409,7 +408,7 @@ class Http2Suite extends IoSuite:
   test("what a request that is cancelled was to send, and did not, is room for the others") {
     Io.run(using backend):
       val connection = new Scripted()
-      val http2 = new Http2(connection, client = true, Chunk.empty, 64 * 1024)
+      val http2 = new Http2(connection, client = true, Bytes.empty, 64 * 1024)
       def post(body: HttpBody) = HttpRequest("POST", "http", "localhost", "/", Nil, body)
       def of(size: Int) = new Array[Byte](size)
       val room = Future.Promise[Unit]()
@@ -418,7 +417,7 @@ class Http2Suite extends IoSuite:
       val go = Future.Promise[Unit]()
       val cancelled = Future:
         http2
-          .exchange(post(HttpBody.Streamed(Stream.evalSink(go.asFuture.await) ++ Stream(ByteChunk.wrap(of(60000))))))
+          .exchange(post(HttpBody.Streamed(Stream.evalSink(go.asFuture.await) ++ Stream(Bytes.wrap(of(60000))))))
           .status
       val begun = eventually(connection.sent(1).nonEmpty)
       assert(begun, "the first has its head sent")
@@ -446,9 +445,9 @@ class Http2Suite extends IoSuite:
   for waitsFor <- List("room, as it reads", "room, as another reads", "another's write") do
     test(s"a write to a tunnel has the time it was given, and no more, waiting for $waitsFor") {
       Io.run(using backend):
-        def framed(kind: Int, flags: Int, stream: Int, payload: Array[Byte]): Chunk[Byte] =
+        def framed(kind: Int, flags: Int, stream: Int, payload: Array[Byte]): Bytes =
           val head = Array[Byte](0, 0, payload.length.toByte, kind.toByte, flags.toByte, 0, 0, 0, stream.toByte)
-          ByteChunk.wrap(head ++ payload)
+          Bytes.wrap(head ++ payload)
         // The server's settings: that there may be tunnels, and that a stream has no room to begin with, or as usual.
         val roomless = if waitsFor == "another's write" then Array.emptyByteArray else Array[Byte](0, 4, 0, 0, 0, 0)
         val agreed = new Hpack.Encoder().encode(Seq(Header(":status", "200")))
@@ -458,7 +457,7 @@ class Http2Suite extends IoSuite:
         )
         val connection = new Scripted(says = () => if says.isEmpty then null else says.dequeue())
         connection.timesReads = waitsFor == "room, as it reads"
-        val http2 = new Http2(connection, client = true, Chunk.empty, 64 * 1024)
+        val http2 = new Http2(connection, client = true, Bytes.empty, 64 * 1024)
         val allowed = http2.tunnels()
         assert(allowed, "the server lets there be tunnels")
         val tunnelled = http2.tunnel(HttpRequest("GET", "http", "localhost", "/", Nil, HttpBody.Empty), "websocket")
@@ -480,7 +479,7 @@ class Http2Suite extends IoSuite:
             assert(turn, "another has the turn to write")
             other
         tunnel.writeWithin(50.millis)
-        val writing = Future(tunnel.write(ByteChunk.wrap(Array[Byte](1, 2, 3))))
+        val writing = Future(tunnel.write(Bytes.wrap(Array[Byte](1, 2, 3))))
         val over = eventually(writing.poll().nonEmpty)
         val outcome = writing.poll()
         // Whatever came of it, so that nothing here waits for ever.
@@ -504,12 +503,12 @@ class Http2Suite extends IoSuite:
       val pieces = 128 // of 16 KB: 2 MB, which is what the server is told of at once
       val connection = new Scripted(says = () =>
         said += 1
-        if said == 1 then ByteChunk.wrap(frame(4, 0, 0, Array.emptyByteArray) ++ frame(1, 4, 1, Array(0x88.toByte)))
+        if said == 1 then Bytes.wrap(frame(4, 0, 0, Array.emptyByteArray) ++ frame(1, 4, 1, Array(0x88.toByte)))
         else if said <= pieces + 1 then
           if said == pieces + 1 then asking.nn.cancel()
-          ByteChunk.wrap(frame(0, 0, 1, new Array[Byte](16 * 1024)))
+          Bytes.wrap(frame(0, 0, 1, new Array[Byte](16 * 1024)))
         else null)
-      val http2 = new Http2(connection, client = true, Chunk.empty, 64 * 1024)
+      val http2 = new Http2(connection, client = true, Bytes.empty, 64 * 1024)
       val go = Future.Promise[Unit]()
       val request = Future:
         go.asFuture.await
@@ -531,20 +530,20 @@ class Http2Suite extends IoSuite:
   private def cancelledWithNoTurn(before: Int, last: Array[Byte])(using
       Io[backend.Interface],
       Async.Spawn
-  ): (Seq[Int], Seq[Int], Option[Try[Chunk[Byte] | Null]]) =
+  ): (Seq[Int], Seq[Int], Option[Try[Bytes | Null]]) =
     var asking: Future[Unit] | Null = null
     var said = 0
     val connection = new Scripted(says = () =>
       said += 1
-      if said == 1 then ByteChunk.wrap(frame(4, 0, 0, Array.emptyByteArray) ++ frame(1, 4, 1, Array(0x88.toByte)))
-      else if said <= before + 1 then ByteChunk.wrap(frame(0, 0, 1, new Array[Byte](16 * 1024)))
+      if said == 1 then Bytes.wrap(frame(4, 0, 0, Array.emptyByteArray) ++ frame(1, 4, 1, Array(0x88.toByte)))
+      else if said <= before + 1 then Bytes.wrap(frame(0, 0, 1, new Array[Byte](16 * 1024)))
       else if said == before + 2 then
         asking.nn.cancel()
-        ByteChunk.wrap(last)
+        Bytes.wrap(last)
       else null)
     val room = Future.Promise[Unit]()
     connection.room = room.asFuture
-    val http2 = new Http2(connection, client = true, Chunk.empty, 64 * 1024)
+    val http2 = new Http2(connection, client = true, Bytes.empty, 64 * 1024)
     val answer = http2.exchange(HttpRequest("GET", "http", "localhost", "/", Nil, HttpBody.Empty))
     val other = Future:
       http2.exchange(HttpRequest("POST", "http", "localhost", "/", Nil, HttpBody.text("no room for this"))).status
@@ -588,17 +587,17 @@ class Http2Suite extends IoSuite:
 
   /** A connection that is read of what it is fed: bytes, or a failure for one read. */
   private final class Fed extends gears.async.streams.net.Connection:
-    private val fed = UnboundedChannel[Chunk[Byte] | Throwable]()
+    private val fed = UnboundedChannel[Bytes | Throwable]()
     val readsBegun = java.util.concurrent.atomic.AtomicInteger() // begun
     val writes = java.util.concurrent.atomic.AtomicInteger()
-    def feed(next: Chunk[Byte] | Throwable): Unit = fed.sendImmediately(next)
-    def readOrNull()(using Async): Chunk[Byte] | Null =
+    def feed(next: Bytes | Throwable): Unit = fed.sendImmediately(next)
+    def readOrNull()(using Async): Bytes | Null =
       readsBegun.incrementAndGet()
       fed.read() match
-        case Right(e: Throwable)    => throw e
-        case Right(bytes: Chunk[?]) => bytes.asInstanceOf[Chunk[Byte]]
-        case Left(_)                => null
-    def write(bytes: Chunk[Byte])(using Async): Unit = writes.incrementAndGet(): Unit
+        case Right(e: Throwable) => throw e
+        case Right(bytes: Bytes) => bytes
+        case Left(_)             => null
+    def write(bytes: Bytes)(using Async): Unit = writes.incrementAndGet(): Unit
     def endOfOutput()(using Async): Unit = ()
     def abandon(): Unit = ()
     def reset(): Unit = ()
@@ -622,9 +621,9 @@ class Http2Suite extends IoSuite:
       Async.Spawn
   ): Option[Try[String]] =
     val connection = new Fed
-    val http2 = new Http2(connection, client = true, Chunk.empty, 64 * 1024)
+    val http2 = new Http2(connection, client = true, Bytes.empty, 64 * 1024)
     def request = HttpRequest("GET", "http", "localhost", "/", Nil, HttpBody.Empty)
-    connection.feed(ByteChunk.wrap(frame(4, 0, 0, Array.emptyByteArray) ++ frame(1, 4, 1, Array(0x88.toByte))))
+    connection.feed(Bytes.wrap(frame(4, 0, 0, Array.emptyByteArray) ++ frame(1, 4, 1, Array(0x88.toByte))))
     val first = http2.exchange(request)
     val before = connection.readsBegun.get
     val reading = Future(first.body.readOrNull())
@@ -638,14 +637,14 @@ class Http2Suite extends IoSuite:
     assert(asked, "the second is asked for")
     if at > 0 then
       val read = connection.readsBegun.get
-      connection.feed(ByteChunk.wrap(answer.take(at)))
+      connection.feed(Bytes.wrap(answer.take(at)))
       val more = eventually(connection.readsBegun.get > read)
       assert(more, s"what was fed is read, to $at")
     if cancelled then
       reading.cancel()
       reading.awaitResult: Unit
     else connection.feed(new TimeoutException("nothing in time"))
-    if at < answer.length then connection.feed(ByteChunk.wrap(answer.drop(at)))
+    if at < answer.length then connection.feed(Bytes.wrap(answer.drop(at)))
     eventually(second.poll().isDefined)
     val outcome = second.poll()
     second.cancel()
@@ -693,7 +692,7 @@ class Http2Suite extends IoSuite:
     out.write(Http2.Preface)
     out.write(frame(4, 0, 0, settings))
     frames.foreach(out.write)
-    connection.write(ByteChunk.wrap(out.toByteArray))
+    connection.write(Bytes.wrap(out.toByteArray))
     var held = Array.emptyByteArray
     var all = Heard()
     var more = true
@@ -870,7 +869,7 @@ class Http2Suite extends IoSuite:
             val out = new java.io.ByteArrayOutputStream()
             out.write(frame(4, 0, 0, Array.emptyByteArray))
             for _ <- 1 to 200 do out.write(ping)
-            connection.write(ByteChunk.wrap(out.toByteArray))
+            connection.write(Bytes.wrap(out.toByteArray))
             while connection.readOrNull() != null do ()
         val authority = s"localhost:${listener.address.asInstanceOf[IpSocketAddress].port}"
         val client = HttpClient(settings = direct.copy(responseTimeout = 1.second, http2Limits = limits))
@@ -903,15 +902,15 @@ class Http2Suite extends IoSuite:
     @volatile private var armed = true
     val reached = Future.Promise[Unit]()
     val let = Future.Promise[Unit]()
-    def readOrNull()(using Async): gears.async.streams.Chunk[Byte] | Null = under.readOrNull()
-    def write(bytes: gears.async.streams.Chunk[Byte])(using Async): Unit =
+    def readOrNull()(using Async): gears.async.streams.Bytes | Null = under.readOrNull()
+    def write(bytes: gears.async.streams.Bytes)(using Async): Unit =
       val all = bytes.toArray
       if armed && cut(all) then
         armed = false
-        under.write(ByteChunk.wrap(all.take(all.length / 2)))
+        under.write(Bytes.wrap(all.take(all.length / 2)))
         reached.complete(scala.util.Success(()))
         let.asFuture.await
-        under.write(ByteChunk.wrap(all.drop(all.length / 2)))
+        under.write(Bytes.wrap(all.drop(all.length / 2)))
       else under.write(bytes)
     def endOfOutput()(using Async): Unit = under.endOfOutput()
     def abandon(): Unit = under.abandon()
@@ -956,12 +955,12 @@ class Http2Suite extends IoSuite:
         )
       )
     )
-    near.write(ByteChunk.wrap(Http2.Preface ++ frame(4, 0, 0, Array.emptyByteArray) ++ asked(1)))
+    near.write(Bytes.wrap(Http2.Preface ++ frame(4, 0, 0, Array.emptyByteArray) ++ asked(1)))
     server.reached.asFuture.await
-    near.write(ByteChunk.wrap(frame(3, 0, 1, Array[Byte](0, 0, 0, 8)))) // given up: CANCEL
+    near.write(Bytes.wrap(frame(3, 0, 1, Array[Byte](0, 0, 0, 8)))) // given up: CANCEL
     summon[AsyncOperations].sleep(200)
     server.let.complete(scala.util.Success(()))
-    near.write(ByteChunk.wrap(asked(3)))
+    near.write(Bytes.wrap(asked(3)))
     summon[AsyncOperations].sleep(200)
     serving.cancel()
     reading.cancel()
@@ -1139,7 +1138,7 @@ class Http2Suite extends IoSuite:
         def post(target: String, body: HttpBody) = HttpRequest("POST", "http", authority, target, Nil, body)
         val said = Scope(client.send(post("/length", HttpBody.Bytes(new Array[Byte](5000)))).status)
         assertEquals(said, 413)
-        val pieces = Stream(ByteChunk.wrap(new Array[Byte](600)), ByteChunk.wrap(new Array[Byte](600)))
+        val pieces = Stream(Bytes.wrap(new Array[Byte](600)), Bytes.wrap(new Array[Byte](600)))
         val unsaid = Scope(client.send(post("/length", HttpBody.Streamed(pieces))).status)
         assertEquals(unsaid, 413)
         val within = text(client, post("/length", HttpBody.Bytes(new Array[Byte](900))))

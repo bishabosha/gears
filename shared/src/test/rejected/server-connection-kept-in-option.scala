@@ -3,7 +3,7 @@
 import language.experimental.captureChecking
 
 import gears.async.*
-import gears.async.streams.{Chunk, Scope, Stream}
+import gears.async.streams.{Bytes, Scope, Stream}
 import gears.async.streams.net.{Connection, StreamServer}
 
 def serve(server: StreamServer^)(using Async^): Unit =

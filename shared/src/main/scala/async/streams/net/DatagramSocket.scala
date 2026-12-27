@@ -6,8 +6,7 @@ import gears.async.io.Handles
 import gears.async.io.Io
 import gears.async.io.Slot
 import gears.async.streams.Buffers
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Held
 import gears.async.streams.Scope
 import gears.async.streams.Stream
@@ -18,7 +17,7 @@ import java.nio.ByteBuffer
 import language.experimental.captureChecking
 
 /** One packet, and the other end of it: who sent it, or who it is for. */
-final case class Datagram[+Address](remote: Address, bytes: Chunk[Byte])
+final case class Datagram[+Address](remote: Address, bytes: Bytes)
 
 /** A datagram socket bound to an address (`udp.bind`, `unix.bindDatagram`), which receives from anyone and sends to
   * anyone: each packet comes with its sender, and goes to whom it names. A packet is whole or not at all, and nothing
@@ -65,21 +64,21 @@ trait ConnectedDatagramSocket[Address]:
   def maxPacketSize: Int
 
   /** The next packet from the peer, once one has arrived. One receiver at a time: another waits its turn. */
-  def receive()(using Async^): Chunk[Byte]
+  def receive()(using Async^): Bytes
 
   /** Sends `bytes` to the peer as one packet, returning once the system has it. Fails with an
     * `IllegalArgumentException`, sending nothing, if they are more than `maxPacketSize`, or none: a connected socket
     * sends no empty packet.
     */
-  def send(bytes: Chunk[Byte])(using Async^): Unit
+  def send(bytes: Bytes)(using Async^): Unit
 
   /** The peer's packets as they arrive: a stream that never ends. One that should not wait for ever is given a time
     * (`timeout`), or a number to take.
     */
-  def receives: Stream[Chunk[Byte]]^{this} = Stream.withEmitter(emit => while true do emit(receive()))
+  def receives: Stream[Bytes]^{this} = Stream.withEmitter(emit => while true do emit(receive()))
 
   /** A stream's chunks sent to the peer, each one packet. */
-  def sends(chunks: Stream[Chunk[Byte]]^): Stream[Nothing]^{chunks, this} = chunks.sink(send)
+  def sends(chunks: Stream[Bytes]^): Stream[Nothing]^{chunks, this} = chunks.sink(send)
 
 /** What an application makes its connected datagram sockets with (`udp.client`, `unix.datagramClient`), to addresses of
   * the kind it is a client of: they share its buffers, as a `StreamClient`'s connections share theirs.
@@ -161,17 +160,17 @@ private[net] object DatagramSocket:
         made
 
     /** Sends `bytes` as `send` sends a buffer: one of the pool's, holding them, for as long as that takes. */
-    inline def sending(bytes: Chunk[Byte])(inline send: ByteBuffer^ => Unit)(using Async^): Unit =
+    inline def sending(bytes: Bytes)(inline send: ByteBuffer^ => Unit)(using Async^): Unit =
       if bytes.size > buffers.bufferSize then
         throw new IllegalArgumentException(s"A packet of ${bytes.size} bytes is more than ${buffers.bufferSize}")
       buffers.lend { outgoing =>
-        ByteChunk.copyToBuffer(bytes, outgoing)
+        bytes.copyToBuffer(outgoing)
         outgoing.flip()
         send(outgoing)
       }
 
     /** What a receive left in `incoming`, copied: the buffer is for the next packet. */
-    def received(): Chunk[Byte] = if incoming.hasRemaining() then ByteChunk.fromBuffer(incoming) else Chunk.empty
+    def received(): Bytes = if incoming.hasRemaining() then Bytes.fromBuffer(incoming) else Bytes.empty
 
   private def parts[H <: AnyRef](using
       io: Io[Handles]
@@ -225,7 +224,7 @@ private[net] object DatagramSocket:
       val address: Address = local(its.socket)
       val peer: Address = remote(its.socket)
       def maxPacketSize: Int = buffers.bufferSize
-      def receive()(using Async^): Chunk[Byte] =
+      def receive()(using Async^): Bytes =
         its.receiving(io.perform(receiveNext))(its.received())
-      def send(bytes: Chunk[Byte])(using Async^): Unit =
+      def send(bytes: Bytes)(using Async^): Unit =
         its.sending(bytes)(buf => io.perform(sendOp(its.socket, buf))) // an op for each packet

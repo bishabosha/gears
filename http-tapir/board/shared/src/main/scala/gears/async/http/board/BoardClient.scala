@@ -5,7 +5,7 @@ import gears.async.http.ServerSentEvents
 import gears.async.http.direct.Direct
 import gears.async.http.direct.GearsStreams
 import gears.async.http.sttpclient.GearsBackend
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Stream
 import gears.async.streams.Text
 
@@ -83,11 +83,11 @@ final class BoardClient(base: Uri, backend: GearsBackend.Backend):
     ask(plain.toSecureRequestThrowDecodeFailures(Api.remove, Some(base))(who)(id))
 
   /** Pins to a note what `bytes` emits, sent as it is emitted. */
-  def attach(id: Long, name: String, kind: String, bytes: Stream[Chunk[Byte]])(using Async): Note =
+  def attach(id: Long, name: String, kind: String, bytes: Stream[Bytes])(using Async): Note =
     // The kind of stream is said outright: it is not worked out from the endpoint, which may be asked of less.
     val asking = streamed.toSecureRequestThrowDecodeFailures[
       (Option[String], Option[String]),
-      (Long, String, Option[String], Stream[Chunk[Byte]]),
+      (Long, String, Option[String], Stream[Bytes]),
       (StatusCode, Refused),
       Note,
       GearsStreams
@@ -101,7 +101,7 @@ final class BoardClient(base: Uri, backend: GearsBackend.Backend):
     ask(plain.toSecureRequestThrowDecodeFailures(Api.attachForm, Some(base))(who)((id, form)))
 
   /** What is pinned to a note, read as it arrives by `use`, which is told what kind it says it is. */
-  def attachment[T](id: Long)(use: (String, Stream[Chunk[Byte]]) => Async ?=> T)(using Async): T =
+  def attachment[T](id: Long)(use: (String, Stream[Bytes]) => Async ?=> T)(using Async): T =
     val response = basicRequest
       .get(uri"$base/api/notes/$id/attachment")
       .response(

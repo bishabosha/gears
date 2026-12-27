@@ -4,8 +4,7 @@ import gears.async.Async
 import gears.async.io.Blocking
 import gears.async.io.Io
 import gears.async.io.Slot
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Stream
 
 import java.nio.charset.Charset
@@ -24,9 +23,9 @@ object StandardInput:
     * input to have something a little at a time, and looks between for the op having been cancelled, so that it does
     * not wait for a line that nobody will type.
     */
-  def reads()(using io: Io[Blocking]): Stream[Chunk[Byte]] =
+  def reads()(using io: Io[Blocking]): Stream[Bytes] =
     val bytes = new Array[Byte](8192)
-    val read = Slot[Chunk[Byte]]()
+    val read = Slot[Bytes]()
     Stream.untilNull:
       io.perform(
         io.ops.blocking(
@@ -37,7 +36,7 @@ object StandardInput:
             while poll(waiting, 1.toUSize, 100) == 0 do
               if Thread.interrupted() then throw new InterruptedException("The read of the input was cancelled")
             val count = System.in.read(bytes)
-            if count <= 0 then Chunk.empty else ByteChunk.wrap(java.util.Arrays.copyOf(bytes, count))
+            if count <= 0 then Bytes.empty else Bytes.wrap(java.util.Arrays.copyOf(bytes, count))
           ,
           read
         )

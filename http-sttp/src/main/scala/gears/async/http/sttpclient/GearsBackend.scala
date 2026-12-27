@@ -21,7 +21,7 @@ import gears.async.io.IpStreams
 import gears.async.io.RegularFiles
 import gears.async.io.Resolving
 import gears.async.streams.ByteSource
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -160,17 +160,17 @@ object GearsBackend:
 
   /** The response's body as a stream, for as long as `use` reads it; or as text, where the request was refused. */
   def asStream[T](
-      use: Stream[Chunk[Byte]] => Async ?=> T
+      use: Stream[Bytes] => Async ?=> T
   ): StreamResponseAs[Either[String, T], GearsStreams & Effect[Direct]] =
     sttp.client4.asStream[Direct, T, GearsStreams](GearsStreams)(use)
 
   /** The response's body as a stream, whatever its status. */
-  def asStreamAlways[T](use: Stream[Chunk[Byte]] => Async ?=> T): StreamResponseAs[T, GearsStreams & Effect[Direct]] =
+  def asStreamAlways[T](use: Stream[Bytes] => Async ?=> T): StreamResponseAs[T, GearsStreams & Effect[Direct]] =
     sttp.client4.asStreamAlways[Direct, T, GearsStreams](GearsStreams)(use)
 
   /** As `asStream`, with `use` told the response's status and headers. */
   def asStreamWithMetadata[T](
-      use: (Stream[Chunk[Byte]], ResponseMetadata) => Async ?=> T
+      use: (Stream[Bytes], ResponseMetadata) => Async ?=> T
   ): StreamResponseAs[Either[String, T], GearsStreams & Effect[Direct]] =
     sttp.client4.asStreamWithMetadata[Direct, T, GearsStreams](GearsStreams)(use)
 
@@ -235,7 +235,7 @@ object GearsBackend:
     case InputStreamBody(stream, _) =>
       try HttpBody.Bytes(stream.readAllBytes())
       finally stream.close()
-    case StreamBody(stream)  => HttpBody.Streamed(stream.asInstanceOf[Stream[Chunk[Byte]]])
+    case StreamBody(stream)  => HttpBody.Streamed(stream.asInstanceOf[Stream[Bytes]])
     case _: FileBody         => notYet("A body that is a file, where it is not the whole of a request or a part of one")
     case _: MultipartBody[?] => notYet("A body of several parts within another")
 
@@ -324,7 +324,7 @@ object GearsBackend:
         case Right(sent) => sent.get
 
   private final class Bodies(using Io[RegularFiles & BlockingOps], StreamApp.IoSupport)
-      extends BodyFromResponseAs[Direct, ByteSource, WebSocket, Stream[Chunk[Byte]]](using DirectMonad):
+      extends BodyFromResponseAs[Direct, ByteSource, WebSocket, Stream[Bytes]](using DirectMonad):
     protected def withReplayableBody(
         response: ByteSource,
         replayableBody: Either[Array[Byte], SttpFile]
@@ -337,7 +337,7 @@ object GearsBackend:
     protected def regularAsByteArray(response: ByteSource): Direct[Array[Byte]] = Http1.all(response)
     protected def regularAsFile(response: ByteSource, file: SttpFile): Direct[SttpFile] =
       PlatformFiles.kept(response, file)
-    protected def regularAsStream(response: ByteSource): Direct[(Stream[Chunk[Byte]], () => Direct[Unit])] =
+    protected def regularAsStream(response: ByteSource): Direct[(Stream[Bytes], () => Direct[Unit])] =
       (response.reads, () => ())
     protected def handleWS[T](
         responseAs: GenericWebSocketResponseAs[T, ?],

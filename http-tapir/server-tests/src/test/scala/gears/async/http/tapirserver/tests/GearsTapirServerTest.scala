@@ -10,7 +10,7 @@ import gears.async.http.direct.GearsStreams
 import gears.async.http.tapirserver.GearsServer
 import gears.async.io.Io
 import gears.async.io.nio.NioBackend
-import gears.async.streams.ByteChunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.tls.TlsTestSupport
@@ -208,7 +208,7 @@ class GearsTapirServerTest extends AsyncFunSuite with BeforeAndAfterAll:
                 .ticks(20.millis)(using Running.operations.nn)
                 .map: _ =>
                   made.incrementAndGet()
-                  ByteChunk.wrap(new Array[Byte](4096))
+                  Bytes.wrap(new Array[Byte](4096))
           ,
           "client disconnecting while its answer is written stops the answer being made"
         ): (_, baseUri) =>

@@ -7,8 +7,7 @@ import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
 import gears.async.io.SocketOption
 import gears.async.io.SocketOptions
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
@@ -28,7 +27,7 @@ class HttpConnectionSuite extends IoSuite:
 
   /** A body that is some bytes, and then fails. */
   private def failing: HttpBody =
-    val some = ByteChunk.wrap(Array.fill[Byte](1000)('a'))
+    val some = Bytes.wrap(Array.fill[Byte](1000)('a'))
     HttpBody.Streamed(Stream(some, some) ++ Stream.evalSink(throw new IllegalStateException("no more of it")))
 
   private val handler: HttpHandler = HttpHandler: request =>
@@ -153,8 +152,8 @@ class HttpConnectionSuite extends IoSuite:
     val waits = Future.Promise[Unit]()
     val gone = Future.Promise[Unit]()
     @volatile private var limit: FiniteDuration | Null = null
-    def readOrNull()(using Async): Chunk[Byte] | Null = under.readOrNull()
-    def write(bytes: Chunk[Byte])(using Async): Unit =
+    def readOrNull()(using Async): Bytes | Null = under.readOrNull()
+    def write(bytes: Bytes)(using Async): Unit =
       val allowed = limit
       if !stuck then under.write(bytes)
       else if allowed != null && allowed <= 2.seconds then throw new TimeoutException(s"nothing taken within $allowed")
@@ -185,7 +184,7 @@ class HttpConnectionSuite extends IoSuite:
         val serving = Future(Scope(HttpServer.serveConnection(server.secure(stuck), secure = true, handler)))
         val asking = Future(Scope:
           val connection = Tls.client(TlsFixtures.trusting).secure(near, "localhost")
-          connection.write(ByteChunk.wrap("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes("UTF-8")))
+          connection.write(Bytes.wrap("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes("UTF-8")))
           connection.readOrNull(): Unit)
         stuck.waits.asFuture.await
         serving.cancel()
@@ -207,7 +206,7 @@ class HttpConnectionSuite extends IoSuite:
         stuck.stuck = true
         HttpResponse(200, Nil, HttpBody.text("not taken"))
       val serving = Future(HttpServer.serveConnection(stuck, secure = false, handler))
-      val client = new Http2(near, client = true, Chunk.empty, 64 * 1024)
+      val client = new Http2(near, client = true, Bytes.empty, 64 * 1024)
       val asking =
         Future(client.exchange(HttpRequest("GET", "http", "localhost", "/", Nil, HttpBody.Empty)).status)
       stuck.waits.asFuture.await
@@ -286,7 +285,7 @@ class HttpConnectionSuite extends IoSuite:
               var chunk = server.readOrNull()
               while chunk != null do
                 for byte <- chunk.toArray do
-                  client.write(ByteChunk.wrap(Array(byte)))
+                  client.write(Bytes.wrap(Array(byte)))
                   summon[gears.async.AsyncOperations].sleep(20)
                 chunk = server.readOrNull()
             catch case _: IOException => ()
@@ -328,7 +327,7 @@ class HttpConnectionSuite extends IoSuite:
       }
   }
 
-  private val piece = ByteChunk.wrap(Array.fill[Byte](64 * 1024)('a'))
+  private val piece = Bytes.wrap(Array.fill[Byte](64 * 1024)('a'))
 
   /** What `connection` has to its end, counted, and whether that was an end, a failure, or nothing more for long enough
     * to say that nothing is coming.
@@ -360,7 +359,7 @@ class HttpConnectionSuite extends IoSuite:
     if how != "silent" then (read, how)
     else
       summon[gears.async.AsyncOperations].sleep(500)
-      try connection.write(ByteChunk.wrap(Array[Byte]('x')))
+      try connection.write(Bytes.wrap(Array[Byte]('x')))
       catch case _: IOException => ()
       (read, drained(connection)(1))
 
@@ -402,7 +401,7 @@ class HttpConnectionSuite extends IoSuite:
         val settings = HttpServer.Settings(writeTimeout = 200.millis)
         val serving = Future(HttpServer.serve(listener, large, settings = settings))
         val client = tcp.connect(listener.address.asInstanceOf[IpSocketAddress])
-        client.write(ByteChunk.wrap("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes("UTF-8")))
+        client.write(Bytes.wrap("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes("UTF-8")))
         val began = System.nanoTime()
         val result = ended.asFuture.await
         val took = (System.nanoTime() - began).nanos
@@ -442,7 +441,7 @@ class HttpConnectionSuite extends IoSuite:
         // As HTTP/1.0 is spoken, where a body with no length ends with the connection: an end would be the body's.
         def asked(target: String): String = Scope:
           val connection = tcp.connect(address)
-          connection.write(ByteChunk.wrap(s"GET $target HTTP/1.0\r\n\r\n".getBytes("UTF-8")))
+          connection.write(Bytes.wrap(s"GET $target HTTP/1.0\r\n\r\n".getBytes("UTF-8")))
           ending(connection)(1)
         assertEquals(asked("/whole"), "end")
         assertEquals(asked("/half"), "reset")

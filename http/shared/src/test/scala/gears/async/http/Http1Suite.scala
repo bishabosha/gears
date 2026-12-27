@@ -2,8 +2,7 @@ package gears.async.http
 
 import gears.async.Async
 import gears.async.default.given
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.net.Connection
 
 import java.io.ByteArrayOutputStream
@@ -16,12 +15,12 @@ class Http1Suite extends munit.FunSuite:
   private final class Wire(incoming: Seq[Array[Byte]]) extends Connection:
     private var left = incoming.toList
     private val out = new ByteArrayOutputStream
-    def readOrNull()(using Async): Chunk[Byte] | Null = left match
+    def readOrNull()(using Async): Bytes | Null = left match
       case Nil          => null
       case part :: rest =>
         left = rest
-        ByteChunk.wrap(part)
-    def write(bytes: Chunk[Byte])(using Async): Unit = out.write(bytes.toArray)
+        Bytes.wrap(part)
+    def write(bytes: Bytes)(using Async): Unit = out.write(bytes.toArray)
     def endOfOutput()(using Async): Unit = ()
     def abandon(): Unit = ()
     def reset(): Unit = ()
@@ -36,15 +35,15 @@ class Http1Suite extends munit.FunSuite:
   private final class Late(text: String, late: Int) extends Connection:
     private var at = 0
     private var failed = false
-    def readOrNull()(using Async): Chunk[Byte] | Null =
+    def readOrNull()(using Async): Bytes | Null =
       if at == late && !failed then
         failed = true
         throw new java.util.concurrent.TimeoutException("nothing in time")
       else if at == text.length then null
       else
         at += 1
-        ByteChunk.wrap(Array(text.charAt(at - 1).toByte))
-    def write(bytes: Chunk[Byte])(using Async): Unit = ()
+        Bytes.wrap(Array(text.charAt(at - 1).toByte))
+    def write(bytes: Bytes)(using Async): Unit = ()
     def endOfOutput()(using Async): Unit = ()
     def abandon(): Unit = ()
     def reset(): Unit = ()
@@ -231,8 +230,8 @@ class Http1Suite extends munit.FunSuite:
       writing.writeResponseHead(ResponseHead(201, Seq(Header("Transfer-Encoding", "chunked"))))
       val parts = List("in ", "", "chunks").iterator
       writing.writeChunkedBody(new gears.async.streams.ByteSource:
-        def readOrNull()(using Async): Chunk[Byte] | Null =
-          if parts.hasNext then ByteChunk.wrap(parts.next().getBytes(ISO_8859_1)) else null)
+        def readOrNull()(using Async): Bytes | Null =
+          if parts.hasNext then Bytes.wrap(parts.next().getBytes(ISO_8859_1)) else null)
 
       val reading = new Http1(byByte(out.written))
       val request = reading.readRequestHead().nn

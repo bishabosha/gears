@@ -7,11 +7,9 @@ import gears.async.CompletionGroup
 import gears.async.Future
 import gears.async.Semaphore
 import gears.async.cancellationScope
-import gears.async.streams.Binary
-import gears.async.streams.ByteChunk
 import gears.async.streams.ByteReader
 import gears.async.streams.ByteSource
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
@@ -74,9 +72,9 @@ final class Http2Refused(message: String) extends IOException(message)
 private[http] final class Http2(
     connection: Connection^,
     client: Boolean,
-    already: Chunk[Byte],
+    already: Bytes,
     maxHead: Int,
-    inbound: () -> ArrayDeque[Chunk[Byte]] = () => ArrayDeque[Chunk[Byte]]() // what each stream's data is kept in
+    inbound: () -> ArrayDeque[Bytes] = () => ArrayDeque[Bytes]() // what each stream's data is kept in
 ):
   import Http2.*
 
@@ -293,7 +291,7 @@ private[http] final class Http2(
       }
       if gone then fail(new IOException(s"The peer said nothing for $ping, and nothing to a ping for as long"))
       else if ask then
-        try write(Ping, 0, 0, ByteChunk.wrap(new Array[Byte](8)))
+        try write(Ping, 0, 0, Bytes.wrap(new Array[Byte](8)))
         catch case e: IOException => fail(e)
 
   private def waitingUntil(flow: Flow, limit: FiniteDuration | Null): Unit =
@@ -362,7 +360,7 @@ private[http] final class Http2(
     ((reader(at + 5) & 0x7f) << 24) | ((reader(at + 6) & 0xff) << 16) | ((reader(at + 7) & 0xff) << 8) |
       (reader(at + 8) & 0xff)
 
-  private def int(bytes: Chunk[Byte], at: Int): Int = Binary.decodeInt(bytes, at)
+  private def int(bytes: Bytes, at: Int): Int = bytes.intAt(at)
 
   /** Reads what goes on with a block of headers of `stream`, whose first frame is held and ends at `from`: until all of
     * it is held. It goes on in the frames that follow, and in nothing else.
@@ -435,7 +433,7 @@ private[http] final class Http2(
         quiet()
 
   /** The payload of a frame that may be padded, the padding left out. */
-  private def unpadded(flags: Int, payload: Chunk[Byte]): Chunk[Byte] =
+  private def unpadded(flags: Int, payload: Bytes): Bytes =
     if (flags & Padded) == 0 then payload
     else
       val length = payload.size
@@ -444,7 +442,7 @@ private[http] final class Http2(
       if padding >= length then error("A frame with more padding than there is of it", Protocol)
       payload.take(length - padding).drop(1)
 
-  private def frame(kind: Int, flags: Int, stream: Int, payload: Chunk[Byte])(using Async^): Unit = kind match
+  private def frame(kind: Int, flags: Int, stream: Int, payload: Bytes)(using Async^): Unit = kind match
     case Data =>
       if stream == 0 then error("Data that is of no stream", Protocol)
       val length = payload.size
@@ -453,7 +451,7 @@ private[http] final class Http2(
       if size == 0 && (flags & EndStream) == 0 then idle("data with nothing in it")
       // Kept until its stream's reader takes it: a little of it is copied, so that it does not keep all of what it
       // was read with.
-      val bytes = if size < Small then ByteChunk.wrap(data.toArray) else data
+      val bytes = if size < Small then Bytes.wrap(data.toArray) else data
       // The whole frame counts against what there was room for, its padding too.
       val unknown = synchronized {
         val flow = streams.get(stream)
@@ -525,7 +523,7 @@ private[http] final class Http2(
             0
       }
       if givenUp != null then givenUp.nn.cancel()
-      if refused != 0 then answer(ResetStream, 0, stream, Binary.encodeInt(refused))
+      if refused != 0 then answer(ResetStream, 0, stream, Bytes.fromInt(refused))
     case PriorityFrame =>
       if payload.size != 5 then error("A priority that is not one", FrameSize)
       idle("priorities")
@@ -578,7 +576,7 @@ private[http] final class Http2(
               case _ => () // what is not known
             at += 6
         }
-        answer(Settings, Ack, 0, Chunk.empty)
+        answer(Settings, Ack, 0, Bytes.empty)
     case PushPromise => error("A push, which was not asked for", Protocol)
     case Ping        =>
       if payload.size != 8 then error("A ping that is not one", FrameSize)
@@ -632,7 +630,7 @@ private[http] final class Http2(
     * being stopped (`stoppable`). Where it is given none, a cancelled writer is not kept waiting on the peer: the write
     * is interrupted, and if that cut a frame short the connection is given up, for all who wait on it, and reset.
     */
-  private def put(made: => Chunk[Byte])(using Async^): Unit =
+  private def put(made: => Bytes)(using Async^): Unit =
     val guard = writing.acquire()
     var whole = false
     try
@@ -670,7 +668,7 @@ private[http] final class Http2(
     * being stopped (`stoppable`) no more than a little: it then fails with a `TimeoutException`, as it does where the
     * other is up, and the connection is reset. It is only the write that is given up so, and not whoever asked for it.
     */
-  private def writeInTime(frames: Chunk[Byte])(using Async^): Unit =
+  private def writeInTime(frames: Bytes)(using Async^): Unit =
     val group = CompletionGroup()
     val late = synchronized {
       underWay = group
@@ -705,14 +703,14 @@ private[http] final class Http2(
       if due != null then due.cancel()
 
   // Whole frames that are to be written by whoever next has the turn to write, or has it now: under the lock.
-  private var owed = Chunk.empty[Byte]
+  private var owed = Bytes.empty
   private var owedWithin = Notice // how long the peer has to take them in: the longest any of them was given
 
   /** Has `frames` written, whether or not the caller is cancelled, and without waiting for the turn to write: whoever
     * has it writes them when it is done. What is said of a stream that is let go of, which is most often because
     * whoever asked for it was cancelled.
     */
-  private def owe(frames: Chunk[Byte], within: FiniteDuration = Notice)(using Async^): Unit =
+  private def owe(frames: Bytes, within: FiniteDuration = Notice)(using Async^): Unit =
     synchronized {
       owed = owed ++ frames
       if within > owedWithin then owedWithin = within
@@ -731,7 +729,7 @@ private[http] final class Http2(
           try
             val (frames, within) = synchronized {
               val taken = (owed, owedWithin)
-              owed = Chunk.empty
+              owed = Bytes.empty
               owedWithin = Notice
               taken
             }
@@ -751,7 +749,7 @@ private[http] final class Http2(
           finally guard.release()
 
   /** A frame: the nine bytes that say what it is, and then `payload` as it is. */
-  private def framed(kind: Int, flags: Int, stream: Int, payload: Chunk[Byte]): Chunk[Byte] =
+  private def framed(kind: Int, flags: Int, stream: Int, payload: Bytes): Bytes =
     val length = payload.size
     val head = new Array[Byte](9)
     head(0) = (length >>> 16).toByte
@@ -763,15 +761,15 @@ private[http] final class Http2(
     head(6) = (stream >>> 16).toByte
     head(7) = (stream >>> 8).toByte
     head(8) = stream.toByte
-    ByteChunk.wrap(head) ++ payload
+    Bytes.wrap(head) ++ payload
 
-  private def write(kind: Int, flags: Int, stream: Int, payload: Chunk[Byte])(using Async^): Unit =
+  private def write(kind: Int, flags: Int, stream: Int, payload: Bytes)(using Async^): Unit =
     put(framed(kind, flags, stream, payload))
 
   /** Writes a frame that answers one of the peer's. It is the peer's to have, whoever read what it answers: where that
     * one is cancelled before it has the turn to write, whoever has the turn writes it.
     */
-  private def answer(kind: Int, flags: Int, stream: Int, payload: Chunk[Byte])(using Async^): Unit =
+  private def answer(kind: Int, flags: Int, stream: Int, payload: Bytes)(using Async^): Unit =
     val frames = framed(kind, flags, stream, payload)
     try put(frames)
     catch
@@ -785,7 +783,7 @@ private[http] final class Http2(
       refusing = true
       lastPeerStream
     }
-    write(GoAway, 0, 0, Binary.encodeInt(last) ++ Binary.encodeInt(code))
+    write(GoAway, 0, 0, Bytes.fromInt(last) ++ Bytes.fromInt(code))
 
   /** Writes a block of headers, in as many frames as the peer's frames take it in: one after another, with nothing
     * between them.
@@ -803,10 +801,10 @@ private[http] final class Http2(
       }
 
   /** The frames of a block of headers. With the turn to write: they are read in the order they are made in. */
-  private def block(stream: Int, headers: Seq[Header], last: Boolean): Chunk[Byte] =
-    var block = ByteChunk.wrap(encoder.encode(headers))
+  private def block(stream: Int, headers: Seq[Header], last: Boolean): Bytes =
+    var block = Bytes.wrap(encoder.encode(headers))
     val most = synchronized(peerFrame)
-    var frames = Chunk.empty[Byte]
+    var frames = Bytes.empty
     var first = true
     while first || block.nonEmpty do
       val (piece, rest) = block.splitAt(most)
@@ -817,7 +815,7 @@ private[http] final class Http2(
     frames
 
   /** Writes `bytes` as the data of `flow`, as the peer has room for it, waiting where it has none. */
-  private def putData(flow: Flow, bytes: Chunk[Byte], last: Boolean)(using Async^): Unit =
+  private def putData(flow: Flow, bytes: Bytes, last: Boolean)(using Async^): Unit =
     var left = bytes
     while left.nonEmpty do
       // A head that was held for this is not kept waiting for room that the peer has yet to make.
@@ -904,23 +902,23 @@ private[http] final class Http2(
         if flow.reset != null then throw flow.reset.nn
         if failure != null then throw failure.nn
       }
-      send(flow)(ahead(flow) ++ framed(Data, EndStream, flow.id, Chunk.empty))
+      send(flow)(ahead(flow) ++ framed(Data, EndStream, flow.id, Bytes.empty))
       synchronized(flow.sent = true)
 
   /** Writes frames of `flow`'s data. Those of a stream that has a time of its own do not wait for the turn to write,
     * which another may have for as long as the peer takes nothing: they are owed, and go out after what is being
     * written. Such a stream has no head held, which would have to be made with the turn.
     */
-  private def send(flow: Flow)(made: => Chunk[Byte])(using Async^): Unit =
+  private def send(flow: Flow)(made: => Bytes)(using Async^): Unit =
     val own = synchronized(flow.sendWithin)
     if own == null || flow.ahead != null then put(made) else owe(made, own)
 
   /** The head that was held for the first of `flow`'s data, if one was, as its frames: held no more. With the turn to
     * write.
     */
-  private def ahead(flow: Flow): Chunk[Byte] =
+  private def ahead(flow: Flow): Bytes =
     val held = flow.ahead
-    if held == null then Chunk.empty
+    if held == null then Bytes.empty
     else
       flow.ahead = null
       block(flow.id, held, last = false)
@@ -939,7 +937,7 @@ private[http] final class Http2(
           throw e
 
   /** The frames that say so, of the stream and of the connection, where it is worth telling: they are to be written. */
-  private def credited(flow: Flow | Null, count: Int): (Chunk[Byte], Chunk[Byte]) =
+  private def credited(flow: Flow | Null, count: Int): (Bytes, Bytes) =
     val (ofStream, ofAll) = synchronized {
       consumed += count
       val ofAll = if consumed >= ConnectionWindow / 2 then consumed else 0
@@ -956,16 +954,16 @@ private[http] final class Http2(
             give
       (ofStream, ofAll)
     }
-    def update(stream: Int, more: Int): Chunk[Byte] =
-      if more > 0 then framed(WindowUpdate, 0, stream, Binary.encodeInt(more)) else Chunk.empty
-    (if flow == null then Chunk.empty else update(flow.id, ofStream), update(0, ofAll))
+    def update(stream: Int, more: Int): Bytes =
+      if more > 0 then framed(WindowUpdate, 0, stream, Bytes.fromInt(more)) else Bytes.empty
+    (if flow == null then Bytes.empty else update(flow.id, ofStream), update(0, ofAll))
 
   /** What the peer sends of a stream, as it comes. */
   private final class Body(flow: Flow, tunnel: Boolean = false) extends ReceivedBody:
     def trailers: Seq[Header] =
       Http2.this.synchronized(if flow.inbound.isEmpty && flow.ended then flow.trailers else Nil)
 
-    def readOrNull()(using Async^): Chunk[Byte] | Null =
+    def readOrNull()(using Async^): Bytes | Null =
       // A body has the time its client gives bodies, and a protocol's stream what it was given itself, if any.
       if !tunnel then waitingUntil(flow, bodyWithin)
       else
@@ -1001,15 +999,15 @@ private[http] final class Http2(
 
   /** Where a body is written, as the data of a stream. */
   private final class Sink(flow: Flow) extends Http1.Framed:
-    def write(bytes: Chunk[Byte])(using Async^): Unit =
+    def write(bytes: Bytes)(using Async^): Unit =
       if bytes.nonEmpty then putData(flow, bytes, last = false)
     def end(trailers: Seq[Header] = Nil)(using Async^): Unit =
       val sent = plain(trailers)
-      if sent.isEmpty then putData(flow, Chunk.empty, last = true)
+      if sent.isEmpty then putData(flow, Bytes.empty, last = true)
       else
         if flow.ahead != null then put(ahead(flow))
         putHeaders(flow.id, sent, last = true)
-    override def endWith(last: Chunk[Byte], trailers: Seq[Header])(using Async^): Unit =
+    override def endWith(last: Bytes, trailers: Seq[Header])(using Async^): Unit =
       if plain(trailers).isEmpty then putData(flow, last, last = true) else super.endWith(last, trailers)
 
   /** A stream as a connection, for the protocol it was asked for as: what is read is what the peer sends of it, and
@@ -1021,13 +1019,13 @@ private[http] final class Http2(
     */
   private final class Tunnel(flow: Flow) extends Connection:
     private val source = new Body(flow, tunnel = true)
-    def readOrNull()(using Async^): Chunk[Byte] | Null = source.readOrNull()
-    def write(bytes: Chunk[Byte])(using Async^): Unit =
+    def readOrNull()(using Async^): Bytes | Null = source.readOrNull()
+    def write(bytes: Bytes)(using Async^): Unit =
       if Http2.this.synchronized(flow.sent) then
         throw new IOException("Nothing more is written of a stream that was ended")
       if bytes.nonEmpty then putData(flow, bytes, last = false)
     def endOfOutput()(using Async^): Unit =
-      if !Http2.this.synchronized(flow.sent) then putData(flow, Chunk.empty, last = true)
+      if !Http2.this.synchronized(flow.sent) then putData(flow, Bytes.empty, last = true)
     def abandon(): Unit = Http2.this.synchronized { flow.dropped = true }
     def reset(): Unit = Http2.this.synchronized { flow.dropped = true }
     def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = connection.localAddress
@@ -1064,25 +1062,25 @@ private[http] final class Http2(
         // Told unless both ends have sent all they will: a stream one end has not ended is cut, and is said to be.
         ((flow.dropped || !(flow.ended && flow.sent)) && flow.reset == null && failure == null, left)
     }
-    val reset = if tell then framed(ResetStream, 0, flow.id, Binary.encodeInt(code)) else Chunk.empty
-    val room = if left > 0 then credited(null, left)._2 else Chunk.empty
+    val reset = if tell then framed(ResetStream, 0, flow.id, Bytes.fromInt(code)) else Bytes.empty
+    val room = if left > 0 then credited(null, left)._2 else Bytes.empty
     owe(reset ++ room)
     told()
 
   private def start()(using Async^): Unit =
-    var settings = Chunk.empty[Byte]
+    var settings = Bytes.empty
     def setting(id: Int, value: Int): Unit =
-      settings = settings ++ ByteChunk.wrap(Array((id >>> 8).toByte, id.toByte)) ++ Binary.encodeInt(value)
+      settings = settings ++ Bytes.wrap(Array((id >>> 8).toByte, id.toByte)) ++ Bytes.fromInt(value)
     if client then setting(2, 0) // nothing is to be pushed
     else
       setting(3, Streams)
       if tunnelling then setting(8, 1) // a stream may be asked for as another protocol's
     setting(4, Window)
     setting(6, maxHead)
-    val preface = if client then ByteChunk.wrap(Preface) else Chunk.empty
+    val preface = if client then Bytes.wrap(Preface) else Bytes.empty
     put(
       preface ++ framed(Settings, 0, 0, settings) ++
-        framed(WindowUpdate, 0, 0, Binary.encodeInt(ConnectionWindow - DefaultWindow))
+        framed(WindowUpdate, 0, 0, Bytes.fromInt(ConnectionWindow - DefaultWindow))
     )
 
   // ---- A client's
@@ -1322,7 +1320,7 @@ private[http] final class Http2(
     request match
       case None =>
         // Not a request: the stream is given up, and the connection is not.
-        write(ResetStream, 0, flow.id, Binary.encodeInt(Protocol))
+        write(ResetStream, 0, flow.id, Bytes.fromInt(Protocol))
       case Some((request, body)) =>
         // The request's own scope: its body is of it, and so may its answer be, which is written before it ends.
         Scope:
@@ -1377,7 +1375,7 @@ private[http] final class Http2(
 private[http] object Http2:
 
   /** Whether `bytes` are those a client's connection begins with, as far as they go. */
-  private[http] def prefaced(bytes: Chunk[Byte]): Boolean =
+  private[http] def prefaced(bytes: Bytes): Boolean =
     val count = math.min(bytes.size, Preface.length)
     var i = 0
     while i < count && bytes(i) == Preface(i) do i += 1

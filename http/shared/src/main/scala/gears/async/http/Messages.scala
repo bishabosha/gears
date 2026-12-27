@@ -3,9 +3,9 @@ package gears.async.http
 import gears.async.Async
 import gears.async.io.IpSocketAddress
 import gears.async.io.UnixAddress
-import gears.async.streams.ByteChunk
+import gears.async.streams
 import gears.async.streams.ByteSource
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Pipe
 import gears.async.streams.Scope
 import gears.async.streams.Stream
@@ -70,7 +70,7 @@ object ReceivedBody:
     /** Whether more was read than there may be. */
     def exceeded: Boolean = limit.exceeded
 
-    def readOrNull()(using Async^): Chunk[Byte] | Null =
+    def readOrNull()(using Async^): Bytes | Null =
       val chunk = body.readOrNull()
       if chunk == null then null else limit(chunk)
 
@@ -78,7 +78,7 @@ object ReceivedBody:
 
   /** What is read from `source`, with what trailed `from`: for a body that is `from` read some other way. */
   def apply(source: ByteSource^, from: ByteSource^): ReceivedBody^{source, from} = new ReceivedBody:
-    def readOrNull()(using Async^): Chunk[Byte] | Null = source.readOrNull()
+    def readOrNull()(using Async^): Bytes | Null = source.readOrNull()
     def trailers: Seq[Header] = ReceivedBody.trailers(from)
 
 /** What a request has for a body where it is its head alone: no body is there to be read from it. */
@@ -217,7 +217,7 @@ private[http] final class Lent(body: ByteSource^) extends ReceivedBody:
   private var over = false
   private var underWay = 0
 
-  def readOrNull()(using Async^): Chunk[Byte] | Null =
+  def readOrNull()(using Async^): Bytes | Null =
     synchronized {
       if over then throw new IllegalStateException("The body of a request that has been answered is not read")
       underWay += 1
@@ -246,15 +246,15 @@ sealed trait HttpBody:
   def length: Option[Long]
 
   /** The bytes it is, as they are written. */
-  def chunks: Stream[Chunk[Byte]]^{this}
+  def chunks: Stream[Bytes]^{this}
 
   /** It with its bytes through `pipe`, told and trailed as it was. Bytes that are at hand are put through at once, and
     * are at hand still; what is made as it is written is put through as it is made, and is of no length that is known.
     */
-  def through[C^](pipe: Pipe[Chunk[Byte], Chunk[Byte], C])(using Async^): HttpBody^{this, C}
+  def through[C^](pipe: Pipe[Bytes, Bytes, C])(using Async^): HttpBody^{this, C}
 
   /** The bytes it is, where they are at hand before it is written: `null` where it is made as it is written. */
-  private[http] def atHand: Chunk[Byte] | Null = null
+  private[http] def atHand: Bytes | Null = null
 
   /** Whether it is made as it is written, and so may yet read the request it answers. */
   private[http] def made: Boolean = false
@@ -294,7 +294,7 @@ object HttpBody:
     private var read = 0L
     @volatile var exceeded = false
 
-    def apply(chunk: Chunk[Byte]): Chunk[Byte] =
+    def apply(chunk: streams.Bytes): streams.Bytes =
       read += chunk.size
       if read > most then
         exceeded = true
@@ -307,55 +307,56 @@ object HttpBody:
     * (`body.through(HttpBody.limit(most))`). Each run of it counts anew. What a server reads of a request is so limited
     * (`HttpServer.Settings.maxBody`).
     */
-  def limit(most: Long): Pipe[Chunk[Byte], Chunk[Byte], {}] = upstream =>
-    Stream.withEmitter[Chunk[Byte]] { emit =>
+  def limit(most: Long): Pipe[streams.Bytes, streams.Bytes, {}] = upstream =>
+    Stream.withEmitter[streams.Bytes] { emit =>
       val count = new Limit(most)
       upstream.foreach(chunk => emit(count(chunk)))
     }
 
   // What `pipe` makes of bytes that are at hand, at hand.
-  private def at[C^](bytes: Chunk[Byte], pipe: Pipe[Chunk[Byte], Chunk[Byte], C])(using Async^): HttpBody =
-    var whole = Chunk.empty[Byte]
+  private def at[C^](bytes: streams.Bytes, pipe: Pipe[streams.Bytes, streams.Bytes, C])(using Async^): HttpBody =
+    var whole = streams.Bytes.empty
     pipe(Stream(bytes)).foreach(made => whole = whole ++ made)
     Bytes(whole.toArray)
 
   case object Empty extends HttpBody:
     def length: Option[Long] = Some(0L)
-    def chunks: Stream[Chunk[Byte]] = Stream()
-    def through[C^](pipe: Pipe[Chunk[Byte], Chunk[Byte], C])(using Async^): HttpBody^{C} = at(Chunk.empty, pipe)
-    override private[http] def atHand: Chunk[Byte] | Null = Chunk.empty
+    def chunks: Stream[streams.Bytes] = Stream()
+    def through[C^](pipe: Pipe[streams.Bytes, streams.Bytes, C])(using Async^): HttpBody^{C} =
+      at(streams.Bytes.empty, pipe)
+    override private[http] def atHand: streams.Bytes | Null = streams.Bytes.empty
 
   /** These bytes. */
   final case class Bytes(bytes: Array[Byte]) extends HttpBody:
     def length: Option[Long] = Some(bytes.length.toLong)
-    def chunks: Stream[Chunk[Byte]] = Stream(ByteChunk.wrap(bytes))
-    def through[C^](pipe: Pipe[Chunk[Byte], Chunk[Byte], C])(using Async^): HttpBody^{C} =
-      at(ByteChunk.wrap(bytes), pipe)
-    override private[http] def atHand: Chunk[Byte] | Null = ByteChunk.wrap(bytes)
+    def chunks: Stream[streams.Bytes] = Stream(streams.Bytes.wrap(bytes))
+    def through[C^](pipe: Pipe[streams.Bytes, streams.Bytes, C])(using Async^): HttpBody^{C} =
+      at(streams.Bytes.wrap(bytes), pipe)
+    override private[http] def atHand: streams.Bytes | Null = streams.Bytes.wrap(bytes)
 
   /** What is read from `source`, to its end: of `size` bytes, if that is known. */
   final case class Source(source: ByteSource^, size: Option[Long] = None) extends HttpBody:
     def length: Option[Long] = size
-    def chunks: Stream[Chunk[Byte]]^{this} = source.reads
-    def through[C^](pipe: Pipe[Chunk[Byte], Chunk[Byte], C])(using Async^): HttpBody^{this, C} =
+    def chunks: Stream[streams.Bytes]^{this} = source.reads
+    def through[C^](pipe: Pipe[streams.Bytes, streams.Bytes, C])(using Async^): HttpBody^{this, C} =
       Streamed(pipe(chunks))
     override private[http] def made: Boolean = true
 
   /** What `stream` emits, to its end: of `size` bytes, if that is known. */
-  final case class Streamed(stream: Stream[Chunk[Byte]]^, size: Option[Long] = None) extends HttpBody:
+  final case class Streamed(stream: Stream[streams.Bytes]^, size: Option[Long] = None) extends HttpBody:
     def length: Option[Long] = size
-    def chunks: Stream[Chunk[Byte]]^{this} = stream
-    def through[C^](pipe: Pipe[Chunk[Byte], Chunk[Byte], C])(using Async^): HttpBody^{this, C} =
+    def chunks: Stream[streams.Bytes]^{this} = stream
+    def through[C^](pipe: Pipe[streams.Bytes, streams.Bytes, C])(using Async^): HttpBody^{this, C} =
       Streamed(pipe(stream))
     override private[http] def made: Boolean = true
 
   /** `body`, with `after` told how writing it went, once it is written or has failed. */
   final case class Listened(body: HttpBody^, after: Try[Unit] => Async^ ?=> Unit) extends HttpBody:
     def length: Option[Long] = body.length
-    def chunks: Stream[Chunk[Byte]]^{this} = body.chunks
-    def through[C^](pipe: Pipe[Chunk[Byte], Chunk[Byte], C])(using Async^): HttpBody^{this, C} =
+    def chunks: Stream[streams.Bytes]^{this} = body.chunks
+    def through[C^](pipe: Pipe[streams.Bytes, streams.Bytes, C])(using Async^): HttpBody^{this, C} =
       Listened(body.through(pipe), after)
-    override private[http] def atHand: Chunk[Byte] | Null = body.atHand
+    override private[http] def atHand: streams.Bytes | Null = body.atHand
     override private[http] def made: Boolean = body.made
     override private[http] def written(result: Try[Unit])(using Async^): Unit =
       body.written(result)
@@ -368,10 +369,10 @@ object HttpBody:
     */
   final case class Trailed(body: HttpBody^, trailers: () => Seq[Header]) extends HttpBody:
     def length: Option[Long] = None // which is what has it sent in chunks
-    def chunks: Stream[Chunk[Byte]]^{this} = body.chunks
-    def through[C^](pipe: Pipe[Chunk[Byte], Chunk[Byte], C])(using Async^): HttpBody^{this, C} =
+    def chunks: Stream[streams.Bytes]^{this} = body.chunks
+    def through[C^](pipe: Pipe[streams.Bytes, streams.Bytes, C])(using Async^): HttpBody^{this, C} =
       Trailed(body.through(pipe), trailers)
-    override private[http] def atHand: Chunk[Byte] | Null = body.atHand
+    override private[http] def atHand: streams.Bytes | Null = body.atHand
     override private[http] def made: Boolean = body.made
     override private[http] def written(result: Try[Unit])(using Async^): Unit = body.written(result)
     override private[http] def trailing: Seq[Header] = body.trailing ++ trailers()
@@ -383,9 +384,9 @@ object HttpBody:
     */
   final case class Upgrade(run: (Connection^, Async^) => Unit) extends HttpBody:
     def length: Option[Long] = None
-    def chunks: Stream[Chunk[Byte]]^{this} = Stream.eval[Chunk[Byte]]:
+    def chunks: Stream[streams.Bytes]^{this} = Stream.eval[streams.Bytes]:
       throw new IllegalStateException("A change of protocol is not a body to be written")
-    def through[C^](pipe: Pipe[Chunk[Byte], Chunk[Byte], C])(using Async^): HttpBody^{this, C} = this
+    def through[C^](pipe: Pipe[streams.Bytes, streams.Bytes, C])(using Async^): HttpBody^{this, C} = this
 
   /** A body that is `text`, as UTF-8. */
   def text(text: String): HttpBody = Bytes(text.getBytes("UTF-8"))

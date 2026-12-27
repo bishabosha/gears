@@ -2,8 +2,7 @@ package gears.async.http
 
 import gears.async.Async
 import gears.async.Future
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.uninterruptible
 
 import java.io.IOException
@@ -25,12 +24,12 @@ private[http] object Zlib:
     /** What `bytes` come to, with all that came before: everything that can be told of them so far. One that reads
       * reads no further than the end of what was compressed.
       */
-    def apply(bytes: Array[Byte])(using Async): Chunk[Byte]
+    def apply(bytes: Array[Byte])(using Async): Bytes
 
     /** There is no more. Of one that writes, this is what was still held back; one that reads fails, with an
       * `IOException`, if it has not read the end of what was compressed.
       */
-    def end()(using Async): Chunk[Byte]
+    def end()(using Async): Bytes
 
     /** Of one that reads: whether it has read the end of what was compressed. */
     def ended: Boolean = false
@@ -57,7 +56,7 @@ private[http] object Zlib:
     override def sum: Long = crc.asInstanceOf[Double].toLong
 
     private var stream: js.Dynamic | Null = null
-    private var out = Chunk.empty[Byte]
+    private var out = Bytes.empty
     private var fed = 0L // how much was written to it before the piece it was last given
     private var rest = 0
     private var failure: Throwable | Null = null
@@ -76,7 +75,7 @@ private[http] object Zlib:
         val made = make()
         val onData: js.Function1[Uint8Array, Unit] = data =>
           if sumOut then crc = zlib.crc32(data, crc)
-          out = out ++ ByteChunk.wrap(new Int8Array(data.buffer, data.byteOffset, data.length).toArray)
+          out = out ++ Bytes.wrap(new Int8Array(data.buffer, data.byteOffset, data.length).toArray)
         val onError: js.Function1[js.Dynamic, Unit] = error =>
           if failure == null then failure = new IOException(s"What was compressed cannot be read: ${error.message}")
           settle()
@@ -89,7 +88,7 @@ private[http] object Zlib:
       * also where whoever waits is cancelled, as where compressing is a call that returns: it takes no longer than the
       * work, and one that was left would end the wait for the piece after it, with that one's bytes yet to come.
       */
-    private def step(ask: (js.Dynamic, js.Function0[Unit]) => Unit)(using Async): Chunk[Byte] =
+    private def step(ask: (js.Dynamic, js.Function0[Unit]) => Unit)(using Async): Bytes =
       val failed = failure
       if failed != null then throw failed
       val done = Future.Promise[Unit]()
@@ -98,11 +97,11 @@ private[http] object Zlib:
       ask(open(), onDone)
       uninterruptible(done.asFuture.await)
       val made = out
-      out = Chunk.empty
+      out = Bytes.empty
       made
 
-    def apply(bytes: Array[Byte])(using Async): Chunk[Byte] =
-      if bytes.isEmpty then Chunk.empty
+    def apply(bytes: Array[Byte])(using Async): Bytes =
+      if bytes.isEmpty then Bytes.empty
       else
         val piece = buffer(bytes)
         if sumIn then crc = zlib.crc32(piece, crc)
@@ -115,9 +114,9 @@ private[http] object Zlib:
         else fed += bytes.length
         made
 
-    def end()(using Async): Chunk[Byte] =
+    def end()(using Async): Bytes =
       // Ended, the stream says whether what it read was whole: its end, or an error.
-      val made = if ended then Chunk.empty[Byte]
+      val made = if ended then Bytes.empty
       else
         step { (stream, done) =>
           stream.once("end", done)

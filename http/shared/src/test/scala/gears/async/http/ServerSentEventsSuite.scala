@@ -7,8 +7,7 @@ import gears.async.default.given
 import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.tcp
@@ -20,9 +19,9 @@ import scala.concurrent.duration.*
 /** Events sent by a server: as bytes, read back, and from a server to a client over TCP on the loopback. */
 class ServerSentEventsSuite extends IoSuite:
 
-  private def bytes(text: String): Chunk[Byte] = ByteChunk.wrap(text.getBytes("UTF-8"))
+  private def bytes(text: String): Bytes = Bytes.wrap(text.getBytes("UTF-8"))
 
-  private def decoded(chunks: Chunk[Byte]*)(using Async): List[ServerSentEvent] =
+  private def decoded(chunks: Bytes*)(using Async): List[ServerSentEvent] =
     ServerSentEvents.decode(Stream(chunks*)).runToList
 
   test("an event is written a line to each line of its data, and read back as it was") {
@@ -58,7 +57,7 @@ class ServerSentEventsSuite extends IoSuite:
       val whole = decoded(bytes(text))
       assertEquals(whole, expected)
       // Wherever it is cut: between the bytes of a character, and between a carriage return and its line feed.
-      val byByte = decoded(text.getBytes("UTF-8").toSeq.map(b => ByteChunk.wrap(Array(b)))*)
+      val byByte = decoded(text.getBytes("UTF-8").toSeq.map(b => Bytes.wrap(Array(b)))*)
       assertEquals(byByte, expected)
   }
 

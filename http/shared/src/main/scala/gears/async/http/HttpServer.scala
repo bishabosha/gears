@@ -8,7 +8,7 @@ import gears.async.io.Interface
 import gears.async.io.Io
 import gears.async.streams.Alarm
 import gears.async.streams.ByteSource
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
@@ -333,7 +333,7 @@ object HttpServer:
     val agreed = connection match
       case secured: SecureConnection => secured.protocol.contains("h2")
       case _                         => false
-    var seen = Chunk.empty[Byte]
+    var seen = Bytes.empty
     var matching = !secure && !agreed
     while matching && seen.size < Http2.Preface.length do
       val chunk = connection.readOrNull()
@@ -570,7 +570,7 @@ object HttpServer:
       else
         ReceivedBody(
           new ByteSource:
-            def readOrNull()(using Async^): Chunk[Byte] | Null =
+            def readOrNull()(using Async^): Bytes | Null =
               if waiting then
                 waiting = false
                 http.writeResponseHead(ResponseHead(100, Nil))
@@ -591,7 +591,7 @@ object HttpServer:
         // With what trailed the body, which is the body's to say.
         ReceivedBody(
           new ByteSource:
-            def readOrNull()(using Async^): Chunk[Byte] | Null =
+            def readOrNull()(using Async^): Bytes | Null =
               val chunk = body.readOrNull()
               if chunk == null then bodyRead()
               chunk

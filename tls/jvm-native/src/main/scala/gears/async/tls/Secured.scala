@@ -5,8 +5,7 @@ import gears.async.Semaphore
 import gears.async.io.Interface
 import gears.async.io.Io
 import gears.async.streams.Buffers
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Held
 import gears.async.streams.Opening
 import gears.async.streams.Scope
@@ -143,9 +142,9 @@ private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held
         throw failure
     finally turn.release()
 
-  def readOrNull()(using Async^): Chunk[Byte] | Null =
-    var result: Chunk[Byte] | Null = null
-    readBuffer(bytes => result = ByteChunk.fromBuffer(bytes))
+  def readOrNull()(using Async^): Bytes | Null =
+    var result: Bytes | Null = null
+    readBuffer(bytes => result = Bytes.fromBuffer(bytes))
     result
 
   /** Writes from `src` as it is: the engine encrypts from it into its own buffer. */
@@ -165,7 +164,7 @@ private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held
           flush() // which is also what makes the engine room, where it took nothing
       finally turn.release()
 
-  def write(bytes: Chunk[Byte])(using Async^): Unit =
+  def write(bytes: Bytes)(using Async^): Unit =
     if bytes.nonEmpty then writeBuffer(ByteBuffer.wrap(bytes.toArray))
 
   def abandon(): Unit = under.abandon()

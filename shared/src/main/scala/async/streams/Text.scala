@@ -7,23 +7,15 @@ import java.nio.charset.CodingErrorAction
 
 import language.experimental.captureChecking
 
-/** Text as chunks of bytes. */
+/** Text, of a stream of bytes. What is whole already is `Bytes.encode` and its `decode`. */
 object Text:
-
-  /** `text` encoded in `charset`: what `decode` reads. */
-  def encode(text: String, charset: Charset): Chunk[Byte] = ByteChunk.wrap(text.getBytes(charset))
-
-  /** `bytes` decoded as text in `charset`. They are taken to be whole: a character cut at either end is malformed. */
-  def decode(bytes: Chunk[Byte], charset: Charset): String = bytes match
-    case leaf: Chunk.Bytes => leaf.decode(charset) // one array: decoded where it is
-    case _                 => new String(bytes.toArray, charset)
 
   /** The text of a stream of bytes in `charset`, which arrives cut anywhere: a character cut across chunks is kept
     * until the rest of it comes, and emitted with the text that follows. Nothing is emitted for a chunk that completed
     * no character. Bytes that are no character, and a character the stream ends within, are each the replacement
     * character.
     */
-  def decoding(charset: Charset)(chunks: Stream[Chunk[Byte]]^): Stream[String]^{chunks} =
+  def decoding(charset: Charset)(chunks: Stream[Bytes]^): Stream[String]^{chunks} =
     Stream.withEmitter[String] { emit =>
       val decoder = charset
         .newDecoder()

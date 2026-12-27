@@ -7,7 +7,7 @@ import gears.async.http.direct.DirectMonad
 import gears.async.io.Io
 import gears.async.io.RegularFiles
 import gears.async.streams.ByteSource
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -56,7 +56,7 @@ private[sttpclient] object PlatformFiles:
     val length = from.size
     val in = file.open(from.toPath.toString)
     var at = 0L
-    val stream = Stream.untilNull[Chunk[Byte]]:
+    val stream = Stream.untilNull[Bytes]:
       if at >= length then null
       else
         val bytes = in.read(at, math.min(in.bufferSize.toLong, length - at).toInt)

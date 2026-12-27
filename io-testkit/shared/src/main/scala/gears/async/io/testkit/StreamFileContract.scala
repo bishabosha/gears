@@ -3,11 +3,10 @@ package testkit
 
 import gears.async.Async
 import gears.async.Future
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
-import gears.async.streams.Text
 import gears.async.streams.files.file
 
 import java.nio.ByteBuffer
@@ -20,13 +19,13 @@ trait StreamFileContract extends FileSystemFixture {
   private given StreamApp.IoSupport:
     object console extends Console:
       def printLine(msg: String)(using Async): Unit = ()
-      def input: gears.async.streams.Stream[gears.async.streams.Chunk[Byte]] = gears.async.streams.Stream.empty
+      def input: gears.async.streams.Stream[gears.async.streams.Bytes] = gears.async.streams.Stream.empty
       def charset: java.nio.charset.Charset = java.nio.charset.StandardCharsets.UTF_8
     def buffers()(using Scope, Async): Int => ByteBuffer =
       BufferArena.open().allocate
 
-  private def encoded(text: String): Chunk[Byte] = Text.encode(text, StandardCharsets.UTF_8)
-  private def decoded(bytes: Chunk[Byte]): String = Text.decode(bytes, StandardCharsets.UTF_8)
+  private def encoded(text: String): Bytes = Bytes.encode(text, StandardCharsets.UTF_8)
+  private def decoded(bytes: Bytes): String = bytes.decode(StandardCharsets.UTF_8)
 
   test("a stream written to a file is the file, read back as a stream a buffer's worth at a time") {
     withTempDir { dir =>
@@ -45,7 +44,7 @@ trait StreamFileContract extends FileSystemFixture {
           val chunks = in.reads().runToList
           assert(chunks.forall(c => c.size > 0 && c.size <= 1024), chunks.map(_.size).toString)
           assertEquals(chunks.map(decoded).mkString, parts.mkString)
-          assertEquals(decoded(in.reads(from = 5006).runToList.foldLeft(Chunk.empty[Byte])(_ ++ _)), " last")
+          assertEquals(decoded(in.reads(from = 5006).runToList.foldLeft(Bytes.empty)(_ ++ _)), " last")
         }
       }
     }
@@ -119,7 +118,7 @@ trait StreamFileContract extends FileSystemFixture {
           given StreamApp.IoSupport:
             object console extends Console:
               def printLine(msg: String)(using Async): Unit = ()
-              def input: Stream[Chunk[Byte]] = Stream.empty
+              def input: Stream[Bytes] = Stream.empty
               def charset: java.nio.charset.Charset = StandardCharsets.UTF_8
             // Kept hold of here, so that what is written to them can be seen when they are no longer to be used.
             def buffers()(using Scope, Async): Int => ByteBuffer = capacity => {

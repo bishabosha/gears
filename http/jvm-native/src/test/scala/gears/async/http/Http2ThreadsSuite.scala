@@ -6,8 +6,7 @@ import gears.async.default.given
 import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.net.Connection
 
 import java.util.ArrayDeque
@@ -21,12 +20,12 @@ class Http2ThreadsSuite extends IoSuite:
   private final class Scripted(says: Array[Byte]*) extends Connection:
     private var left = says.toList
     private val never = Future.Promise[Unit]()
-    def readOrNull()(using Async): Chunk[Byte] | Null = left match
+    def readOrNull()(using Async): Bytes | Null = left match
       case Nil          => never.asFuture.await; null
       case next :: rest =>
         left = rest
-        ByteChunk.wrap(next)
-    def write(bytes: Chunk[Byte])(using Async): Unit = ()
+        Bytes.wrap(next)
+    def write(bytes: Bytes)(using Async): Unit = ()
     def endOfOutput()(using Async): Unit = ()
     def abandon(): Unit = ()
     def reset(): Unit = ()
@@ -40,16 +39,16 @@ class Http2ThreadsSuite extends IoSuite:
     (Seq(0, payload.size >>> 8, payload.size, kind, flags, 0, 0, 0, stream) ++ payload).map(_.toByte).toArray
 
   /** What is kept of a body, which counts how often it is used, and how often by one who has not the lock. */
-  private final class Watched(locked: () => Boolean) extends ArrayDeque[Chunk[Byte]]:
+  private final class Watched(locked: () => Boolean) extends ArrayDeque[Bytes]:
     val uses = AtomicInteger()
     val unlocked = AtomicInteger()
     private def used(): Unit =
       uses.incrementAndGet()
       if !locked() then unlocked.incrementAndGet()
     override def isEmpty(): Boolean = { used(); super.isEmpty() }
-    override def addLast(bytes: Chunk[Byte]): Unit = { used(); super.addLast(bytes) }
-    override def addFirst(bytes: Chunk[Byte]): Unit = { used(); super.addFirst(bytes) }
-    override def pollFirst(): Chunk[Byte] = { used(); super.pollFirst() }
+    override def addLast(bytes: Bytes): Unit = { used(); super.addLast(bytes) }
+    override def addFirst(bytes: Bytes): Unit = { used(); super.addFirst(bytes) }
+    override def pollFirst(): Bytes = { used(); super.pollFirst() }
     override def clear(): Unit = { used(); super.clear() }
 
   test("what is kept of a body is added to and taken from under the connection's lock") {
@@ -61,7 +60,7 @@ class Http2ThreadsSuite extends IoSuite:
       )
       var http2: Http2 | Null = null
       val kept = new Watched(() => Thread.holdsLock(http2.nn))
-      http2 = new Http2(connection, client = true, Chunk.empty, 64 * 1024, () => kept)
+      http2 = new Http2(connection, client = true, Bytes.empty, 64 * 1024, () => kept)
       val answer = http2.nn.exchange(HttpRequest("GET", "http", "localhost", "/", Nil, HttpBody.Empty))
       val body = Http1.all(answer.body)
       http2.nn.done(answer)

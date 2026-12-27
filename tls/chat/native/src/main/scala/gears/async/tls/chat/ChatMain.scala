@@ -7,7 +7,7 @@ import gears.async.io.eventpolling.EventPollingBackend
 import gears.async.io.testkit.BufferArena
 import gears.async.io.testkit.StandardInput
 import gears.async.io.testkit.StandardOutput
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -23,7 +23,7 @@ object ChatMain:
   private def support(using Io[Blocking]): StreamApp.IoSupport = new StreamApp.IoSupport:
     object console extends Console:
       def printLine(msg: String)(using Async): Unit = StandardOutput.printLine(msg)
-      val input: Stream[Chunk[Byte]] = StandardInput.reads()
+      val input: Stream[Bytes] = StandardInput.reads()
       def charset: Charset = StandardInput.charset
     def buffers()(using Scope, Async): Int => ByteBuffer =
       BufferArena.open().allocate

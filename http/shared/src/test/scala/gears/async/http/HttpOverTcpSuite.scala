@@ -5,9 +5,8 @@ import gears.async.Future
 import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
-import gears.async.streams.ByteChunk
 import gears.async.streams.ByteSource
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.tcp
@@ -63,7 +62,7 @@ class HttpOverTcpSuite extends IoSuite:
             assert(java.util.Arrays.equals(echoed, large))
           }
           // In chunks both ways: neither end knows the length before it is written.
-          val parts = Stream(large.grouped(7_000).map(ByteChunk.wrap).toSeq*)
+          val parts = Stream(large.grouped(7_000).map(Bytes.wrap).toSeq*)
           Scope {
             val response = client.send(request("POST", "/stream", HttpBody.Streamed(parts)))
             val echoed = Http1.all(response.body)
@@ -116,11 +115,11 @@ class HttpOverTcpSuite extends IoSuite:
             )
           )
           assertEquals(http.readResponseHead().status, 100)
-          connection.write(ByteChunk.wrap("ok".getBytes("UTF-8")))
+          connection.write(Bytes.wrap("ok".getBytes("UTF-8")))
           val echoed = http.readResponseHead()
           val text = utf8(http.responseBody("POST", echoed))
           assertEquals((echoed.status, text), (200, "ok"))
-          connection.write(ByteChunk.wrap("not HTTP at all\r\n\r\n".getBytes("UTF-8")))
+          connection.write(Bytes.wrap("not HTTP at all\r\n\r\n".getBytes("UTF-8")))
           val refused = http.readResponseHead()
           assertEquals(refused.status, 400)
           assert(!Http1.keptAlive(refused.version, refused.headers))

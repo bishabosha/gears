@@ -1,8 +1,7 @@
 package gears.async.http
 
 import gears.async.Async
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -73,7 +72,7 @@ private[http] object RawDeflate:
         throw new IOException(s"zlib would not write deflate over a window of $bits bits: $made")
       open = true
 
-    def apply(bytes: Array[Byte])(using Async): Chunk[Byte] =
+    def apply(bytes: Array[Byte])(using Async): Bytes =
       if !open then throw new IOException("The compressor has been closed")
       val result = new ByteArrayOutputStream
       // Read from where the array is: nothing waits, and nothing moves it, between here and the end of the call.
@@ -92,9 +91,9 @@ private[http] object RawDeflate:
           result.write(out(i))
           i += 1
         more = made == Room
-      ByteChunk.wrap(result.toByteArray)
+      Bytes.wrap(result.toByteArray)
 
-    def end()(using Async): Chunk[Byte] = Chunk.empty
+    def end()(using Async): Bytes = Bytes.empty
 
     def close(): Unit = if open then
       open = false

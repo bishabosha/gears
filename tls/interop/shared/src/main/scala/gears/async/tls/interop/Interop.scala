@@ -6,7 +6,7 @@ import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
 import gears.async.io.IpStreams
-import gears.async.streams.ByteChunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
@@ -95,7 +95,7 @@ object Interop extends TlsTestSupport:
           var at = 0
           while at < message.length do
             val count = math.min(10_007, message.length - at)
-            secure.write(ByteChunk.wrap(java.util.Arrays.copyOfRange(message, at, at + count)))
+            secure.write(Bytes.wrap(java.util.Arrays.copyOfRange(message, at, at + count)))
             at += count
           secure.endOfOutput()
           val back = echoed.await

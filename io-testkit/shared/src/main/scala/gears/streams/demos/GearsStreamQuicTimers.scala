@@ -6,8 +6,7 @@ import gears.async.io.IpAddress
 import gears.async.io.IpDatagrams
 import gears.async.io.IpSocketAddress
 import gears.async.streams.Alarm
-import gears.async.streams.Binary
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -49,13 +48,13 @@ object GearsStreamQuicTimers {
     */
   private inline val PacketSize = 12
 
-  private def encode(id: Long, number: Int): Chunk[Byte] =
-    Binary.encodeInt((id >>> 32).toInt) ++ Binary.encodeInt(id.toInt) ++ Binary.encodeInt(number)
+  private def encode(id: Long, number: Int): Bytes =
+    Bytes.fromInt((id >>> 32).toInt) ++ Bytes.fromInt(id.toInt) ++ Bytes.fromInt(number)
 
-  private def id(packet: Chunk[Byte]): Long =
-    (Binary.decodeInt(packet, 0).toLong << 32) | (Binary.decodeInt(packet, 4) & 0xffffffffL)
+  private def id(packet: Bytes): Long =
+    (packet.intAt(0).toLong << 32) | (packet.intAt(4) & 0xffffffffL)
 
-  private def number(packet: Chunk[Byte]): Int = Binary.decodeInt(packet, 8)
+  private def number(packet: Bytes): Int = packet.intAt(8)
 
   /** What the server's connections did, all told. */
   final class Counts {

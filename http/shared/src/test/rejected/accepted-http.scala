@@ -5,7 +5,7 @@ import language.experimental.captureChecking
 import gears.async.*
 import gears.async.io.{Interface, Io, IpStreams, Resolving}
 import gears.async.CancelSignal
-import gears.async.streams.{ByteSource, Chunk, Pool, Scope, Stream, StreamApp}
+import gears.async.streams.{ByteSource, Bytes, Pool, Scope, Stream, StreamApp}
 import gears.async.streams.net.{Connection, StreamServer}
 import gears.async.http.*
 
@@ -26,7 +26,7 @@ def ask(using Io[IpStreams & Resolving], StreamApp.IoSupport, Async^): Int =
 
 // A handler whose responses are made of what the application has: a stream of its own.
 // It answers with the body it was sent, too: the body is of the request, and so may the answer be.
-def handler(ticks: Stream[Chunk[Byte]]^): HttpHandlerOf[{ticks}]^{ticks} = HttpHandler: incoming =>
+def handler(ticks: Stream[Bytes]^): HttpHandlerOf[{ticks}]^{ticks} = HttpHandler: incoming =>
   incoming.target match
     case "/ticks" => HttpResponse(200, Nil, HttpBody.Streamed(ticks))
     case "/echo"  => HttpResponse(200, Nil, HttpBody.Streamed(incoming.body.reads))
@@ -56,5 +56,5 @@ def passing[C^](inner: HttpHandlerOf[C]^{C}): HttpHandlerOf[C]^{C} = HttpHandler
   val scope: Scope^{incoming} = incoming.scope
   inner(Incoming(incoming.head.copy(target = "/echo"), incoming.body, incoming.connection)(using scope))
 
-def serve(listener: StreamServer^, ticks: Stream[Chunk[Byte]]^, shutdown: CancelSignal)(using Io[Interface], Async^): Unit =
+def serve(listener: StreamServer^, ticks: Stream[Bytes]^, shutdown: CancelSignal)(using Io[Interface], Async^): Unit =
   HttpServer.serve(listener, ContentEncoding.handler(handler(ticks)), shutdown = shutdown)

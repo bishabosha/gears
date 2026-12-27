@@ -3,8 +3,7 @@ package gears.async.http
 import gears.async.Async
 import gears.async.Future
 import gears.async.io.Io
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 
 /** Node's `zlib`, whose streams are done with a piece some time after they were given it. */
 class ZlibSuite extends IoSuite:
@@ -16,7 +15,7 @@ class ZlibSuite extends IoSuite:
       val coder = Zlib.deflater()
       try
         val begun = Future.Promise[Unit]()
-        var made: Chunk[Byte] = Chunk.empty
+        var made: Bytes = Bytes.empty
         val writing = Future:
           begun.complete(scala.util.Success(()))
           made = coder(first)

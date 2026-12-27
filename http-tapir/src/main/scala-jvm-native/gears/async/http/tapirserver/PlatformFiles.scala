@@ -7,7 +7,7 @@ import gears.async.http.HttpException
 import gears.async.io.Io
 import gears.async.io.RegularFiles
 import gears.async.streams.ByteSource
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -63,7 +63,7 @@ private[tapirserver] object PlatformFiles:
     val in = file.open(range.file.getPath)
     var at = from
     val end = from + length
-    val stream = Stream.untilNull[Chunk[Byte]]:
+    val stream = Stream.untilNull[Bytes]:
       if at >= end then null
       else
         val bytes = in.read(at, math.min(in.bufferSize.toLong, end - at).toInt)

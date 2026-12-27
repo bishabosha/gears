@@ -4,7 +4,7 @@ import language.experimental.captureChecking
 
 import gears.async.*
 import gears.async.io.{Interface, Io, IpStreams, Resolving}
-import gears.async.streams.{ByteSource, Chunk, Pool, Scope, Stream, StreamApp}
+import gears.async.streams.{ByteSource, Bytes, Pool, Scope, Stream, StreamApp}
 import gears.async.streams.net.{Connection, StreamServer}
 import gears.async.http.*
 

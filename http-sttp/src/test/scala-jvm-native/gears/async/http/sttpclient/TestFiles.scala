@@ -3,7 +3,7 @@ package gears.async.http.sttpclient
 import gears.async.Async
 import gears.async.io.Io
 import gears.async.io.RegularFiles
-import gears.async.streams.ByteChunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.StreamApp
 import gears.async.streams.files.file
@@ -14,7 +14,7 @@ import sttp.client4.internal.SttpFile
 object TestFiles:
   def make(bytes: Array[Byte])(using Scope, Async, Io[RegularFiles], StreamApp.IoSupport): SttpFile =
     val path = summon[StreamApp.IoSupport].temporaryFile()
-    Scope(file.open(path, write = true).write(0L, ByteChunk.wrap(bytes)))
+    Scope(file.open(path, write = true).write(0L, Bytes.wrap(bytes)))
     SttpFile.fromPath(java.nio.file.Path.of(path))
 
   /** A file that is not there yet, in a directory that is not either: as `asFile` is given one. */

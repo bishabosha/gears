@@ -5,8 +5,7 @@ import gears.async.Future
 import gears.async.UnboundedChannel
 import gears.async.io.Interface
 import gears.async.io.Io
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.net.Connection
 
@@ -19,9 +18,9 @@ class TlsSuite extends OverBackend with TlsTestSupport:
 
   import TlsFixtures.*
 
-  private def text(value: String): Chunk[Byte] = ByteChunk.wrap(value.getBytes(StandardCharsets.UTF_8))
+  private def text(value: String): Bytes = Bytes.wrap(value.getBytes(StandardCharsets.UTF_8))
 
-  private def string(bytes: Chunk[Byte] | Null): String =
+  private def string(bytes: Bytes | Null): String =
     new String(bytes.nn.toArray, StandardCharsets.UTF_8)
 
   /** Everything a connection gives until its end. */
@@ -42,8 +41,8 @@ class TlsSuite extends OverBackend with TlsTestSupport:
     @volatile private var holding: Future.Promise[Unit] | Null = null
     val reached = Future.Promise[Unit]()
     def hold(): Unit = holding = Future.Promise[Unit]()
-    def readOrNull()(using Async): Chunk[Byte] | Null = under.readOrNull()
-    def write(bytes: Chunk[Byte])(using Async): Unit =
+    def readOrNull()(using Async): Bytes | Null = under.readOrNull()
+    def write(bytes: Bytes)(using Async): Unit =
       val gate = holding
       if gate != null then
         holding = null
@@ -98,8 +97,8 @@ class TlsSuite extends OverBackend with TlsTestSupport:
     @volatile var slow = false
     @volatile var cut = false
     @volatile private var limit: FiniteDuration | Null = null
-    def readOrNull()(using Async): Chunk[Byte] | Null = under.readOrNull()
-    def write(bytes: Chunk[Byte])(using Async): Unit =
+    def readOrNull()(using Async): Bytes | Null = under.readOrNull()
+    def write(bytes: Bytes)(using Async): Unit =
       val allowed = limit
       if slow && allowed != null && allowed < 3.seconds then
         throw new java.util.concurrent.TimeoutException(s"nothing taken within $allowed")
@@ -123,7 +122,7 @@ class TlsSuite extends OverBackend with TlsTestSupport:
         Scope:
           val server = Tls.server(localhost)
           val client = Tls.client(trusting)
-          val serving = Future(Scope(string(ByteChunk.wrap(all(server.secure(far))))))
+          val serving = Future(Scope(string(Bytes.wrap(all(server.secure(far))))))
           val slow = new Slow(near)
           Scope:
             val connection = client.secure(slow, "localhost")
@@ -178,7 +177,7 @@ class TlsSuite extends OverBackend with TlsTestSupport:
           Scope {
             val connection = client.secure(near, "localhost")
             assertEquals(connection.protocol, None) // neither named any
-            connection.write(ByteChunk.wrap(message))
+            connection.write(Bytes.wrap(message))
             connection.endOfOutput()
             assertEquals(connection.readOrNull(), null) // the server ends its own as it is released
           }
@@ -238,7 +237,7 @@ class TlsSuite extends OverBackend with TlsTestSupport:
           Scope {
             val connection = client.secure(near, "localhost")
             val writing = (1 to writers).map { w =>
-              Future(connection.write(ByteChunk.wrap(Array.fill[Byte](size)(w.toByte))))
+              Future(connection.write(Bytes.wrap(Array.fill[Byte](size)(w.toByte))))
             }
             writing.foreach(_.await)
             connection.endOfOutput()

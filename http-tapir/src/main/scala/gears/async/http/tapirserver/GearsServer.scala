@@ -32,7 +32,7 @@ import gears.async.io.IpStreams
 import gears.async.io.RegularFiles
 import gears.async.io.Resolving
 import gears.async.streams.ByteSource
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -517,7 +517,7 @@ object GearsServer:
       val declared = request.asInstanceOf[Request].length
       var came = 0L
       val counted = new ByteSource:
-        def readOrNull()(using Async): Chunk[Byte] | Null =
+        def readOrNull()(using Async): Bytes | Null =
           val chunk = source.readOrNull()
           if chunk != null then came += chunk.size
           chunk
@@ -574,7 +574,7 @@ object GearsServer:
 
     def toStream(request: ServerRequest, maxBytes: Option[Long]): streams.BinaryStream =
       val source = body(request)
-      val stream: Stream[Chunk[Byte]] = maxBytes match
+      val stream: Stream[Bytes] = maxBytes match
         case None       => source.reads
         case Some(most) =>
           var read = 0L
@@ -655,7 +655,7 @@ object GearsServer:
         format: CodecFormat,
         charset: Option[Charset]
     ): HttpBody =
-      HttpBody.Streamed(v.asInstanceOf[Stream[Chunk[Byte]]], headers.contentLength)
+      HttpBody.Streamed(v.asInstanceOf[Stream[Bytes]], headers.contentLength)
 
     def fromWebSocketPipe[REQ, RESP](
         pipe: streams.Pipe[REQ, RESP],

@@ -1,12 +1,10 @@
 package gears.async.http
 
 import gears.async.Async
-import gears.async.streams.ByteChunk
 import gears.async.streams.ByteReader
 import gears.async.streams.ByteSink
 import gears.async.streams.ByteSource
-import gears.async.streams.Chunk
-import gears.async.streams.Text
+import gears.async.streams.Bytes
 import gears.async.streams.net.Connection
 
 import java.io.IOException
@@ -36,7 +34,7 @@ final case class ResponseHead(status: Int, headers: Seq[Header], version: String
   *
   * A head is of `maxHead` bytes at most, and one that is longer fails the read with an `HttpException`.
   */
-final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Chunk[Byte] = Chunk.empty):
+final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Bytes = Bytes.empty):
   import Http1.*
 
   // What was read from the connection and not yet taken: it begins with `already`, which was read from the connection
@@ -73,7 +71,7 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Ch
       found = reader.indexOf('\n', scanned)
     val end = if found > 0 && reader(found - 1) == '\r' then found - 1 else found
     bare = end == found
-    val text = Text.decode(reader.take(end), StandardCharsets.ISO_8859_1)
+    val text = reader.take(end).decode(StandardCharsets.ISO_8859_1)
     reader.skip(found + 1 - end)
     text
 
@@ -198,7 +196,7 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Ch
   private final class FixedBody(length: Long) extends Body:
     private var left = length
     override def atEnd: Boolean = left == 0
-    def readOrNull()(using Async^): Chunk[Byte] | Null =
+    def readOrNull()(using Async^): Bytes | Null =
       if left == 0 then
         if reading eq this then reading = null
         null
@@ -210,7 +208,7 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Ch
 
   /** A body that goes on until the connection ends. */
   private final class RestBody extends Body:
-    def readOrNull()(using Async^): Chunk[Byte] | Null =
+    def readOrNull()(using Async^): Bytes | Null =
       val bytes = reader.readOrNull()
       if bytes == null && (reading eq this) then reading = null
       bytes
@@ -239,7 +237,7 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Ch
         throw new HttpException(s"Not the length of a chunk: `${shown(text)}`")
       java.lang.Long.parseLong(digits, 16)
 
-    def readOrNull()(using Async^): Chunk[Byte] | Null =
+    def readOrNull()(using Async^): Bytes | Null =
       if ended then null
       else
         if left == 0 && after == null then
@@ -264,18 +262,18 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Ch
 
   // A head that is held to be written with what follows it, which is the first of its body: one write, where two
   // would have the peer woken twice.
-  private var ahead: Chunk[Byte] = Chunk.empty
+  private var ahead: Bytes = Bytes.empty
 
   /** Writes `bytes`, after the head that was held for them, if one was. */
-  private def send(bytes: Chunk[Byte])(using Async^): Unit =
+  private def send(bytes: Bytes)(using Async^): Unit =
     val first = ahead
     if first.isEmpty then connection.write(bytes)
     else
-      ahead = Chunk.empty
+      ahead = Bytes.empty
       connection.write(first ++ bytes)
 
   private def write(text: StringBuilder, held: Boolean)(using Async^): Unit =
-    val bytes = ByteChunk.wrap(text.toString.getBytes(StandardCharsets.ISO_8859_1))
+    val bytes = Bytes.wrap(text.toString.getBytes(StandardCharsets.ISO_8859_1))
     if held then ahead = ahead ++ bytes else send(bytes)
 
   private def put(text: StringBuilder, headers: Seq[Header]): Unit = Http1.put(text, headers)
@@ -284,8 +282,8 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Ch
     * whatever was read from the connection after the last head and not taken. Nothing more is to be asked of this.
     */
   private[http] def upgraded(): Connection^{this} = new Connection:
-    def readOrNull()(using Async^): Chunk[Byte] | Null = reader.readOrNull()
-    def write(bytes: Chunk[Byte])(using Async^): Unit = connection.write(bytes)
+    def readOrNull()(using Async^): Bytes | Null = reader.readOrNull()
+    def write(bytes: Bytes)(using Async^): Unit = connection.write(bytes)
     def endOfOutput()(using Async^): Unit = connection.endOfOutput()
     def abandon(): Unit = connection.abandon()
     def reset(): Unit = connection.reset()
@@ -325,7 +323,7 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Ch
   private final class BodySink(length: Option[Long], framed: Boolean) extends Framed:
     private var written = 0L
 
-    def write(bytes: Chunk[Byte])(using Async^): Unit =
+    def write(bytes: Bytes)(using Async^): Unit =
       if bytes.nonEmpty then
         written += bytes.size
         length match
@@ -334,15 +332,15 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Ch
             send(bytes)
           case None => send(if framed then chunk(bytes) else bytes)
 
-    private def chunk(bytes: Chunk[Byte]): Chunk[Byte] =
+    private def chunk(bytes: Bytes): Bytes =
       val size = java.lang.Integer.toHexString(bytes.size) + "\r\n"
-      ByteChunk.wrap(size.getBytes(StandardCharsets.ISO_8859_1)) ++ bytes ++ LineEnd
+      Bytes.wrap(size.getBytes(StandardCharsets.ISO_8859_1)) ++ bytes ++ LineEnd
 
     /** Ends the body: fails if it was to be of a length, and was given less. */
     def end(trailers: Seq[Header] = Nil)(using Async^): Unit = length match
       case Some(length) =>
         if written != length then throw new IOException(s"A body of $length bytes was given $written")
-        if ahead.nonEmpty then send(Chunk.empty)
+        if ahead.nonEmpty then send(Bytes.empty)
       case None =>
         if framed then
           // What says how the message is framed, or what becomes of the connection, is not for a trailer to say.
@@ -352,10 +350,10 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Ch
             val text = new StringBuilder(128)
             text.append("0\r\n")
             Http1.put(text, sent)
-            send(ByteChunk.wrap(text.toString.getBytes(StandardCharsets.ISO_8859_1)))
-        else if ahead.nonEmpty then send(Chunk.empty)
+            send(Bytes.wrap(text.toString.getBytes(StandardCharsets.ISO_8859_1)))
+        else if ahead.nonEmpty then send(Bytes.empty)
 
-    override def endWith(last: Chunk[Byte], trailers: Seq[Header])(using Async^): Unit =
+    override def endWith(last: Bytes, trailers: Seq[Header])(using Async^): Unit =
       // In chunks, with nothing to trail it: the chunk and the one that ends them, as one.
       if length.isEmpty && framed && last.nonEmpty && trailers.isEmpty then
         written += last.size
@@ -383,7 +381,7 @@ object Http1:
     def end(trailers: Seq[Header] = Nil)(using Async^): Unit
 
     /** Writes `last`, and ends the body: as one, where it can be. */
-    def endWith(last: Chunk[Byte], trailers: Seq[Header] = Nil)(using Async^): Unit =
+    def endWith(last: Bytes, trailers: Seq[Header] = Nil)(using Async^): Unit =
       write(last)
       end(trailers)
 
@@ -404,26 +402,26 @@ object Http1:
 
   private inline val TooLong = 431
   private inline val NotSpoken = 505
-  private val LineEnd = ByteChunk.wrap("\r\n".getBytes(StandardCharsets.ISO_8859_1))
-  private val LastChunk = ByteChunk.wrap("0\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1))
+  private val LineEnd = Bytes.wrap("\r\n".getBytes(StandardCharsets.ISO_8859_1))
+  private val LastChunk = Bytes.wrap("0\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1))
 
   /** A body of no bytes. */
   val Empty: ReceivedBody = new ReceivedBody:
-    def readOrNull()(using Async^): Chunk[Byte] | Null = null
+    def readOrNull()(using Async^): Bytes | Null = null
     def trailers: Seq[Header] = Nil
 
   /** A body that is `bytes`. */
   def bytes(bytes: Array[Byte]): ByteSource = new ByteSource:
     private var read = bytes.isEmpty
-    def readOrNull()(using Async^): Chunk[Byte] | Null =
+    def readOrNull()(using Async^): Bytes | Null =
       if read then null
       else
         read = true
-        ByteChunk.wrap(bytes)
+        Bytes.wrap(bytes)
 
   /** All of `source`, to its end, as one array: fails with an `HttpException` if that is more than `most` bytes. */
   def all(source: ByteSource^, most: Long = Long.MaxValue)(using Async^): Array[Byte] =
-    var whole = Chunk.empty[Byte]
+    var whole = Bytes.empty
     for bytes <- source.reads do
       if whole.size.toLong + bytes.size > most then throw new HttpException(s"A body of more than $most bytes", 413)
       whole = whole ++ bytes

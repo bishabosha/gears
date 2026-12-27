@@ -5,7 +5,7 @@ import gears.async.Future
 import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
-import gears.async.streams.ByteChunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Scoped
 import gears.async.streams.net.Connection
@@ -52,7 +52,7 @@ class WebSocketSuite extends IoSuite:
     inScope:
       val (ours, theirs) = pair()
       val socket = opened(ours, client = false, None, 1 << 20)
-      def arrives(frames: String): Unit = theirs.write(ByteChunk.wrap(hex(frames)))
+      def arrives(frames: String): Unit = theirs.write(Bytes.wrap(hex(frames)))
       def written(): String = shown(theirs.readOrNull().nn.toArray)
       // The protocol's own examples: "Hello", masked, whole; then in two pieces, with a ping between them.
       arrives("81 85 37fa213d 7f9f4d5158")
@@ -68,7 +68,7 @@ class WebSocketSuite extends IoSuite:
       // A byte at a time, and of a length that takes two bytes to say.
       val long = Array.tabulate[Byte](300)(_.toByte)
       val frame = hex("82 fe 012c 00000000") ++ long
-      frame.foreach(b => theirs.write(ByteChunk.wrap(Array(b))))
+      frame.foreach(b => theirs.write(Bytes.wrap(Array(b))))
       val bytes = socket.receive()
       assert(bytes.isInstanceOf[Binary] && java.util.Arrays.equals(bytes.asInstanceOf[Binary].bytes, long))
       // What a server sends is not masked: text, and bytes long enough for a length of eight bytes.
@@ -95,15 +95,15 @@ class WebSocketSuite extends IoSuite:
       locally:
         val (ours, theirs) = pair()
         val socket = opened(ours, client = false, None, 1 << 20)
-        sent.grouped(5).foreach(piece => theirs.write(ByteChunk.wrap(piece)))
+        sent.grouped(5).foreach(piece => theirs.write(Bytes.wrap(piece)))
         theirs.endOfOutput()
         val frames = socket.frames.map(frame => (frame.last, frame.kind, shown(frame.payload))).runToList
         assertEquals(frames, List((false, 1, "48656c"), (true, 9, "21"), (true, 0, "6c6f"), (true, 2, "07")))
       locally:
         val (ours, theirs) = pair()
         val socket = opened(ours, client = false, None, 1 << 20)
-        sent.grouped(3).foreach(piece => theirs.write(ByteChunk.wrap(piece)))
-        theirs.write(ByteChunk.wrap(hex("88 82 00000000 03e8")))
+        sent.grouped(3).foreach(piece => theirs.write(Bytes.wrap(piece)))
+        theirs.write(Bytes.wrap(hex("88 82 00000000 03e8")))
         val messages = socket.messages.runToList
         assertEquals(messages.size, 2)
         assertEquals(messages.head, Text("Hello"))
@@ -116,7 +116,7 @@ class WebSocketSuite extends IoSuite:
         // A connection that ends with no close fails the stream of messages.
         val (ours, theirs) = pair()
         val socket = opened(ours, client = false, None, 1 << 20)
-        theirs.write(ByteChunk.wrap(hex("82 81 00000000 07")))
+        theirs.write(Bytes.wrap(hex("82 81 00000000 07")))
         theirs.endOfOutput()
         val failure = intercept[WebSocketException](socket.messages.runToList)
         assertEquals(failure.code, 1006)
@@ -129,12 +129,12 @@ class WebSocketSuite extends IoSuite:
       // Half of the first frame is written, and the rest waits for ever.
       val halved = new gears.async.streams.net.Connection:
         @volatile private var first = true
-        def readOrNull()(using Async): gears.async.streams.Chunk[Byte] | Null = ours.readOrNull()
-        def write(bytes: gears.async.streams.Chunk[Byte])(using Async): Unit =
+        def readOrNull()(using Async): gears.async.streams.Bytes | Null = ours.readOrNull()
+        def write(bytes: gears.async.streams.Bytes)(using Async): Unit =
           if first then
             first = false
             val all = bytes.toArray
-            ours.write(ByteChunk.wrap(all.take(all.length / 2)))
+            ours.write(Bytes.wrap(all.take(all.length / 2)))
             reached.complete(scala.util.Success(()))
             Future.Promise[Unit]().asFuture.await
           else ours.write(bytes)
@@ -192,14 +192,14 @@ class WebSocketSuite extends IoSuite:
         val (ours, theirs) = pair()
         val socket = Scope:
           val socket = opened(ours, client = true, None, 1 << 20, deflating(keeps, keeps))
-          theirs.write(ByteChunk.wrap(hex("c1 07 f248cdc9c90700")))
+          theirs.write(Bytes.wrap(hex("c1 07 f248cdc9c90700")))
           val before = socket.receive()
           assertEquals(before, Text("Hello"))
           socket.sendText("said again and again, " * 20)
           socket // kept past its scope, as code whose captures are not checked can
         val sent = scala.util.Try(socket.sendText("said again and again, " * 20))
         assert(sent.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"sent after ($keeps): $sent")
-        theirs.write(ByteChunk.wrap(hex("c1 07 f248cdc9c90700")))
+        theirs.write(Bytes.wrap(hex("c1 07 f248cdc9c90700")))
         val read = scala.util.Try(socket.receive())
         assert(read.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"read after ($keeps): $read")
   }
@@ -216,8 +216,8 @@ class WebSocketSuite extends IoSuite:
     // A write waits for ever, unless it is given a time: it is then over, as if that had passed.
     val full = new Connection:
       private var limit: FiniteDuration | Null = null
-      def readOrNull()(using Async): gears.async.streams.Chunk[Byte] | Null = null
-      def write(bytes: gears.async.streams.Chunk[Byte])(using Async): Unit =
+      def readOrNull()(using Async): gears.async.streams.Bytes | Null = null
+      def write(bytes: gears.async.streams.Bytes)(using Async): Unit =
         if limit != null then throw new TimeoutException(s"nothing taken within $limit")
         else
           waits.complete(scala.util.Success(()))
@@ -249,8 +249,8 @@ class WebSocketSuite extends IoSuite:
     val waits = Future.Promise[Unit]()
     @volatile var taken = Array.emptyByteArray
     @volatile private var limit: FiniteDuration | Null = null
-    def readOrNull()(using Async): gears.async.streams.Chunk[Byte] | Null = null
-    def write(bytes: gears.async.streams.Chunk[Byte])(using Async): Unit =
+    def readOrNull()(using Async): gears.async.streams.Bytes | Null = null
+    def write(bytes: gears.async.streams.Bytes)(using Async): Unit =
       val allowed = limit
       if after == null then
         waits.complete(scala.util.Success(()))
@@ -359,7 +359,7 @@ class WebSocketSuite extends IoSuite:
     inScope:
       val (ours, theirs) = pair()
       val socket = opened(ours, client = false, None, 1 << 20)
-      def arrives(frames: String): Unit = theirs.write(ByteChunk.wrap(hex(frames)))
+      def arrives(frames: String): Unit = theirs.write(Bytes.wrap(hex(frames)))
       def written(): String = shown(theirs.readOrNull().nn.toArray)
       def payload(control: WebSocketMessage | WebSocketControl | Null): String = control match
         case WebSocketControl.Ping(bytes) => s"ping ${new String(bytes)}"
@@ -392,7 +392,7 @@ class WebSocketSuite extends IoSuite:
       def refused(frames: String, client: Boolean = false): (Int, String) =
         val (ours, theirs) = pair()
         val socket = opened(ours, client, None, 1000)
-        theirs.write(ByteChunk.wrap(hex(frames)))
+        theirs.write(Bytes.wrap(hex(frames)))
         theirs.endOfOutput()
         val code =
           try
@@ -432,7 +432,7 @@ class WebSocketSuite extends IoSuite:
     inScope:
       val (ours, theirs) = pair()
       val socket = opened(ours, client = true, None, 1 << 20, deflating())
-      def arrives(frames: String): Unit = theirs.write(ByteChunk.wrap(hex(frames)))
+      def arrives(frames: String): Unit = theirs.write(Bytes.wrap(hex(frames)))
       // The protocol's own examples (RFC 7692, 7.2.3): "Hello", then "Hello" again as the window has it.
       arrives("c1 07 f248cdc9c90700")
       assertEquals(socket.receive(), Text("Hello"))
@@ -453,9 +453,9 @@ class WebSocketSuite extends IoSuite:
       // A window that is not kept: each message is read without the one before.
       val (alone, other) = pair()
       val anew = opened(alone, client = true, None, 1 << 20, deflating(keepsReceiving = false))
-      other.write(ByteChunk.wrap(hex("c1 07 f248cdc9c90700")))
+      other.write(Bytes.wrap(hex("c1 07 f248cdc9c90700")))
       assertEquals(anew.receive(), Text("Hello"))
-      other.write(ByteChunk.wrap(hex("c1 07 f248cdc9c90700")))
+      other.write(Bytes.wrap(hex("c1 07 f248cdc9c90700")))
       assertEquals(anew.receive(), Text("Hello"))
   }
 
@@ -515,7 +515,7 @@ class WebSocketSuite extends IoSuite:
       def refused(frames: Array[Byte], most: Int = 1 << 20, agreed: Boolean = true): Int =
         val (ours, theirs) = pair()
         val socket = opened(ours, client = true, None, most, if agreed then deflating() else null)
-        theirs.write(ByteChunk.wrap(frames))
+        theirs.write(Bytes.wrap(frames))
         intercept[WebSocketException](socket.receive()).code
       assertEquals(refused(hex("c1 07 f248cdc9c90700"), agreed = false), 1002, "marked, and nothing was agreed")
       assertEquals(refused(hex("01 03 f248cd c0 04 c9c90700")), 1002, "marked on a piece that is not the first")

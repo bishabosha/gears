@@ -2,8 +2,7 @@ package gears.async.http.board
 
 import gears.async.Async
 import gears.async.Future
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Stream
 
 import java.nio.charset.StandardCharsets.UTF_8
@@ -31,9 +30,9 @@ object Tour:
     catch case refused: BoardRefused => refused.status
 
   /** The same bytes each time, without holding them: `total` of them, in chunks. */
-  private def pattern(total: Int, chunk: Int = 16 * 1024): Stream[Chunk[Byte]] =
+  private def pattern(total: Int, chunk: Int = 16 * 1024): Stream[Bytes] =
     Stream((0 until total by chunk)*).map: from =>
-      ByteChunk.wrap(Array.tabulate[Byte](math.min(chunk, total - from))(i => ((from + i) * 31 % 251).toByte))
+      Bytes.wrap(Array.tabulate[Byte](math.min(chunk, total - from))(i => ((from + i) * 31 % 251).toByte))
 
   def run(client: BoardClient, say: String => Unit)(using Async.Spawn): Unit =
     val info = client.info()

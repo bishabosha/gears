@@ -1,9 +1,7 @@
 package gears.streams.demos
 
-import gears.async.streams.Binary
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Stream
-import gears.async.streams.Text
 import gears.io.demos.DemoIO.{InvalidFrame, StreamProtocol}
 
 import java.io.EOFException
@@ -21,7 +19,7 @@ object StreamFrames {
     * with `InvalidFrame` at a length that is negative or above `max`, and with an `EOFException` if the bytes end
     * within a frame.
     */
-  def decode(max: Int = StreamProtocol.MaxMessageLength)(chunks: Stream[Chunk[Byte]]^): Stream[String]^{chunks} =
+  def decode(max: Int = StreamProtocol.MaxMessageLength)(chunks: Stream[Bytes]^): Stream[String]^{chunks} =
     decodeBatches(max)(chunks).flatMap(batch => Stream(batch*))
 
   /** `decode`, with the messages that each chunk completed together, and nothing for a chunk that completed none: for a
@@ -30,9 +28,9 @@ object StreamFrames {
     */
   def decodeBatches(
       max: Int = StreamProtocol.MaxMessageLength
-  )(chunks: Stream[Chunk[Byte]]^): Stream[Vector[String]]^{chunks} =
+  )(chunks: Stream[Bytes]^): Stream[Vector[String]]^{chunks} =
     Stream.withEmitter[Vector[String]] { emit =>
-      var pending: Chunk[Byte] = Chunk.empty // arrived, and not yet a whole frame: joined and cut, never copied
+      var pending: Bytes = Bytes.empty // arrived, and not yet a whole frame: joined and cut, never copied
       var size = -1 // the frame `pending` begins with, header and all, once its header has arrived
       for chunk <- chunks do
         pending ++= chunk
@@ -42,7 +40,7 @@ object StreamFrames {
         while whole do
           if size < 0 && pending.size >= StreamProtocol.HeaderLength then
             // Read once for a frame, however many chunks its body comes in.
-            val length = Binary.decodeInt(pending)
+            val length = pending.intAt(0)
             if length < 0 || length > max then invalid = new InvalidFrame(length)
             else size = StreamProtocol.HeaderLength + length
           if size < 0 || pending.size < size then whole = false // invalid, or the rest of it is still to come
@@ -50,22 +48,22 @@ object StreamFrames {
             val (frame, rest) = pending.splitAt(size)
             pending = rest
             size = -1
-            batch :+= Text.decode(frame.drop(StreamProtocol.HeaderLength), StandardCharsets.UTF_8)
+            batch :+= frame.drop(StreamProtocol.HeaderLength).decode(StandardCharsets.UTF_8)
         if batch.nonEmpty then emit(batch)
         if invalid != null then throw invalid
       if pending.nonEmpty then throw new EOFException(s"The stream ended with ${pending.size} bytes of a frame")
     }
 
   /** A message's frame: the length and then the text. */
-  private def frame(message: String): Chunk[Byte] =
-    val body = Text.encode(message, StandardCharsets.UTF_8)
-    Binary.encodeInt(body.size) ++ body
+  private def frame(message: String): Bytes =
+    val body = Bytes.encode(message, StandardCharsets.UTF_8)
+    Bytes.fromInt(body.size) ++ body
 
   /** Each message as one chunk: its frame. */
-  def encode(messages: Stream[String]^): Stream[Chunk[Byte]]^{messages} =
+  def encode(messages: Stream[String]^): Stream[Bytes]^{messages} =
     for message <- messages yield frame(message)
 
   /** Each batch of messages as one chunk, their frames one after another: what goes out in one write. */
-  def encodeBatch(batches: Stream[Vector[String]]^): Stream[Chunk[Byte]]^{batches} =
-    for batch <- batches yield batch.foldLeft(Chunk.empty[Byte])(_ ++ frame(_))
+  def encodeBatch(batches: Stream[Vector[String]]^): Stream[Bytes]^{batches} =
+    for batch <- batches yield batch.foldLeft(Bytes.empty)(_ ++ frame(_))
 }

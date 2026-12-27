@@ -6,9 +6,8 @@ import gears.async.Future
 import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
-import gears.async.streams.ByteChunk
 import gears.async.streams.ByteSource
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.tcp
@@ -24,12 +23,12 @@ class ContentEncodingSuite extends IoSuite:
 
   private def source(pieces: Seq[Array[Byte]]): ByteSource = new ByteSource:
     private var left = pieces
-    def readOrNull()(using Async): Chunk[Byte] | Null =
+    def readOrNull()(using Async): Bytes | Null =
       if left.isEmpty then null
       else
         val next = left.head
         left = left.tail
-        ByteChunk.wrap(next)
+        Bytes.wrap(next)
 
   private def decoded(pieces: Seq[Array[Byte]])(using Async): Array[Byte] =
     Scope(Http1.all(ContentEncoding.decode(source(pieces))))
@@ -50,7 +49,7 @@ class ContentEncodingSuite extends IoSuite:
         val back = decoded(Seq(whole))
         assert(java.util.Arrays.equals(back, text), coding)
         // As a stream, a piece at a time: what each piece came to is there to be read before the next is written.
-        val pieces = text.grouped(10_000).map(ByteChunk.wrap).toSeq
+        val pieces = text.grouped(10_000).map(Bytes.wrap).toSeq
         val streamed = ContentEncoding.encode(coding)(Stream(pieces*)).runToList.map(_.toArray)
         assert(streamed.length >= pieces.length, s"$coding held pieces back: ${streamed.length}")
         val first = Scope(ContentEncoding.decode(source(streamed.take(1))).readOrNull())
@@ -215,7 +214,7 @@ class ContentEncodingSuite extends IoSuite:
         assertEquals(plain, None)
         // A body that is a stream, both ways: sent compressed, read by the handler as it was, and answered compressed.
         val sent =
-          HttpBody.Streamed(ContentEncoding.encode("deflate")(Stream(text.grouped(9000).map(ByteChunk.wrap).toSeq*)))
+          HttpBody.Streamed(ContentEncoding.encode("deflate")(Stream(text.grouped(9000).map(Bytes.wrap).toSeq*)))
         val (echoVary, echoed) = Scope:
           val response = client.send(request("/echo", sent, Seq(Header("Content-Encoding", "deflate"))))
           (response.header("Vary"), Http1.all(response.body))

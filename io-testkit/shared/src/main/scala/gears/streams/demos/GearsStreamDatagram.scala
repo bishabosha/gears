@@ -6,10 +6,10 @@ import gears.async.io.IpDatagrams
 import gears.async.io.IpSocketAddress
 import gears.async.io.UnixAddress
 import gears.async.io.UnixDatagrams
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
-import gears.async.streams.Text
 import gears.async.streams.net.ConnectedDatagramSocket
 import gears.async.streams.net.DatagramSocket
 import gears.async.streams.net.udp
@@ -63,14 +63,14 @@ object GearsStreamDatagram {
       support: StreamApp.IoSupport
   ): Unit = {
     import support.console.printLine
-    val request = Text.encode(message, StandardCharsets.UTF_8)
+    val request = Bytes.encode(message, StandardCharsets.UTF_8)
     val sending = report(s"Connected datagram socket to ${socket.peer}") ++
       Stream(request).sink(socket.send(_)) ++
       report(s"Sent datagram of ${request.size} bytes.")
     val receiving = socket.receives
       .take(1)
       .sink { reply =>
-        printLine(s"Received datagram of ${reply.size} bytes: `${Text.decode(reply, StandardCharsets.UTF_8)}`")
+        printLine(s"Received datagram of ${reply.size} bytes: `${reply.decode(StandardCharsets.UTF_8)}`")
       }
     sending
       .merge(receiving) // the reply is awaited as the request goes out
@@ -100,7 +100,7 @@ object GearsStreamDatagram {
     import support.console.printLine
     val echoing = socket.receives
       .map { packet =>
-        val text = Text.decode(packet.bytes, StandardCharsets.UTF_8)
+        val text = packet.bytes.decode(StandardCharsets.UTF_8)
         printLine(s"Received datagram of ${packet.bytes.size} bytes from ${packet.remote}: `$text`")
         packet // back to its sender
       }

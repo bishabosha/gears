@@ -4,6 +4,7 @@ import gears.async.Async
 import gears.async.io.Io
 import gears.async.io.IpStreams
 import gears.async.io.Resolving
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -30,7 +31,7 @@ object GearsStreamWhois {
     Scope {
       val server = tcp.connect(host, port)
       val asking = report(s"connected; sending query `$query`") ++
-        Stream(Text.encode(s"$query\r\n", StandardCharsets.UTF_8)).through(server.writes)
+        Stream(Bytes.encode(s"$query\r\n", StandardCharsets.UTF_8)).through(server.writes)
       val answering = Stream.evalSink {
         var received = 0L
         val lines = server.reads

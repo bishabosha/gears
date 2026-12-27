@@ -4,11 +4,10 @@ package testkit
 import gears.async.Async
 import gears.async.Future
 import gears.async.streams.Alarm
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
-import gears.async.streams.Text
 import gears.async.streams.net.Datagram
 import gears.async.streams.net.udp
 import gears.async.withTimeout
@@ -33,15 +32,15 @@ trait StreamDatagramContract extends ContractSuite {
   private given StreamApp.IoSupport:
     object console extends Console:
       def printLine(msg: String)(using Async): Unit = ()
-      def input: gears.async.streams.Stream[gears.async.streams.Chunk[Byte]] = gears.async.streams.Stream.empty
+      def input: gears.async.streams.Stream[gears.async.streams.Bytes] = gears.async.streams.Stream.empty
       def charset: java.nio.charset.Charset = java.nio.charset.StandardCharsets.UTF_8
     def buffers()(using Scope, Async): Int => ByteBuffer =
       BufferArena.open().allocate
 
   private val loopback = IpSocketAddress(IpAddress.IPv4Loopback, 0)
 
-  private def packet(text: String): Chunk[Byte] = Text.encode(text, StandardCharsets.UTF_8)
-  private def message(bytes: Chunk[Byte]): String = Text.decode(bytes, StandardCharsets.UTF_8)
+  private def packet(text: String): Bytes = Bytes.encode(text, StandardCharsets.UTF_8)
+  private def message(bytes: Bytes): String = bytes.decode(StandardCharsets.UTF_8)
 
   /** Runs an echo server, each packet through the socket's own pipe back to its sender, for `body`, which is given its
     * address.
@@ -100,7 +99,7 @@ trait StreamDatagramContract extends ContractSuite {
             val first = b.receive()
             assertEquals(first.remote, a.address)
             assertEquals(message(first.bytes), full)
-            a.send(Datagram(b.address, Chunk.empty))
+            a.send(Datagram(b.address, Bytes.empty))
             val second = b.receive()
             assertEquals(second.remote, a.address)
             assertEquals(second.bytes.size, 0)

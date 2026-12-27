@@ -2,9 +2,8 @@ package gears.async.http
 
 import gears.async.Async
 import gears.async.Semaphore
-import gears.async.streams.ByteChunk
 import gears.async.streams.ByteSource
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Opening
 import gears.async.streams.Scope
 import gears.async.streams.Scoped
@@ -69,7 +68,7 @@ final class WebSocket private[http] (
   import WebSocket.*
 
   // What has come of the connection and is not yet a whole frame: the reader's.
-  private var held = Chunk.empty[Byte]
+  private var held = Bytes.empty
 
   private val writing = Semaphore(1) // one frame at a time, whoever writes it
   private val masks = new java.util.Random()
@@ -243,7 +242,7 @@ final class WebSocket private[http] (
         before.close()
         inflater = null
       if inflater == null then inflater = new Compressed.Windowed
-    var out = Chunk.empty[Byte]
+    var out = Bytes.empty
     // A slice at a time, so that what a little comes to is seen before much is made of it.
     val whole = java.util.Arrays.copyOf(payload, payload.length + 4)
     whole(payload.length + 2) = 0xff.toByte
@@ -320,8 +319,8 @@ final class WebSocket private[http] (
       bytes(head - 2) = m2
       bytes(head - 1) = m3
       xor(payload, 0, bytes, head, length, m0, m1, m2, m3)
-      connection.write(ByteChunk.wrap(bytes))
-    else connection.write(ByteChunk.wrap(bytes) ++ ByteChunk.wrap(payload))
+      connection.write(Bytes.wrap(bytes))
+    else connection.write(Bytes.wrap(bytes) ++ Bytes.wrap(payload))
 
   private def text(bytes: Array[Byte])(using Async^): String =
     val decoder =
@@ -339,7 +338,7 @@ final class WebSocket private[http] (
     next.asInstanceOf[WebSocketMessage | Null]
 
   // The pieces of the message being put together, and its kind: the reader's.
-  private var pieces: Chunk[Byte] | Null = null
+  private var pieces: Bytes | Null = null
   private var kind = 0
 
   /** As `receive`, but for the pings and pongs, which are given as they come, between messages or within one: for
@@ -368,9 +367,9 @@ final class WebSocket private[http] (
           squeezed = frame.compressed
         if frame.last && pieces == null then whole(kind, payload)
         else
-          val so = if pieces == null then Chunk.empty[Byte] else pieces.nn
+          val so = if pieces == null then Bytes.empty else pieces.nn
           if so.size.toLong + payload.length > maxMessage then refuse(1009, s"A message of more than $maxMessage bytes")
-          pieces = so ++ ByteChunk.wrap(payload)
+          pieces = so ++ Bytes.wrap(payload)
           if !frame.last then null
           else
             val all = pieces.nn

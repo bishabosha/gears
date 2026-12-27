@@ -9,6 +9,7 @@ import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
 import gears.async.io.IpStreams
 import gears.async.io.Resolving
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -93,7 +94,7 @@ object Chat:
     def say(from: Member^, text: String): Unit = tellOthers(s"FROM ${from.name} $text", but = from)
 
   /** Each line as the bytes that go out for it. */
-  private def encoded(line: String) = Text.encode(line + "\n", UTF_8)
+  private def encoded(line: String) = Bytes.encode(line + "\n", UTF_8)
 
   /** One client, for as long as it is here: it is told its name and then what the others say, while what it says is
     * told to them. It is over when the client ends its output, or the connection fails.

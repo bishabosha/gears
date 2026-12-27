@@ -46,7 +46,7 @@ it. What is not stopped is done on purpose: a cleanup attached to a value that i
 - How a client's datagram sockets are made was a function to a context function, which is not supported when the
   result depends on both (`(b: Buffers^, ...) -> (s: Scope^, a: Async^) ?-> X^{s, b}`). It is a trait with one method.
 - A release is kept as a pure function (`Releases`), and `bracket` is where it is trusted to be.
-- A stage is a method whose result names its input: `def writes(chunks: Stream[Chunk[Byte]]^): Stream[Nothing]^{chunks,
+- A stage is a method whose result names its input: `def writes(chunks: Stream[Bytes]^): Stream[Nothing]^{chunks,
   this}`, `Text.lines(texts)`, `Text.decoding(charset)(chunks)`. `through` takes it as it is (`.through(c.writes)`,
   `.through(Text.decoding(UTF_8))`): the method becomes the function `through` wants. So no stage of the library has
   its function type written out any more.
@@ -141,7 +141,7 @@ the TLS interop program. What that took of the library:
   and gives a stream that captures both. The alias `Pipe` cannot be used for this from checked code on 3.10.1: the
   root capability in an alias is its own, and no stream that captures something local fits it. So the library's
   stages have their types written out, and `Pipe` is left for code that is not checked.
-- A connection's `reads` captures the connection (`Stream[Chunk[Byte]]^{this}`): it cannot leave the connection's use.
+- A connection's `reads` captures the connection (`Stream[Bytes]^{this}`): it cannot leave the connection's use.
 - `Stream.merge` of several is typed by what they capture, as `parJoin` is.
 - `net/DatagramSocket.scala` is not checked: its resources are of values that capture what their block closed over,
   which a `Resource` block's type does not allow. Its `sends` is still a `Pipe`, so a checked demo writes

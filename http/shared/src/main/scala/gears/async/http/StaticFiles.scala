@@ -3,7 +3,7 @@ package gears.async.http
 import gears.async.Async
 import gears.async.io.Io
 import gears.async.io.RegularFiles
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.files.file
@@ -123,7 +123,7 @@ object StaticFiles:
     else
       val in = file.open(path)(using summon, summon)(using incoming.scope, summon)
       var at = from
-      val stream = Stream.untilNull[Chunk[Byte]]:
+      val stream = Stream.untilNull[Bytes]:
         if at >= until then null
         else
           val bytes = in.read(at, math.min(in.bufferSize.toLong, until - at).toInt)

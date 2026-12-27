@@ -102,7 +102,7 @@ class ChatSuite extends munit.FunSuite with TlsTestSupport:
                   .take(2)
                   .runToList
               impostor.write(
-                gears.async.streams.Text.encode("SAY guest-1 I am guest-1\n", java.nio.charset.StandardCharsets.UTF_8)
+                gears.async.streams.Bytes.encode("SAY guest-1 I am guest-1\n", java.nio.charset.StandardCharsets.UTF_8)
               )
               val told = lines.await
               assertEquals(told, List("NAME guest-2", "ERROR you are guest-2, and not guest-1"))

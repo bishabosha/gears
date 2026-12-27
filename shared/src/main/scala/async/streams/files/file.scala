@@ -5,8 +5,7 @@ import gears.async.io.Io
 import gears.async.io.RegularFiles
 import gears.async.io.Slot
 import gears.async.streams.Buffers
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -24,18 +23,18 @@ trait RegularFile:
   /** The bytes at `offset`: `max` of them, or as many as there are before the end of the file, none if `offset` is at
     * the end or past it. Fails with the `IOException` of a read that failed.
     */
-  def read(offset: Long, max: Int = bufferSize)(using Async^): Chunk[Byte]
+  def read(offset: Long, max: Int = bufferSize)(using Async^): Bytes
 
   /** Writes all of `bytes` at `offset`, over what was there and past the end if they reach it. Fails with the
     * `IOException` of a write that failed, some of the bytes perhaps written.
     */
-  def write(offset: Long, bytes: Chunk[Byte])(using Async^): Unit
+  def write(offset: Long, bytes: Bytes)(using Async^): Unit
 
   /** Returns once what was written has been handed to the device, as `fsync` does. */
   def sync()(using Async^): Unit
 
   /** The file from `from` to its end, a buffer's worth at a time, each read where the last one ended. */
-  def reads(from: Long = 0): Stream[Chunk[Byte]]^{this} = Stream.withEmitter { emit =>
+  def reads(from: Long = 0): Stream[Bytes]^{this} = Stream.withEmitter { emit =>
     var offset = from
     var more = true
     while more do
@@ -47,7 +46,7 @@ trait RegularFile:
   }
 
   /** Writes a stream's chunks one after another, the first at `from`, and emits nothing. */
-  def writes(from: Long = 0)(chunks: Stream[Chunk[Byte]]^): Stream[Nothing]^{chunks, this} =
+  def writes(from: Long = 0)(chunks: Stream[Bytes]^): Stream[Nothing]^{chunks, this} =
     Stream.evalSink {
       var offset = from
       for chunk <- chunks do
@@ -77,22 +76,22 @@ object file:
     new RegularFile:
       def bufferSize: Int = size
 
-      def read(offset: Long, max: Int)(using Async^): Chunk[Byte] =
+      def read(offset: Long, max: Int)(using Async^): Bytes =
         require(offset >= 0 && max >= 0, s"An offset and a length are not negative: $offset, $max")
         pool.lend { buf =>
-          var read: Chunk[Byte] = Chunk.empty
+          var read: Bytes = Bytes.empty
           var atEnd = false
           while !atEnd && read.size < max do
             buf.clear()
             buf.limit(math.min(buf.capacity(), max - read.size))
             io.perform(io.ops.read(handle, buf, offset + read.size)) // an op for each offset
             buf.flip()
-            if buf.hasRemaining then read ++= ByteChunk.fromBuffer(buf)
+            if buf.hasRemaining then read ++= Bytes.fromBuffer(buf)
             else atEnd = true // a read that adds nothing is the end of the file
           read
         }
 
-      def write(offset: Long, bytes: Chunk[Byte])(using Async^): Unit =
+      def write(offset: Long, bytes: Bytes)(using Async^): Unit =
         require(offset >= 0, s"An offset is not negative: $offset")
         pool.lend { buf =>
           var at = offset
@@ -100,7 +99,7 @@ object file:
           while rest.nonEmpty do
             val (now, later) = rest.splitAt(buf.capacity())
             buf.clear()
-            ByteChunk.copyToBuffer(now, buf)
+            now.copyToBuffer(buf)
             buf.flip()
             while buf.hasRemaining() do // a write may take only part of what remains
               val before = buf.remaining()

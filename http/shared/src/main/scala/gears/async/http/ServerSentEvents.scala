@@ -1,7 +1,7 @@
 package gears.async.http
 
 import gears.async.streams.ByteSource
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Stream
 import gears.async.streams.Text
 
@@ -60,7 +60,7 @@ object ServerSentEvents:
   /** `event` as the bytes that are sent for it: a line to each line of its data, and an empty line to end it. A line
     * break within what has to be one line, the kind of event and the id, is not sent: what follows it is left out.
     */
-  def encoded(event: ServerSentEvent): Chunk[Byte] =
+  def encoded(event: ServerSentEvent): Bytes =
     val text = new StringBuilder
     def oneLine(value: String): String = value.takeWhile(c => c != '\n' && c != '\r')
     event.event.foreach(kind => text.append("event: ").append(oneLine(kind)).append('\n'))
@@ -69,14 +69,14 @@ object ServerSentEvents:
     // Split as a reader splits it, so that a carriage return in the data is a line break there as it is here.
     for line <- event.data.split("\r\n|\n|\r", -1) do text.append("data: ").append(line).append('\n')
     text.append('\n')
-    Text.encode(text.toString, UTF_8)
+    Bytes.encode(text.toString, UTF_8)
 
   /** The events in a stream of bytes, which arrives cut anywhere, read as browsers read them: a line ends with a line
     * feed, a carriage return, or both; a line that starts with a colon is a comment, and is passed over, as is a field
     * that is not known; an empty line ends an event, which is emitted if it has data. What the stream ends within is
     * not an event.
     */
-  def decode(bytes: Stream[Chunk[Byte]]^): Stream[ServerSentEvent]^{bytes} =
+  def decode(bytes: Stream[Bytes]^): Stream[ServerSentEvent]^{bytes} =
     Stream.withEmitter[ServerSentEvent] { emit =>
       val data = new StringBuilder
       var hasData = false

@@ -50,7 +50,7 @@ object StreamApp:
         * `input.through(Text.decoding(charset)).through(Text.lines)`. There is one input, and what one reader of this
         * takes no other is given. A program that has no input, as a test has none, gives a stream that is empty.
         */
-      def input: Stream[Chunk[Byte]]^
+      def input: Stream[Bytes]^
 
       /** What the text of the input is in, as the platform says: by the locale the program was started in, where it has
         * one.

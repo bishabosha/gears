@@ -4,7 +4,7 @@ package node
 import gears.async.Async
 import gears.async.Future
 import gears.async.io.testkit.BufferArena
-import gears.async.streams.ByteChunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -28,7 +28,7 @@ class NodeLateReadSuite extends munit.FunSuite {
   private given StreamApp.IoSupport with {
     object console extends Console {
       def printLine(msg: String)(using Async): Unit = ()
-      def input: gears.async.streams.Stream[gears.async.streams.Chunk[Byte]] = gears.async.streams.Stream.empty
+      def input: gears.async.streams.Stream[gears.async.streams.Bytes] = gears.async.streams.Stream.empty
       def charset: java.nio.charset.Charset = java.nio.charset.StandardCharsets.UTF_8
     }
     def buffers()(using Scope, Async): Int => ByteBuffer =
@@ -46,7 +46,7 @@ class NodeLateReadSuite extends munit.FunSuite {
             listener
               .sessions { accepted =>
                 Stream.evalSink {
-                  accepted.write(ByteChunk.wrap(Array.tabulate[Byte](size)(_.toByte)))
+                  accepted.write(Bytes.wrap(Array.tabulate[Byte](size)(_.toByte)))
                   accepted.endOfOutput()
                 }
               }

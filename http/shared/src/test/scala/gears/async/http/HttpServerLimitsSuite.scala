@@ -6,7 +6,7 @@ import gears.async.Future
 import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
-import gears.async.streams.ByteChunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
@@ -55,7 +55,7 @@ class HttpServerLimitsSuite extends IoSuite:
         assert(silent._1 == "closed" && silent._2 >= 250.millis && silent._2 < 2.seconds, s"saying nothing: $silent")
         val slow = Scope:
           val connection = tcp.connect(address)
-          connection.write(ByteChunk.wrap("GET / HTTP/1.1\r\nHost: loc".getBytes("UTF-8")))
+          connection.write(Bytes.wrap("GET / HTTP/1.1\r\nHost: loc".getBytes("UTF-8")))
           ending(connection)
         assert(slow._1 == "closed" && slow._2 >= 250.millis && slow._2 < 2.seconds, s"half a head: $slow")
         // One that asks is answered, however long it took between, within the time a connection is kept for.
@@ -117,10 +117,10 @@ class HttpServerLimitsSuite extends IoSuite:
         assertEquals(within, (200, "1000 bytes"))
         val over = post(HttpBody.Bytes(new Array[Byte](1001)))
         assertEquals(over._1, 413)
-        val pieces = Stream(Seq.fill(4)(ByteChunk.wrap(new Array[Byte](300)))*)
+        val pieces = Stream(Seq.fill(4)(Bytes.wrap(new Array[Byte](300)))*)
         val streamed = post(HttpBody.Streamed(pieces))
         assertEquals(streamed._1, 413)
-        val small = post(HttpBody.Streamed(Stream(ByteChunk.wrap(new Array[Byte](300)))))
+        val small = post(HttpBody.Streamed(Stream(Bytes.wrap(new Array[Byte](300)))))
         assertEquals(small, (200, "300 bytes"))
         serving.cancel()
       }
@@ -128,7 +128,7 @@ class HttpServerLimitsSuite extends IoSuite:
 
   test("the limit of a body is a stage: so many bytes pass it, each run counted anew, and one more fails it") {
     Io.run(using backend):
-      def pieces(count: Int) = Stream(Seq.fill(count)(ByteChunk.wrap(new Array[Byte](300)))*)
+      def pieces(count: Int) = Stream(Seq.fill(count)(Bytes.wrap(new Array[Byte](300)))*)
       val within = pieces(3).through(HttpBody.limit(1000))
       // Run twice, and counted from nothing each time.
       val first = within.runToList.map(_.size).sum
@@ -203,7 +203,7 @@ class HttpServerLimitsSuite extends IoSuite:
         val serving = Future(HttpServer.serve(listener, handler))
         val connection = tcp.connect(listener.address.asInstanceOf[IpSocketAddress])
         val http = new Http1(connection)
-        def send(text: String): Unit = connection.write(ByteChunk.wrap(text.getBytes("UTF-8")))
+        def send(text: String): Unit = connection.write(Bytes.wrap(text.getBytes("UTF-8")))
         def answer(method: String): (ResponseHead, String) =
           val head = http.readResponseHead()
           (head, new String(Http1.all(http.responseBody(method, head)), "UTF-8"))
@@ -260,7 +260,7 @@ class HttpServerLimitsSuite extends IoSuite:
             val connection = tcp.connect(address)
             val http = new Http1(connection)
             val two = "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\nGET /second HTTP/1.1\r\nHost: localhost\r\n\r\n"
-            connection.write(ByteChunk.wrap(two.getBytes("UTF-8")))
+            connection.write(Bytes.wrap(two.getBytes("UTF-8")))
             val answers = List.fill(2) {
               val head = http.readResponseHead()
               new String(Http1.all(http.responseBody("GET", head)), "UTF-8")
@@ -306,7 +306,7 @@ class HttpServerLimitsSuite extends IoSuite:
           val serving = Future(HttpServer.serve(listener, handler, settings = settings))
           val connection = tcp.connect(listener.address.asInstanceOf[IpSocketAddress])
           val http = new Http1(connection)
-          def send(text: String): Unit = connection.write(ByteChunk.wrap(text.getBytes("UTF-8")))
+          def send(text: String): Unit = connection.write(Bytes.wrap(text.getBytes("UTF-8")))
           def answer(): String =
             val head = http.readResponseHead()
             assert(Http1.keptAlive(head.version, head.headers), "the connection was not kept")

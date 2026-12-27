@@ -6,7 +6,7 @@ import gears.async.io.Io
 import gears.async.io.RegularFiles
 import gears.async.io.testkit.HostFiles
 import gears.async.io.testkit.HostPath
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -38,13 +38,13 @@ object GearsStreamFile {
       val source = fifo.reader(path, bufferSize = 1024)
       // What one writer sent, to its end: nothing, while there is no writer.
       val writer = Stream.evalSink {
-        var contents: Chunk[Byte] = Chunk.empty
+        var contents: Bytes = Bytes.empty
         for chunk <- source.reads do
           printLine(s"actually read ${chunk.size} bytes")
           contents ++= chunk
         if contents.nonEmpty then
           printLine(s"End of file reached. Contents are ${contents.size} long.")
-          printLine(s"File contents: `${Text.decode(contents, StandardCharsets.UTF_8)}`")
+          printLine(s"File contents: `${contents.decode(StandardCharsets.UTF_8)}`")
       }
       // Nothing says that a writer has opened the FIFO: it is looked at again shortly.
       (report("opened file; starting to read...") ++ (writer ++ Stream.sleep(50.millis)).repeat).foreachDrop
@@ -54,7 +54,7 @@ object GearsStreamFile {
   /** Writes the message to a FIFO again and again, until its reader goes or the program is stopped. */
   def write(path: String, message: String)(using io: Io[Fifos], async: Async, support: StreamApp.IoSupport): Unit = {
     import support.console.printLine
-    val bytes = Text.encode(message, StandardCharsets.UTF_8)
+    val bytes = Bytes.encode(message, StandardCharsets.UTF_8)
     printLine(s"attempt to open file $path")
     Scope {
       val sink = fifo.writer(path)
@@ -94,7 +94,7 @@ object GearsStreamFile {
       val path = dir.resolve("lines.txt")
       HostFiles.write(path, Array.emptyByteArray) // opening a file neither makes it nor empties it
       def line(n: Int) = s"line $n of $lines"
-      def sum(bytes: Chunk[Byte]): Long = bytes.toArray.foldLeft(0L)((total, b) => total + (b & 0xff))
+      def sum(bytes: Bytes): Long = bytes.toArray.foldLeft(0L)((total, b) => total + (b & 0xff))
 
       // Written a hundred lines at a time, each write where the last ended, then synced.
       var written = 0L
@@ -102,7 +102,7 @@ object GearsStreamFile {
       Scope {
         val out = file.open(path.toString, write = true)
         Stream((1 to lines).grouped(100).toSeq*)
-          .map(group => Text.encode(group.map(line(_) + "\n").mkString, StandardCharsets.UTF_8))
+          .map(group => Bytes.encode(group.map(line(_) + "\n").mkString, StandardCharsets.UTF_8))
           .map { chunk =>
             written += chunk.size
             writtenSum += sum(chunk)

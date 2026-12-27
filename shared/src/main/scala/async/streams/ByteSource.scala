@@ -20,7 +20,7 @@ trait ByteSource:
     *
     * This is the read the others are made of: it allocates nothing for a chunk but the chunk.
     */
-  def readOrNull()(using Async^): Chunk[Byte] | Null
+  def readOrNull()(using Async^): Bytes | Null
 
   /** Lends what came next to `f`, in a buffer, between its position and its limit, and says whether there was anything:
     * `false` at the end, when `f` is not called. As `readOrNull` otherwise, of which it is the read that copies
@@ -38,10 +38,10 @@ trait ByteSource:
       true
 
   /** `readOrNull`, with `None` for the end. */
-  final def read()(using Async^): Option[Chunk[Byte]] = Option(readOrNull())
+  final def read()(using Async^): Option[Bytes] = Option(readOrNull())
 
   /** What comes, as it arrives, until the end: `readOrNull` as a stream, which fails as a read does. */
-  def reads: Stream[Chunk[Byte]]^{this} = Stream.untilNull(readOrNull())
+  def reads: Stream[Bytes]^{this} = Stream.untilNull(readOrNull())
 
 /** Something bytes are written to, in order: a connection, or the write end of a FIFO. */
 trait ByteSink:
@@ -53,7 +53,7 @@ trait ByteSink:
     * A write that fails, or is cancelled before all of it has gone, leaves the output cut short within its chunk: every
     * write after it fails with an `IOException`, since nothing can follow half a chunk.
     */
-  def write(bytes: Chunk[Byte])(using Async^): Unit
+  def write(bytes: Bytes)(using Async^): Unit
 
   /** Writes the bytes of `src` between its position and its limit, all of them, which leaves it at its limit: as
     * `write` otherwise, of which it is the write that copies nothing where the sink writes from buffers, as a
@@ -63,7 +63,7 @@ trait ByteSink:
     */
   private[async] def writeBuffer(src: ByteBuffer^)(using Async^): Unit =
     val from = src.position()
-    try write(ByteChunk.fromBuffer(src))
+    try write(Bytes.fromBuffer(src))
     catch
       case e: Throwable =>
         src.position(from)
@@ -72,7 +72,7 @@ trait ByteSink:
   /** Writes a stream's chunks, in order, and emits nothing: `write` for a stream, which fails as a write does. The
     * output is not ended when the stream is.
     */
-  def writes(upstream: Stream[Chunk[Byte]]^): Stream[Nothing]^{upstream, this} = upstream.sink(write)
+  def writes(upstream: Stream[Bytes]^): Stream[Nothing]^{upstream, this} = upstream.sink(write)
 
 object ByteSource:
 
@@ -122,7 +122,7 @@ object ByteSource:
         by = 0L
       def until(nanoTime: Long): Unit = by = if nanoTime == 0L then 1L else nanoTime
 
-      def readOrNull()(using Async^): Chunk[Byte] | Null =
+      def readOrNull()(using Async^): Bytes | Null =
         held.turns.taking:
           if atEnd then null
           else
@@ -130,7 +130,7 @@ object ByteSource:
             buf.clear()
             readSome()
             buf.flip()
-            if buf.hasRemaining then ByteChunk.fromBuffer(buf) // copied: the buffer is for the next read
+            if buf.hasRemaining then Bytes.fromBuffer(buf) // copied: the buffer is for the next read
             else // a read that adds nothing is the end
               atEnd = endsOnce
               null
@@ -187,7 +187,7 @@ object ByteSink:
     new Turns:
       def within(limit0: FiniteDuration | Null): Unit = limit = limit0
 
-      def write(bytes: Chunk[Byte])(using Async^): Unit =
+      def write(bytes: Bytes)(using Async^): Unit =
         held.turns.taking:
           val failed = broken
           if failed != null then throw failed
@@ -197,7 +197,7 @@ object ByteSink:
             while rest.nonEmpty do // a chunk of any size, a buffer's worth at a time
               val (now, later) = rest.splitAt(buf.capacity())
               buf.clear()
-              ByteChunk.copyToBuffer(now, buf)
+              now.copyToBuffer(buf)
               buf.flip()
               while buf.hasRemaining() do some(writeOp) // a write may take only part of what remains
               rest = later

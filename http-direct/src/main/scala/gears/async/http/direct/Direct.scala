@@ -2,7 +2,7 @@ package gears.async.http.direct
 
 import gears.async.Async
 import gears.async.io.Io
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Stream
 
 import java.util.concurrent.CancellationException
@@ -46,7 +46,7 @@ open class DirectMonad extends MonadError[Direct]:
 
 /** Gears' streams, as the libraries are told of them: a body that is streamed is a stream of chunks of bytes. */
 trait GearsStreams extends Streams[GearsStreams]:
-  override type BinaryStream = Stream[Chunk[Byte]]
+  override type BinaryStream = Stream[Bytes]
   override type Pipe[A, B] = gears.async.streams.Stream[A] => gears.async.streams.Stream[B]
 
 object GearsStreams extends GearsStreams

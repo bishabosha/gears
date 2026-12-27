@@ -2,9 +2,8 @@ package gears.async.http
 
 import gears.async.Async
 import gears.async.Semaphore
-import gears.async.streams.ByteChunk
 import gears.async.streams.ByteSource
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Opening
 import gears.async.streams.Scope
 import gears.async.streams.Scoped
@@ -43,10 +42,10 @@ object ContentEncoding:
   /** `bytes` compressed as `coding`, a piece to each that has something to say: what was written so far can be read
     * from what was emitted so far.
     */
-  def encode(coding: String)(bytes: Stream[Chunk[Byte]]^): Stream[Chunk[Byte]]^{bytes} =
+  def encode(coding: String)(bytes: Stream[Bytes]^): Stream[Bytes]^{bytes} =
     val name = named(coding)
     if name == null then unknown(coding)
-    Stream.withEmitter[Chunk[Byte]] { emit =>
+    Stream.withEmitter[Bytes] { emit =>
       val writer = new Compressed.Writer(gzip = name == Gzip)
       try
         for chunk <- bytes do
@@ -61,7 +60,7 @@ object ContentEncoding:
     val name = named(coding)
     if name == null then unknown(coding)
     val writer = new Compressed.Writer(gzip = name == Gzip)
-    try (writer.write(ByteChunk.wrap(bytes)) ++ writer.end()).toArray
+    try (writer.write(Bytes.wrap(bytes)) ++ writer.end()).toArray
     finally writer.close()
 
   /** What a source of compressed bytes is of, read as it is read. It holds memory of the platform's until it has been
@@ -84,8 +83,8 @@ object ContentEncoding:
         body
       finally guard.release()
 
-    def readOrNull()(using Async^): Chunk[Byte] | Null =
-      var out: Chunk[Byte] | Null = null
+    def readOrNull()(using Async^): Bytes | Null =
+      var out: Bytes | Null = null
       while out == null && !ended do
         val chunk = source.readOrNull()
         if chunk == null then

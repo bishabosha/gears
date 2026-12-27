@@ -27,8 +27,7 @@ import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
 import gears.async.io.RegularFiles
 import gears.async.io.testkit.HostFiles
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -97,7 +96,7 @@ class GearsServerSuite extends IoSuite:
       .serverLogicSuccess[Direct] { _ =>
         Stream((1 to 5)*).map { n =>
           Async.group(Future(()).await)
-          ByteChunk.wrap(s"tick $n\n".getBytes(UTF_8)): Chunk[Byte]
+          Bytes.wrap(s"tick $n\n".getBytes(UTF_8)): Bytes
         }
       }
 
@@ -419,7 +418,7 @@ class GearsServerSuite extends IoSuite:
           val connection = tcp.connect(IpSocketAddress(IpAddress.IPv4Loopback, port))
           val asking = s"GET /pushing HTTP/1.1\r\nHost: localhost:$port\r\nUpgrade: websocket\r\n" +
             "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
-          connection.write(ByteChunk.wrap(asking.getBytes(UTF_8)))
+          connection.write(Bytes.wrap(asking.getBytes(UTF_8)))
           val seen = new java.io.ByteArrayOutputStream
           def has(what: String): Boolean = new String(seen.toByteArray, "ISO-8859-1").contains(what)
           // A ping of the endpoint's (0x89, two bytes, "hi"), the answer to this end's (0x8a, "yo"), and what is pushed.
@@ -433,7 +432,7 @@ class GearsServerSuite extends IoSuite:
             if !asked && has("\r\n\r\n") then
               asked = true
               // This end's ping, masked with zeros as a client's frames must be masked.
-              connection.write(ByteChunk.wrap(Array[Byte](0x89.toByte, 0x82.toByte, 0, 0, 0, 0, 'y', 'o')))
+              connection.write(Bytes.wrap(Array[Byte](0x89.toByte, 0x82.toByte, 0, 0, 0, 0, 'y', 'o')))
         // The other end closes: the endpoint's stream, which has no end of its own, is stopped.
         val client = HttpClient()
         Scope:
@@ -688,7 +687,7 @@ class GearsServerSuite extends IoSuite:
       serving() { port =>
         for settings <- Seq(HttpClient.Settings(), second) do
           val client = HttpClient(settings = settings)
-          val parts = Stream((1 to 3)*).map(n => ByteChunk.wrap(s"part $n\n".getBytes(UTF_8)): Chunk[Byte])
+          val parts = Stream((1 to 3)*).map(n => Bytes.wrap(s"part $n\n".getBytes(UTF_8)): Bytes)
           val body = HttpBody.Trailed(HttpBody.Streamed(parts), () => Seq(Header("X-Check", "abc")))
           Scope:
             val response = client.send(HttpRequest("POST", "http", s"localhost:$port", "/trailed", Nil, body))

@@ -1,11 +1,9 @@
 package gears.async.http
 
 import gears.async.Async
-import gears.async.streams.ByteChunk
 import gears.async.streams.ByteSource
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Stream
-import gears.async.streams.Text
 
 import java.nio.charset.StandardCharsets.ISO_8859_1
 import java.nio.charset.StandardCharsets.UTF_8
@@ -103,7 +101,7 @@ object Multipart:
     "\"" + text.replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
   /** Where `what` first is in `bytes`, whole, from `from` on: -1 if it is not there. */
-  private def find(bytes: Chunk[Byte], what: Array[Byte], from: Int = 0): Int =
+  private def find(bytes: Bytes, what: Array[Byte], from: Int = 0): Int =
     val last = bytes.size - what.length
     var at = bytes.indexOf(what(0), from)
     while at >= 0 && at <= last do
@@ -114,7 +112,7 @@ object Multipart:
     -1
 
   /** Whether `bytes` begin as `what` does, as far as they go. */
-  private def begins(bytes: Chunk[Byte], what: Array[Byte]): Boolean =
+  private def begins(bytes: Bytes, what: Array[Byte]): Boolean =
     val count = math.min(bytes.size, what.length)
     var i = 0
     while i < count && bytes(i) == what(i) do i += 1
@@ -128,7 +126,7 @@ object Multipart:
     */
   enum Piece:
     case Head(headers: Seq[Header])
-    case Data(bytes: Chunk[Byte])
+    case Data(bytes: Bytes)
     case End
 
   private def wrong(what: String): Nothing = throw new HttpException(s"A body of several parts $what", 400)
@@ -146,12 +144,12 @@ object Multipart:
   private final class Reader(boundary: String):
     private val mark = ("--" + boundary).getBytes(ISO_8859_1)
     private val next = ("\r\n--" + boundary).getBytes(ISO_8859_1)
-    private var held: Chunk[Byte] = Chunk.empty
+    private var held: Bytes = Bytes.empty
     private var state = Before
     private var first = true // nothing was passed over yet: a mark may be at the very beginning
     private var headers = Seq.newBuilder[Header]
 
-    def read(bytes: Chunk[Byte], piece: Piece => Unit): Unit =
+    def read(bytes: Bytes, piece: Piece => Unit): Unit =
       held = held ++ bytes
       while step(piece) do ()
 
@@ -183,7 +181,7 @@ object Multipart:
       case Marked =>
         if held.size < 2 then false
         else if held(0) == '-' && held(1) == '-' then
-          held = Chunk.empty
+          held = Bytes.empty
           state = Over
           false
         else
@@ -203,7 +201,7 @@ object Multipart:
           state = Opening
           true
         else
-          val line = Text.decode(held.take(end), UTF_8)
+          val line = held.take(end).decode(UTF_8)
           val colon = line.indexOf(':')
           if colon <= 0 then wrong("with a header that is not one")
           headers += Header(line.substring(0, colon).trim, line.substring(colon + 1).trim)
@@ -248,7 +246,7 @@ object Multipart:
     *   case Multipart.Piece.End           => // it ends
     * }}}
     */
-  def pieces(boundary: String)(bytes: Stream[Chunk[Byte]]^): Stream[Piece]^{bytes} =
+  def pieces(boundary: String)(bytes: Stream[Bytes]^): Stream[Piece]^{bytes} =
     Stream.withEmitter[Piece] { emit =>
       val reader = new Reader(boundary)
       for chunk <- bytes do reader.read(chunk, piece => emit(piece))
@@ -259,13 +257,13 @@ object Multipart:
   private final class Parts:
     val found = Seq.newBuilder[MultipartPart]
     private var headers = Seq.empty[Header]
-    private var body: Chunk[Byte] = Chunk.empty
+    private var body: Bytes = Bytes.empty
     def add(piece: Piece): Unit = piece match
       case Piece.Head(read)  => headers = read
       case Piece.Data(bytes) => body = body ++ bytes
       case Piece.End         =>
         found += MultipartPart(headers, body.toArray)
-        body = Chunk.empty
+        body = Bytes.empty
 
   /** The parts of `body`, which `boundary` is between, in the order they come. What comes before the first of them, and
     * after the last, is passed over. A body that is not made as such a body is fails with an `HttpException`, as the
@@ -274,7 +272,7 @@ object Multipart:
   def parse(body: Array[Byte], boundary: String): Seq[MultipartPart] =
     val reader = new Reader(boundary)
     val parts = new Parts
-    reader.read(ByteChunk.wrap(body), parts.add)
+    reader.read(Bytes.wrap(body), parts.add)
     reader.end()
     parts.found.result()
 
@@ -304,7 +302,7 @@ object Multipart:
   def boundaryFor(parts: Seq[MultipartPart]): String =
     val random = new java.util.Random()
     var chosen = ""
-    while chosen.isEmpty || parts.exists(part => find(ByteChunk.wrap(part.body), chosen.getBytes(ISO_8859_1)) >= 0) do
+    while chosen.isEmpty || parts.exists(part => find(Bytes.wrap(part.body), chosen.getBytes(ISO_8859_1)) >= 0) do
       chosen = "gears-" + java.lang.Long.toHexString(random.nextLong()) + java.lang.Long.toHexString(random.nextLong())
     chosen
 

@@ -1,8 +1,7 @@
 package gears.async.io.testkit
 
 import gears.async.UnboundedChannel
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Stream
 
 import java.nio.charset.Charset
@@ -18,10 +17,10 @@ object StandardInput:
   /** The standard input, its bytes as Node hands them over: until its end. Node has no blocking op, and tells of what
     * arrives, which waits here until it is read.
     */
-  def reads(): Stream[Chunk[Byte]] =
-    val arrived = UnboundedChannel[Chunk[Byte]]()
+  def reads(): Stream[Bytes] =
+    val arrived = UnboundedChannel[Bytes]()
     val onData: js.Function1[Uint8Array, Unit] = bytes =>
-      arrived.sendImmediately(ByteChunk.wrap(new Int8Array(bytes.buffer, bytes.byteOffset, bytes.length).toArray))
+      arrived.sendImmediately(Bytes.wrap(new Int8Array(bytes.buffer, bytes.byteOffset, bytes.length).toArray))
     val onEnd: js.Function0[Unit] = () => arrived.close()
     process.stdin.on("data", onData)
     process.stdin.on("end", onEnd)

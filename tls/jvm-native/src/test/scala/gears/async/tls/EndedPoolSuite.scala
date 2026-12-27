@@ -6,7 +6,7 @@ import gears.async.Future
 import gears.async.io.Io
 import gears.async.io.testkit.BufferArena
 import gears.async.io.testkit.MarkedBuffers
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.net.Connection
 
@@ -32,8 +32,8 @@ class EndedPoolSuite extends OverBackend with TlsTestSupport:
             val here = server.secure(far)(using outer)
             (there.await, here)
           val sent = far.written
-          intercept[IOException](here.write(Chunk(1.toByte)))
-          there.write(Chunk(2.toByte))
+          intercept[IOException](here.write(Bytes.wrap(Array(1.toByte))))
+          there.write(Bytes.wrap(Array(2.toByte)))
           intercept[IOException](here.readOrNull())
           assertEquals(far.written, sent)
           assertEquals(marked.writtenSince, 0)
@@ -49,10 +49,10 @@ class EndedPoolSuite extends OverBackend with TlsTestSupport:
     val reached = Future.Promise[Unit]()
     val gate = Future.Promise[Unit]()
     def hold(): Unit = holding = true
-    def readOrNull()(using Async): Chunk[Byte] | Null =
+    def readOrNull()(using Async): Bytes | Null =
       asked.complete(scala.util.Success(()))
       under.readOrNull()
-    def write(bytes: Chunk[Byte])(using Async): Unit =
+    def write(bytes: Bytes)(using Async): Unit =
       if holding then
         holding = false
         reached.complete(scala.util.Success(()))
@@ -84,7 +84,7 @@ class EndedPoolSuite extends OverBackend with TlsTestSupport:
               val here = server.secure(stuck)(using outer)
               there.await
               stuck.hold()
-              Future(here.write(Chunk(1.toByte)))
+              Future(here.write(Bytes.wrap(Array(1.toByte))))
               stuck.reached.asFuture.await
               // One that is still to hear from its client, as the scope ends.
               val later = new Stuck(farLater)

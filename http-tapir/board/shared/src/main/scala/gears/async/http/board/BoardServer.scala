@@ -13,8 +13,7 @@ import gears.async.io.IpAddress
 import gears.async.io.IpStreams
 import gears.async.io.RegularFiles
 import gears.async.io.Resolving
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -129,7 +128,7 @@ final class BoardServer(platform: String, scope: Scope)(using
   /** Keeps what is sent in a file of its own, written a chunk at a time as it arrives, and pins it to the note. What is
     * longer than a file may be is read no further, and refused.
     */
-  private def keep(id: Long, by: String, name: String, kind: Option[String], bytes: Stream[Chunk[Byte]])(using
+  private def keep(id: Long, by: String, name: String, kind: Option[String], bytes: Stream[Bytes])(using
       Async
   ): Either[Refusal, Note] =
     if board.get(id).isEmpty then Left(missing(id))
@@ -162,7 +161,7 @@ final class BoardServer(platform: String, scope: Scope)(using
     Api.attachForm.gearsSecurityLogic(letIn).gearsLogic { by => (id, form) =>
       val part = form.file
       val name = part.fileName.getOrElse("file")
-      keep(id, by, name, part.contentType.map(_.toString), Stream.of(ByteChunk.wrap(part.body): Chunk[Byte]))
+      keep(id, by, name, part.contentType.map(_.toString), Stream.of(Bytes.wrap(part.body): Bytes))
     }
 
   private val attachment: Served =
@@ -171,13 +170,13 @@ final class BoardServer(platform: String, scope: Scope)(using
         case None                 => Left(refusal(StatusCode.NotFound, s"Nothing is pinned to a note $id"))
         case Some((pinned, path)) =>
           // The file is open for as long as the stream is read, which is after this has returned.
-          val read: Stream[Chunk[Byte]] = Stream.scoped(file.open(path).reads())
+          val read: Stream[Bytes] = Stream.scoped(file.open(path).reads())
           Right((pinned.contentType, s"""attachment; filename="${pinned.name}"""", pinned.size, read))
     }
 
   private val exported: Served =
     Api.exported.gearsLogicSuccess { _ =>
-      Stream(board.all*).map(note => ByteChunk.wrap((write(note) + "\n").getBytes(UTF_8)): Chunk[Byte])
+      Stream(board.all*).map(note => Bytes.wrap((write(note) + "\n").getBytes(UTF_8)): Bytes)
     }
 
   /** The board's events for as long as they are read, with a line of nothing every so often, which keeps what stands
@@ -257,7 +256,7 @@ object BoardServer:
 
   private inline val Binary = "application/octet-stream"
   private val Beat = 20.seconds
-  private val StillThere: Chunk[Byte] = ByteChunk.wrap(": still here\n\n".getBytes(UTF_8))
+  private val StillThere: Bytes = Bytes.wrap(": still here\n\n".getBytes(UTF_8))
 
   private val Welcome = List(
     ("Welcome! Sign in with any name, then double-click the board to pin a note.", "yellow", 40, 40),

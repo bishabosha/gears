@@ -1,8 +1,7 @@
 package gears.async.http
 
 import gears.async.Async
-import gears.async.streams.ByteChunk
-import gears.async.streams.Chunk
+import gears.async.streams.Bytes
 
 import java.io.IOException
 
@@ -13,11 +12,11 @@ import java.io.IOException
 private[http] object Compressed:
   private def fail(what: String): Nothing = throw new IOException(s"What was compressed cannot be read: $what")
 
-  private def little(value: Long): Chunk[Byte] =
-    ByteChunk.wrap(Array.tabulate[Byte](4)(i => (value >>> (8 * i)).toByte))
+  private def little(value: Long): Bytes =
+    Bytes.wrap(Array.tabulate[Byte](4)(i => (value >>> (8 * i)).toByte))
 
   // Gzip's head: deflate, no flags, no time, and a system that is not known.
-  private def head: Chunk[Byte] = ByteChunk.wrap(Array[Byte](0x1f, 0x8b.toByte, 8, 0, 0, 0, 0, 0, 0, 0xff.toByte))
+  private def head: Bytes = Bytes.wrap(Array[Byte](0x1f, 0x8b.toByte, 8, 0, 0, 0, 0, 0, 0, 0xff.toByte))
 
   /** Writes gzip, or deflate in zlib's wrapping, which is what HTTP calls `deflate`. Each piece is flushed, so that
     * what was written so far can be read from what was made so far.
@@ -25,21 +24,21 @@ private[http] object Compressed:
   final class Writer(gzip: Boolean):
     private val coder = Zlib.deflater(wrapped = !gzip, summed = gzip)
     private var size = 0L
-    private var ahead: Chunk[Byte] = if gzip then head else Chunk.empty
+    private var ahead: Bytes = if gzip then head else Bytes.empty
 
-    private def led(made: Chunk[Byte]): Chunk[Byte] =
+    private def led(made: Bytes): Bytes =
       val whole = ahead ++ made
-      ahead = Chunk.empty
+      ahead = Bytes.empty
       whole
 
-    def write(bytes: Chunk[Byte])(using Async): Chunk[Byte] =
-      if bytes.isEmpty then Chunk.empty
+    def write(bytes: Bytes)(using Async): Bytes =
+      if bytes.isEmpty then Bytes.empty
       else
         size += bytes.size
         led(coder(bytes.toArray))
 
     /** There is no more: what was still held back, and gzip's check and length. */
-    def end()(using Async): Chunk[Byte] =
+    def end()(using Async): Bytes =
       val last = led(coder.end())
       if gzip then last ++ little(coder.sum) ++ little(size) else last
 
@@ -59,7 +58,7 @@ private[http] object Compressed:
     */
   final class Reader:
     private var state = Detect
-    private var held = Chunk.empty[Byte] // what has come of a part that has not all come
+    private var held = Bytes.empty // what has come of a part that has not all come
     private var coder: Zlib.Coder | Null = null
     private var size = 0L
     private var flags = -1 // of gzip's head, those of its fields still to come: -1 before they are read
@@ -72,9 +71,9 @@ private[http] object Compressed:
 
     private def unsigned(index: Int): Int = held(index) & 0xff
 
-    def read(bytes: Chunk[Byte])(using Async): Chunk[Byte] =
+    def read(bytes: Bytes)(using Async): Bytes =
       held = held ++ bytes
-      var out = Chunk.empty[Byte]
+      var out = Bytes.empty
       var more = true
       // What is held is of the part that `state` says, from its beginning: `more`, while there may be a whole part.
       while more do
@@ -107,7 +106,7 @@ private[http] object Compressed:
               // A name, and then a comment, each to its zero: what comes before that is passed over as it comes.
               val zero = held.indexOf(0.toByte)
               if zero < 0 then
-                held = Chunk.empty
+                held = Bytes.empty
                 more = false
               else
                 held = held.drop(zero + 1)
@@ -149,10 +148,10 @@ private[http] object Compressed:
       out
 
     // What is held, read as deflate: what of it follows deflate's end, where that was in it, is held still.
-    private def inflate()(using Async): Chunk[Byte] =
+    private def inflate()(using Async): Bytes =
       val in = coder.nn
       val made = in(held.toArray)
-      held = if in.ended then held.drop(held.size - in.left) else Chunk.empty
+      held = if in.ended then held.drop(held.size - in.left) else Bytes.empty
       made
 
     /** There is no more: it fails if the bytes were cut short. */
@@ -177,8 +176,8 @@ private[http] object Compressed:
   final class Windowed:
     private var coder: Zlib.Coder | Null = null
 
-    def read(bytes: Array[Byte])(using Async): Chunk[Byte] =
-      var out = Chunk.empty[Byte]
+    def read(bytes: Array[Byte])(using Async): Bytes =
+      var out = Bytes.empty
       var rest = bytes
       while rest.nonEmpty do
         var in = coder
