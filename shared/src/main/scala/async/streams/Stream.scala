@@ -404,7 +404,7 @@ sealed trait Stream[+A]:
             case e: Throwable             => waiting.end(e)
         }
         var next = waiting.take()
-        while next != Stream.End do
+        while next != Stream.Absent do
           downstream(next.asInstanceOf[B])
           next = waiting.take()
       }
@@ -580,7 +580,7 @@ object Stream:
   /** What `conflate`'s upstream has emitted and its downstream has not yet taken, joined: one putter's and one taker's.
     */
   private final class Conflated[B](most: Long, weigh: B => Async^ ?=> Long, join: (B, B) => Async^ ?=> B):
-    private var held: Any = End // what waits, or `End` where nothing does
+    private var held: Any = Absent // what waits, or `Absent` where nothing does
     private var weight = 0L
     private var ended = false
     private var failure: Throwable | Null = null
@@ -603,19 +603,19 @@ object Stream:
       while !placed do
         var woken: Future.Promise[Unit] | Null = null
         var wait: Future.Promise[Unit] | Null = null
-        var before: Any = End // what waited, taken out to be joined with this one
+        var before: Any = Absent // what waited, taken out to be joined with this one
         synchronized {
-          if held == End then
+          if held == Absent then
             held = x
             weight = added
             placed = true
             woken = wake()
           else if weight + added <= most then
             before = held
-            held = End
+            held = Absent
           else wait = park()
         }
-        if before != End then
+        if before != Absent then
           // Joined with no lock held, as `join` may wait: whoever comes to take meanwhile finds nothing, and waits.
           val joined = join(before.asInstanceOf[B], x)
           synchronized {
@@ -635,19 +635,19 @@ object Stream:
       }
       if woken != null then woken.complete(Done)
 
-    /** What waited, or `End` once upstream has ended and nothing does: fails as upstream failed, after what it emitted
-      * before that.
+    /** What waited, or `Absent` once upstream has ended and nothing does: fails as upstream failed, after what it
+      * emitted before that.
       */
     def take()(using Async^): Any =
-      var taken: Any = End
+      var taken: Any = Absent
       var over = false
-      while (taken == End) && !over do
+      while (taken == Absent) && !over do
         var woken: Future.Promise[Unit] | Null = null
         var wait: Future.Promise[Unit] | Null = null
         synchronized {
-          if held != End then
+          if held != Absent then
             taken = held
-            held = End
+            held = Absent
             weight = 0L
             woken = wake()
           else if ended then
@@ -672,10 +672,10 @@ object Stream:
   private[streams] final class Stop extends RuntimeException(null, null, false, false)
 
   /** A stream of what `read` gives each time an element is wanted, as its run emits it. */
-  private def reading[A](read: Async^ ?=> A | End.type): Stream[A]^{read} = new Stream[A] {
+  private def reading[A](read: Async^ ?=> A | Absent.type): Stream[A]^{read} = new Stream[A] {
     protected def run(downstream: Sink[A]^)(using Async^): Unit =
       var x = read
-      while x != End do
+      while x != Absent do
         downstream(x.asInstanceOf[A])
         x = read
   }
@@ -685,7 +685,7 @@ object Stream:
     */
   def untilNull[A](next: Async^ ?=> A | Null): Stream[A]^{next} = reading:
     val x = next
-    if x == null then End else x.asInstanceOf[A]
+    if x == null then Absent else x.asInstanceOf[A]
 
   /** The stream of no elements. */
   val empty: Stream[Nothing] = new Stream[Nothing] {
@@ -741,7 +741,7 @@ object Stream:
   /** What stands for an element where there is none: that `reading` has read all, or that nothing waits in a
     * `Conflated`.
     */
-  private object End
+  private object Absent
 
   extension [A, C^](streams: Stream[Stream[A]^{C}]^{C})
     /** Runs up to `parallelism` of the streams at once, each in its own future, and emits their elements one at a time,
@@ -907,6 +907,6 @@ object Stream:
   def fromChannel[A](ch: ReadableChannel[A]): Stream[A] = reading:
     ch.read() match
       case Right(value)                => value
-      case Left(Channel.Closed)        => End
+      case Left(Channel.Closed)        => Absent
       case Left(Channel.Failed(cause)) => throw cause
       case Left(Channel.Cancelled)     => throw ChannelCancelledException()
