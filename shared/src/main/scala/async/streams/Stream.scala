@@ -3,6 +3,7 @@ package gears.async.streams
 import gears.async.Async
 import gears.async.AsyncOperations
 import gears.async.BufferedChannel
+import gears.async.CancelSignal
 import gears.async.Channel
 import gears.async.ChannelCancelledException
 import gears.async.ChannelClosedException
@@ -420,35 +421,36 @@ sealed trait Stream[+A]:
       Stream.sleep(limit) ++ Stream.evalSink(throw new TimeoutException(s"The stream took more than $limit"))
     )
 
-  /** This stream, until `shutdown` is asked for: it is stopped there, wherever it is, what was acquired for it is
-    * released, and the stream ends as one that had no more. A stream that is run after `shutdown` was asked for is
+  /** This stream, until `shutdown` is cancelled: it is stopped there, wherever it is, what was acquired for it is
+    * released, and the stream ends as one that had no more. A stream that is run after `shutdown` was cancelled is
     * empty. Downstream's taking of an element is stopped with it.
     */
-  def until(shutdown: Shutdown): Stream[A]^{this} = new Stream[A] {
+  def until(shutdown: CancelSignal): Stream[A]^{this} = new Stream[A] {
     protected def run(downstream: Sink[A]^)(using Async^): Unit =
       shutdown.interrupts(Stream.this.run(downstream)): Unit
   }
 
-  /** This stream, given `grace` to end in once `shutdown` is asked for: for a stream that ends of itself when it is, as
+  /** This stream, given `grace` to end in once `shutdown` is cancelled: for a stream that ends of itself when it is, as
     * a server does that then accepts no more and serves those it has to their end. If it has not ended by then it is
     * stopped, as `until(shutdown)` stops it at once.
     */
-  def until(shutdown: Shutdown, grace: FiniteDuration)(using ops: AsyncOperations): Stream[A]^{this} = new Stream[A] {
-    protected def run(downstream: Sink[A]^)(using Async^): Unit = Async.group { spawn ?=>
-      // Completed only when the time is out, so that the stream's own end is the other way this ends.
-      val expired = Future.Promise[Unit]()
-      Future {
-        shutdown.join()
-        ops.sleep(math.max(1L, grace.toMillis))
-        expired.complete(Success(()))
+  def until(shutdown: CancelSignal, grace: FiniteDuration)(using ops: AsyncOperations): Stream[A]^{this} =
+    new Stream[A] {
+      protected def run(downstream: Sink[A]^)(using Async^): Unit = Async.group { spawn ?=>
+        // Completed only when the time is out, so that the stream's own end is the other way this ends.
+        val expired = Future.Promise[Unit]()
+        Future {
+          shutdown.join()
+          ops.sleep(math.max(1L, grace.toMillis))
+          expired.complete(Success(()))
+        }
+        val running = Future(Stream.this.run(downstream))
+        // Either ends the group, which stops the other.
+        Async.race(running, expired.asFuture).awaitResult match
+          case Failure(e) => throw e
+          case Success(_) => ()
       }
-      val running = Future(Stream.this.run(downstream))
-      // Either ends the group, which stops the other.
-      Async.race(running, expired.asFuture).awaitResult match
-        case Failure(e) => throw e
-        case Success(_) => ()
     }
-  }
 
   /** This stream, given `limit` for each element to come in: from when it is run to the first, and from when downstream
     * has taken one to the next. If one has not come by then, the stream is stopped, what was acquired for it is

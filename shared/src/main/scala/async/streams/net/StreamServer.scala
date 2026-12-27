@@ -1,6 +1,7 @@
 package gears.async.streams.net
 
 import gears.async.Async
+import gears.async.CancelSignal
 import gears.async.Semaphore
 import gears.async.io.ClosedChannelException
 import gears.async.io.Io
@@ -10,7 +11,6 @@ import gears.async.io.StreamSockets
 import gears.async.io.UnixAddress
 import gears.async.streams.Buffers
 import gears.async.streams.Scope
-import gears.async.streams.Shutdown
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.uninterruptible
@@ -62,7 +62,7 @@ sealed trait StreamServer:
   ): Stream[Stream[B]^{this, C}]^{this, C} =
     Stream(Stream.scoped(serve(accept()))).repeat
 
-  /** The server's work until `shutdown` is asked for, and then what is left of it: no more connections are accepted
+  /** The server's work until `shutdown` is cancelled, and then what is left of it: no more connections are accepted
     * from there, those that wait to accept one end with none, and the streams of the connections that were accepted run
     * to their own ends. So joined, the server's stream ends once the last of its clients is served:
     * {{{
@@ -73,19 +73,19 @@ sealed trait StreamServer:
     */
   final def sessions[B, C^](
       serve: (c: Connection^) ->{C} Stream[B]^{c, C},
-      shutdown: Shutdown
+      shutdown: CancelSignal
   ): Stream[Stream[B]^{this, C}]^{this, C} =
     val session: Stream[B]^{this, C} = Stream.scoped {
       // The accept alone is what the request stops. A connection accepted as it came is closed with the scope.
       val accepted =
         try shutdown.interrupts(accept())
         // A server that is stopping may have stopped listening (`unlisten`) as this went to accept.
-        catch case _: IOException if shutdown.requested => None
+        catch case _: IOException if shutdown.isCancelled => None
       accepted match
         case Some(connection) => serve(connection)
         case None             => Stream.empty
     }
-    Stream(session).repeat.takeWhile(_ => !shutdown.requested)
+    Stream(session).repeat.takeWhile(_ => !shutdown.isCancelled)
 
 object StreamServer:
 
@@ -163,8 +163,8 @@ object StreamServer:
         waiting.add(conns(i))
         i += 1
 
-    // Asked for once it is to listen no more: whoever has the turn then waits for no client.
-    val unlistened = Shutdown()
+    // Cancelled once it is to listen no more: whoever has the turn then waits for no client.
+    val unlistened = CancelSignal()
     // Whether it still listens, and where it did when it stopped: both the turn's.
     var listening = true
     var listened: IpSocketAddress | UnixAddress | Null = null
@@ -172,7 +172,7 @@ object StreamServer:
     def next()(using Async^): io.ops.Connection =
       val mine = turn.acquire()
       try
-        if unlistened.requested || ended.get() then listensNoMore()
+        if unlistened.isCancelled || ended.get() then listensNoMore()
         var conn = waiting.poll()
         var failures = 0 // accepts that have failed since one last succeeded
         while conn == null do
@@ -215,7 +215,7 @@ object StreamServer:
         if was != null then was else io.ops.localAddress(l)
       // With the turn, so that no accept is under way on what is closed: one that waits for a client is stopped.
       def unlisten()(using async: Async^): Unit =
-        unlistened.request()
+        unlistened.cancel()
         val mine = turn.acquire()
         try
           if listening then

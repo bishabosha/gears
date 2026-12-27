@@ -2,6 +2,7 @@ package gears.async.http
 
 import gears.async.Async
 import gears.async.AsyncOperations
+import gears.async.CancelSignal
 import gears.async.Future
 import gears.async.UnboundedChannel
 import gears.async.io.Io
@@ -10,7 +11,6 @@ import gears.async.io.IpSocketAddress
 import gears.async.streams.ByteChunk
 import gears.async.streams.Chunk
 import gears.async.streams.Scope
-import gears.async.streams.Shutdown
 import gears.async.streams.Stream
 import gears.async.streams.net.tcp
 import gears.async.tls.Tls
@@ -51,7 +51,7 @@ class Http2Suite extends IoSuite:
   private def serving[T](
       context: TlsContext | Null = null,
       settings: HttpServer.Settings = HttpServer.Settings(),
-      shutdown: Shutdown = Shutdown()
+      shutdown: CancelSignal = CancelSignal()
   )(body: (String, Future[Unit]) => (Scope, Async.Spawn) ?=> T)(using Io[backend.Interface], Async.Spawn): T = Scope:
     val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
     val tls = if context == null then null else Tls.server(context)
@@ -1087,7 +1087,7 @@ class Http2Suite extends IoSuite:
 
   test("a server that is asked to stop answers what it was asked, and takes no more") {
     Io.run(using backend):
-      val shutdown = Shutdown()
+      val shutdown = CancelSignal()
       serving(shutdown = shutdown) { (authority, served) =>
         val client = HttpClient(TlsFixtures.trusting, settings = direct.copy(responseTimeout = 300.millis))
         def get(target: String) = HttpRequest("GET", "http", authority, target, Nil, HttpBody.Empty)
@@ -1096,7 +1096,7 @@ class Http2Suite extends IoSuite:
         val slow = Future(text(client, get("/hello").copy(target = "/slower")))
         summon[AsyncOperations].sleep(100)
         val began = System.nanoTime()
-        shutdown.request()
+        shutdown.cancel()
         assertEquals(slow.await, "at last")
         served.await
         val took = (System.nanoTime() - began).nanos

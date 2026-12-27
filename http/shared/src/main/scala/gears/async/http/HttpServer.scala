@@ -1,6 +1,7 @@
 package gears.async.http
 
 import gears.async.Async
+import gears.async.CancelSignal
 import gears.async.Future
 import gears.async.io.Interface
 import gears.async.io.Io
@@ -8,7 +9,6 @@ import gears.async.streams.Alarm
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
 import gears.async.streams.Scope
-import gears.async.streams.Shutdown
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
 import gears.async.streams.net.StreamServer
@@ -117,9 +117,9 @@ object HttpServer:
       unlimited()
 
     /** Nothing of the connection is under way: it is kept for `limit`, or not at all if the server is stopping. */
-    def quiet(limit: FiniteDuration, shutdown: Shutdown): Unit =
+    def quiet(limit: FiniteDuration, shutdown: CancelSignal): Unit =
       idle = true
-      if shutdown.requested then alarm.moveTo(System.nanoTime()) else within(limit)
+      if shutdown.isCancelled then alarm.moveTo(System.nanoTime()) else within(limit)
 
     /** The stage of a connection's requests, answered one at a time, that says what the connection waits for: idle
       * while the next is waited for, within `limit` of the one before it having been answered, and busy, for as long as
@@ -141,7 +141,7 @@ object HttpServer:
       }
 
   /** The requests of one connection that are being answered at once: which of them is the newest, and how many. */
-  private final class Pipeline(shutdown: Shutdown):
+  private final class Pipeline(shutdown: CancelSignal):
     private var newest: Turn | Null = null
     var flying = 0 // guarded by this, as are the next
     var reading = false // the head of the next request is being waited for
@@ -149,7 +149,7 @@ object HttpServer:
 
     /** Takes `turn` as the newest, unless the server is stopping, which then takes no more. */
     def take(turn: Turn): Boolean = synchronized {
-      if shutdown.requested then false
+      if shutdown.isCancelled then false
       else
         newest = turn
         flying += 1
@@ -157,7 +157,7 @@ object HttpServer:
     }
 
     /** Whether `turn` is the last that a server that is stopping answers over the connection. */
-    def last(turn: Turn): Boolean = synchronized(shutdown.requested && (newest eq turn))
+    def last(turn: Turn): Boolean = synchronized(shutdown.isCancelled && (newest eq turn))
 
   /** A request's place among those answered at once: `before` is whether the connection goes on after the one before
     * it, known once that is written; `read` is completed when its body has been read to its end, and `done` when it is
@@ -212,7 +212,7 @@ object HttpServer:
   private final class Stopped extends RuntimeException(null, null, false, false)
 
   /** Serves the connections that `listener` accepts with `handler`, each beside the others, as many at once as the
-    * listener has buffers for, until it is cancelled, the listener fails, or `shutdown` is asked for. With `tls`, each
+    * listener has buffers for, until it is cancelled, the listener fails, or `shutdown` is cancelled. With `tls`, each
     * connection is secured with it first, and a client that fails at that is dropped.
     * {{{
     * Scope(HttpServer.serve(tcp.bind(address), handler))
@@ -221,7 +221,7 @@ object HttpServer:
     * (`settings`): the times are for what the client is waited on for, and not for how long a handler takes or a body
     * is sent for.
     *
-    * When `shutdown` is asked for, no more connections are accepted, those that wait for a request are closed, and
+    * When `shutdown` is cancelled, no more connections are accepted, those that wait for a request are closed, and
     * those being answered are answered, told that the connection ends there, and closed. The server then returns: when
     * the last of them is done, or when their time is out (`settings.grace`), where those left are stopped. A handler
     * that answers for as long as it is let, as one that sends events does, may look at `shutdown` itself.
@@ -231,7 +231,7 @@ object HttpServer:
       handler: HttpHandlerOf[C]^{C},
       tls: (TlsServer | Null)^ = null,
       settings: Settings = Settings(),
-      shutdown: Shutdown = Shutdown()
+      shutdown: CancelSignal = CancelSignal()
   )(using io: Io[Interface], async: Async^): Unit =
     val sessions = ConcurrentHashMap[Session, Session]()
     listener
@@ -251,7 +251,7 @@ object HttpServer:
               }
               // The session's waits, each over when its time is out, or when the server is stopping.
               val watch = session.alarm.expiries.sink { _ =>
-                if shutdown.requested && session.idle then throw new Stopped
+                if shutdown.isCancelled && session.idle then throw new Stopped
                 else if System.nanoTime() - session.due >= 0 then
                   throw new TimeoutException("The client was waited on for too long")
                 else session.alarm.moveTo(session.due)
@@ -294,7 +294,7 @@ object HttpServer:
       handler: HttpHandlerOf[C]^{C},
       settings: Settings = Settings()
   )(using Async^): Unit =
-    serveSession(connection, secure, handler, settings, Shutdown(), null)
+    serveSession(connection, secure, handler, settings, CancelSignal(), null)
 
   // How long a client has to take the end of a connection whose serving was cut short.
   private val Leaving = 2.seconds
@@ -304,7 +304,7 @@ object HttpServer:
       secure: Boolean,
       handler: HttpHandlerOf[C]^{C},
       settings: Settings,
-      shutdown: Shutdown,
+      shutdown: CancelSignal,
       session: (Session | Null)^
   )(using Async^): Unit =
     connection.writeWithin(settings.writeTimeout)
@@ -324,7 +324,7 @@ object HttpServer:
       secure: Boolean,
       handler: HttpHandlerOf[C]^{C},
       settings: Settings,
-      shutdown: Shutdown,
+      shutdown: CancelSignal,
       session: (Session | Null)^
   )(using Async^): Unit =
     // HTTP/2 where the client asked for it: as the protocol agreed on as the connection was secured, or, on one that
@@ -373,7 +373,7 @@ object HttpServer:
       secure: Boolean,
       handler: HttpHandlerOf[C]^{C},
       settings: Settings,
-      shutdown: Shutdown,
+      shutdown: CancelSignal,
       session: (Session | Null)^,
       connection: Connection^
   )(using Async^): Unit =
@@ -383,7 +383,7 @@ object HttpServer:
     // The requests of the connection, each as its head comes: no more once the client has ended it, or the server is
     // stopping. Waiting for one is where a server that is stopping leaves a connection: said first, and looked at
     // after, so that either this or the session's watch finds the other.
-    val heads = Stream.untilNull[RequestHead](if shutdown.requested then null else http.readRequestHead())
+    val heads = Stream.untilNull[RequestHead](if shutdown.isCancelled then null else http.readRequestHead())
     // What the connection waits for, and how long, is the session's to say of them.
     val waited = if session == null then heads else heads.through(session.waits(settings.idleTimeout))
     waited
@@ -410,7 +410,7 @@ object HttpServer:
       secure: Boolean,
       handler: HttpHandlerOf[C]^{C},
       settings: Settings,
-      shutdown: Shutdown,
+      shutdown: CancelSignal,
       session: (Session | Null)^,
       connection: Connection^,
       info: ConnectionInfo
@@ -420,12 +420,12 @@ object HttpServer:
     // answered, which is how the client's going is seen, and is answered when that one has been.
     val serial = settings.pipelining == 1
     val most = if serial then 2 else settings.pipelining
-    // Asked for when no more requests are to be read: the server is stopping, or an answer ended the connection.
-    val stop = Shutdown()
-    // Asked for when the client has ended the connection with requests still being answered: they are given up.
-    val gone = Shutdown()
-    // Asked for when no more requests are read and none is being answered: the client's going is looked for no more.
-    val quiet = Shutdown()
+    // Cancelled when no more requests are to be read: the server is stopping, or an answer ended the connection.
+    val stop = CancelSignal()
+    // Cancelled when the client has ended the connection with requests still being answered: they are given up.
+    val gone = CancelSignal()
+    // Cancelled when no more requests are read and none is being answered: the client's going is looked for no more.
+    val quiet = CancelSignal()
     val failure = AtomicReference[Throwable | Null](null)
 
     def refuse(unread: HttpException)(using Async^): Unit =
@@ -470,8 +470,8 @@ object HttpServer:
         if !taken || head == null || turn == null then
           reading = false
           // The client ended the connection: what is being answered is given up, where the server is told to.
-          if head == null && !refused && !stop.requested && http.connectionEnded && settings.stopWhenGone then
-            if pipeline.synchronized(pipeline.flying) > 0 then gone.request()
+          if head == null && !refused && !stop.isCancelled && http.connectionEnded && settings.stopWhenGone then
+            if pipeline.synchronized(pipeline.flying) > 0 then gone.cancel()
         else
           // Answered alone: what may write before its answer, or take the connection for another protocol.
           val alone = head.header("Expect").nonEmpty || head.header("Upgrade").nonEmpty || head.method == "CONNECT"
@@ -494,14 +494,14 @@ object HttpServer:
           pipeline.over = true
           pipeline.flying == 0
         }
-      then quiet.request()
-      if settings.stopWhenGone && !gone.requested && !http.connectionEnded then
+      then quiet.cancel()
+      if settings.stopWhenGone && !gone.isCancelled && !http.connectionEnded then
         val body = newest
         val left = quiet.interrupts:
           if body != null then Async.either(body.read.asFuture, body.done.asFuture).awaitResult: Unit
           try http.gone()
           catch case _: IOException => true
-        if left.contains(true) then gone.request()
+        if left.contains(true) then gone.cancel()
     }
 
     requests
@@ -519,24 +519,24 @@ object HttpServer:
             if turn.before.awaitResult.getOrElse(false) then refuse(unread)
           case e: Throwable => failure.compareAndSet(null, e): Unit
         finally
-          if !keep then stop.request()
+          if !keep then stop.cancel()
           if pipeline.synchronized {
               pipeline.flying -= 1
               if pipeline.flying == 0 && pipeline.reading && session != null then
                 session.quiet(settings.idleTimeout, shutdown)
               pipeline.flying == 0 && pipeline.over
             }
-          then quiet.request()
+          then quiet.cancel()
           turn.done.complete(Success(keep))
       // A server that is stopping reads no more requests.
       .concurrently(Stream.evalSink {
         shutdown.join()
-        stop.request()
+        stop.cancel()
       })
       .foreachDrop
     val failed = failure.get()
     if failed != null then throw failed
-    if gone.requested then connection.abandon() else connection.endOfOutput()
+    if gone.isCancelled then connection.abandon() else connection.endOfOutput()
 
   /** Answers the request of `head`, which was just read: whether the connection is kept for another. With `turn`, it is
     * one of those of its connection that are answered at once, and is written when the one before it has been.
@@ -547,7 +547,7 @@ object HttpServer:
       secure: Boolean,
       handler: HttpHandlerOf[C]^{C},
       settings: Settings,
-      shutdown: Shutdown,
+      shutdown: CancelSignal,
       connection: Connection^,
       info: ConnectionInfo,
       turn: Turn | Null
@@ -632,7 +632,7 @@ object HttpServer:
           waiting = false
           http.writeResponseHead(ResponseHead(100, Nil))
         // A server that is stopping answers, and keeps nothing: which is said with the last it answers.
-        val stopping = if turn == null then shutdown.requested else turn.of.last(turn)
+        val stopping = if turn == null then shutdown.isCancelled else turn.of.last(turn)
         // A body that was never asked for is not on its way: the connection is not read further.
         // And neither is one cut off for its length.
         val kept =

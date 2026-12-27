@@ -1,13 +1,13 @@
 package gears.async.http
 
 import gears.async.Async
+import gears.async.CancelSignal
 import gears.async.Future
 import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
 import gears.async.streams.ByteChunk
 import gears.async.streams.Scope
-import gears.async.streams.Shutdown
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
 import gears.async.streams.net.tcp
@@ -148,7 +148,7 @@ class HttpServerLimitsSuite extends IoSuite:
     Io.run(using backend):
       Scope {
         val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
-        val shutdown = Shutdown()
+        val shutdown = CancelSignal()
         val asked = Future.Promise[Unit]()
         val answer = Future.Promise[Unit]()
         val handler: HttpHandler = HttpHandler: request =>
@@ -168,7 +168,7 @@ class HttpServerLimitsSuite extends IoSuite:
           busy.writeRequestHead(RequestHead("GET", "/slow", Seq(Header("Host", "localhost"))))
           asked.asFuture.await
           val began = System.nanoTime()
-          shutdown.request()
+          shutdown.cancel()
           val closed = ending(waiting)
           assert(closed._1 == "closed" && closed._2 < 1.second, s"the connection that waited: $closed")
           assert(serving.poll().isEmpty, "the server returned with a request unanswered")
@@ -336,7 +336,7 @@ class HttpServerLimitsSuite extends IoSuite:
     Io.run(using backend):
       Scope {
         val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
-        val shutdown = Shutdown()
+        val shutdown = CancelSignal()
         val asked = Future.Promise[Unit]()
         val handler: HttpHandler = HttpHandler: request =>
           asked.complete(Success(()))
@@ -349,7 +349,7 @@ class HttpServerLimitsSuite extends IoSuite:
           new Http1(connection).writeRequestHead(RequestHead("GET", "/", Seq(Header("Host", "localhost"))))
           asked.asFuture.await
           val began = System.nanoTime()
-          shutdown.request()
+          shutdown.cancel()
           val ended = serving.awaitResult
           val took = (System.nanoTime() - began).nanos
           assert(ended.isSuccess, s"the server ended with $ended")

@@ -1,6 +1,7 @@
 package gears.async.http.board
 
 import gears.async.Async
+import gears.async.CancelSignal
 import gears.async.http.ConnectionInfo
 import gears.async.http.HttpServer
 import gears.async.http.ServerSentEvent
@@ -15,7 +16,6 @@ import gears.async.io.Resolving
 import gears.async.streams.ByteChunk
 import gears.async.streams.Chunk
 import gears.async.streams.Scope
-import gears.async.streams.Shutdown
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.files.file
@@ -187,10 +187,10 @@ final class BoardServer(platform: String, scope: Scope)(using
     Api.events.gearsSecurityLogic(said => Right(known(said).map(_(0)))).gearsLogicSuccess { who => _ =>
       Stream.scoped:
         val watching = board.watch(who)
-        val ended = Shutdown()
+        val ended = CancelSignal()
         val told = watching.events.map { event =>
           ServerSentEvents.encoded(ServerSentEvent(write(event), Some(event.kind), Some(event.seq.toString)))
-        } ++ Stream.evalSink(ended.request())
+        } ++ Stream.evalSink(ended.cancel())
         Stream.merge(told, Stream.ticks(Beat).map(_ => StillThere).until(ended))
     }
 

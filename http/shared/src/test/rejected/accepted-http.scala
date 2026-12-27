@@ -4,7 +4,8 @@ import language.experimental.captureChecking
 
 import gears.async.*
 import gears.async.io.{Interface, Io, IpStreams, Resolving}
-import gears.async.streams.{ByteSource, Chunk, Pool, Scope, Shutdown, Stream, StreamApp}
+import gears.async.CancelSignal
+import gears.async.streams.{ByteSource, Chunk, Pool, Scope, Stream, StreamApp}
 import gears.async.streams.net.{Connection, StreamServer}
 import gears.async.http.*
 
@@ -55,5 +56,5 @@ def passing[C^](inner: HttpHandlerOf[C]^{C}): HttpHandlerOf[C]^{C} = HttpHandler
   val scope: Scope^{incoming} = incoming.scope
   inner(Incoming(incoming.head.copy(target = "/echo"), incoming.body, incoming.connection)(using scope))
 
-def serve(listener: StreamServer^, ticks: Stream[Chunk[Byte]]^, shutdown: Shutdown)(using Io[Interface], Async^): Unit =
+def serve(listener: StreamServer^, ticks: Stream[Chunk[Byte]]^, shutdown: CancelSignal)(using Io[Interface], Async^): Unit =
   HttpServer.serve(listener, ContentEncoding.handler(handler(ticks)), shutdown = shutdown)

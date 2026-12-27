@@ -2,10 +2,10 @@ package gears.async.io
 package testkit
 
 import gears.async.Async
+import gears.async.CancelSignal
 import gears.async.Future
 import gears.async.streams.Chunk
 import gears.async.streams.Scope
-import gears.async.streams.Shutdown
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.net.Connection
@@ -673,10 +673,10 @@ trait StreamServerContract extends ContractSuite {
     }
   }
 
-  /** A server of `handler` that goes on until `shutdown` is asked for, and for `grace` after: for `body`, which is
+  /** A server of `handler` that goes on until `shutdown` is cancelled, and for `grace` after: for `body`, which is
     * given its address and the future it runs in.
     */
-  private def stopping[T](io: Io[backend.Interface], shutdown: Shutdown, grace: FiniteDuration)(
+  private def stopping[T](io: Io[backend.Interface], shutdown: CancelSignal, grace: FiniteDuration)(
       handler: Connection => Stream[Nothing]
   )(body: (IpSocketAddress, Future[Unit]) => T)(using Async.Spawn): T = {
     val bound = Future.Promise[IpSocketAddress]()
@@ -701,7 +701,7 @@ trait StreamServerContract extends ContractSuite {
 
   test("a server asked to stop accepts no more, serves those it has to their end, and then ends") {
     running { io ?=>
-      val shutdown = Shutdown()
+      val shutdown = CancelSignal()
       stopping(io, shutdown, grace = 20.seconds)(echo) { (address, server) =>
         val clients = List.fill(2)(connect(io, address))
         for client <- clients do {
@@ -709,7 +709,7 @@ trait StreamServerContract extends ContractSuite {
           assertEquals(readFrame(io, client), "before")
         }
         val began = System.nanoTime()
-        shutdown.request()
+        shutdown.cancel()
         settle(io)
         // Those it has are served as before, while one that comes now is not: it waits with the system, unanswered.
         val late = connect(io, address)
@@ -739,13 +739,13 @@ trait StreamServerContract extends ContractSuite {
 
   test("a server asked to stop, whose clients do not end in the time it gives them, stops them there") {
     running { io ?=>
-      val shutdown = Shutdown()
+      val shutdown = CancelSignal()
       stopping(io, shutdown, grace = 300.millis)(echo) { (address, server) =>
         val client = connect(io, address)
         writeAll(io, client, frames("staying"))
         assertEquals(readFrame(io, client), "staying")
         val began = System.nanoTime()
-        shutdown.request()
+        shutdown.cancel()
         assertEquals(next(io, client, 150.millis), "open") // within its time
         // What the client sees when its time is out; it then ends too, so the close need not wait for it.
         val seen = next(io, client)
@@ -762,7 +762,7 @@ trait StreamServerContract extends ContractSuite {
 
   test("a wait is given up when a stop is asked for, and what was not waiting is not") {
     running { io ?=>
-      val shutdown = Shutdown()
+      val shutdown = CancelSignal()
       val done = shutdown.interrupts(1 + 1)
       assertEquals(done, Some(2))
       val failed = scala.util.Try(shutdown.interrupts[Int](throw new IllegalStateException("its own")))
@@ -776,9 +776,9 @@ trait StreamServerContract extends ContractSuite {
       }
       val counting = Future(Stream.ticks(10.millis)(using io).until(shutdown).runToList.size)
       io.sleep(100)
-      assert(waiting.poll().isEmpty && !shutdown.requested)
-      shutdown.request()
-      shutdown.request() // as often as it likes
+      assert(waiting.poll().isEmpty && !shutdown.isCancelled)
+      shutdown.cancel()
+      shutdown.cancel() // as often as it likes
       val gaveUp = waiting.await
       assertEquals((gaveUp, released.get()), (None, 1))
       val counted = counting.await

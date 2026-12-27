@@ -1,6 +1,5 @@
 import gears.async.*
 import gears.async.default.given
-import gears.async.streams.Shutdown
 
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicInteger
@@ -9,8 +8,8 @@ import scala.util.Failure
 import scala.util.Success
 import scala.util.Try
 
-/** What `Shutdown.interrupts` makes of its body: run where it is called, and stopped by the request alone. */
-class ShutdownBehavior extends munit.FunSuite:
+/** What `CancelSignal.interrupts` makes of its body: run where it is called, and stopped by the signal alone. */
+class CancelSignalBehavior extends munit.FunSuite:
 
   /** `body` twice: where a program begins, whose waits are not cancelled, and in a future, whose waits are. The first
     * has its body run in a future beside it, and the second where it is: the same is to be seen of both.
@@ -25,7 +24,7 @@ class ShutdownBehavior extends munit.FunSuite:
   test("what is not stopped returns its value, or fails with its own failure, and may wait") {
     Async.fromSync:
       each:
-        val shutdown = Shutdown()
+        val shutdown = CancelSignal()
         assertEquals(shutdown.interrupts(1 + 1), Some(2))
         val failed = Try(shutdown.interrupts[Int](throw new IllegalStateException("its own")))
         assert(failed.failed.toOption.exists(_.isInstanceOf[IllegalStateException]), s"$failed")
@@ -34,19 +33,19 @@ class ShutdownBehavior extends munit.FunSuite:
         later.complete(Success(3))
         val got = waited.await
         assertEquals(got, Some(3))
-        assert(!shutdown.requested)
+        assert(!shutdown.isCancelled)
   }
 
   test("what waits is stopped where it waits, has unwound when that is known, and nothing is begun after") {
     Async.fromSync:
       each:
-        val shutdown = Shutdown()
+        val shutdown = CancelSignal()
         val waiting = Future.Promise[Unit]()
         val unwound = AtomicInteger(0)
         val asking = Future:
           waiting.asFuture.await
-          shutdown.request()
-          shutdown.request() // as often as it likes
+          shutdown.cancel()
+          shutdown.cancel() // as often as it likes
         val stopped = shutdown.interrupts[Int]:
           try
             waiting.complete(Success(()))
@@ -64,12 +63,12 @@ class ShutdownBehavior extends munit.FunSuite:
   test("what the body spawned is stopped with it, and waited for") {
     Async.fromSync:
       each:
-        val shutdown = Shutdown()
+        val shutdown = CancelSignal()
         val waiting = Future.Promise[Unit]()
         val unwound = AtomicInteger(0)
         val asking = Future:
           waiting.asFuture.await
-          shutdown.request()
+          shutdown.cancel()
         val stopped = shutdown.interrupts[Int]:
           Async.group:
             val beside = Future:
@@ -86,24 +85,24 @@ class ShutdownBehavior extends munit.FunSuite:
     Async.fromSync:
       each:
         // The request is the body's own, so that it is made at a known place: before it returns, and before it waits.
-        val first = Shutdown()
-        val returned = first.interrupts { first.request(); 5 }
+        val first = CancelSignal()
+        val returned = first.interrupts { first.cancel(); 5 }
         assertEquals(returned, Some(5))
-        val second = Shutdown()
+        val second = CancelSignal()
         val kept = second.interrupts:
-          second.request()
+          second.cancel()
           try never()
           catch case _: CancellationException => 7
         assertEquals(kept, Some(7))
-        val third = Shutdown()
+        val third = CancelSignal()
         val failed = Try:
           third.interrupts[Int]:
-            third.request()
+            third.cancel()
             try never()
             catch case _: CancellationException => throw new IllegalStateException("on its way out")
         assert(failed.failed.toOption.exists(_.isInstanceOf[IllegalStateException]), s"$failed")
-        val fourth = Shutdown()
-        val stopped = fourth.interrupts[Int] { fourth.request(); never() }
+        val fourth = CancelSignal()
+        val stopped = fourth.interrupts[Int] { fourth.cancel(); never() }
         assertEquals(stopped, None)
   }
 
@@ -111,7 +110,7 @@ class ShutdownBehavior extends munit.FunSuite:
     Async.fromSync:
       // 0: cancelled alone. 1: cancelled, then asked to stop. 2: asked to stop, then cancelled.
       for order <- 0 to 2 do
-        val shutdown = Shutdown()
+        val shutdown = CancelSignal()
         val waiting, caught, gate = Future.Promise[Unit]()
         val outcome = AtomicReference[Try[Option[Int]] | Null](null)
         val run = Future:
@@ -128,9 +127,9 @@ class ShutdownBehavior extends munit.FunSuite:
                   throw e
           })
         waiting.asFuture.await
-        if order == 2 then shutdown.request() else run.cancel()
+        if order == 2 then shutdown.cancel() else run.cancel()
         caught.asFuture.await
-        if order == 1 then shutdown.request()
+        if order == 1 then shutdown.cancel()
         if order == 2 then run.cancel()
         gate.complete(Success(()))
         run.awaitResult
@@ -141,14 +140,14 @@ class ShutdownBehavior extends munit.FunSuite:
   test("a stop is of what it was given: not of what is around it, and all of what is within it") {
     Async.fromSync:
       each:
-        val outer, inner = Shutdown()
-        val within = outer.interrupts(inner.interrupts[Int] { inner.request(); never() })
+        val outer, inner = CancelSignal()
+        val within = outer.interrupts(inner.interrupts[Int] { inner.cancel(); never() })
         assertEquals(within, Some(None))
-        assert(!outer.requested)
-        val around = Shutdown()
+        assert(!outer.isCancelled)
+        val around = CancelSignal()
         val left = AtomicInteger(0)
         val all = around.interrupts:
-          val got = Shutdown().interrupts[Int] { around.request(); never() }
+          val got = CancelSignal().interrupts[Int] { around.cancel(); never() }
           left.incrementAndGet() // not reached: the one within was cancelled, not stopped
           got
         assertEquals((all, left.get()), (None, 0))
@@ -158,10 +157,10 @@ class ShutdownBehavior extends munit.FunSuite:
     Async.fromSync:
       each:
         for round <- 1 to 1000 do
-          val shutdown = Shutdown()
+          val shutdown = CancelSignal()
           val ends = Future.Promise[Int]()
           val unwound = AtomicInteger(0)
-          val asking = Future(shutdown.request())
+          val asking = Future(shutdown.cancel())
           val ending = Future(if round % 2 == 0 then ends.complete(Success(round)))
           val got = Try:
             shutdown.interrupts:
@@ -173,4 +172,20 @@ class ShutdownBehavior extends munit.FunSuite:
             case Success(Some(value)) => assertEquals((value, unwound.get()), (round, 1))
             case Success(None)        => assert(unwound.get() <= 1, s"$round: unwound ${unwound.get()} times")
             case Failure(e)           => fail(s"round $round failed", e)
+  }
+
+  test("whoever joins is told when it is cancelled, at once if it was, and may give up waiting") {
+    Async.fromSync:
+      each:
+        val signal = CancelSignal()
+        val left = Future(signal.join())
+        val told = Future { signal.join(); signal.isCancelled }
+        left.cancel()
+        val gaveUp = left.awaitResult
+        assert(gaveUp.isFailure, s"$gaveUp")
+        assert(!signal.isCancelled)
+        signal.cancel()
+        val cancelled = told.await
+        assert(cancelled)
+        signal.join()
   }

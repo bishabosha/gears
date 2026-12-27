@@ -1,6 +1,7 @@
 package gears.async.http
 
 import gears.async.Async
+import gears.async.CancelSignal
 import gears.async.Cancellable
 import gears.async.CompletionGroup
 import gears.async.Future
@@ -12,7 +13,6 @@ import gears.async.streams.ByteReader
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
 import gears.async.streams.Scope
-import gears.async.streams.Shutdown
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
 import gears.async.uninterruptible
@@ -116,8 +116,8 @@ private[http] final class Http2(
     var ended = false // the peer has sent all it will
     var sent = false // and so has this end
     var ahead: Seq[Header] | Null = null // its writer's: its head, held to be written with the first of its data
-    var givenUp: Shutdown | Null =
-      null // a server's: asked for when the peer gives the stream up, which stops what answers it
+    var givenUp: CancelSignal | Null =
+      null // a server's: cancelled when the peer gives the stream up, which stops what answers it
     var reset: IOException | Null = null
     var window = Window // how much more the peer may send
     var consumed = 0 // what was taken and not yet said to be
@@ -487,7 +487,7 @@ private[http] final class Http2(
       val headers = decoder.decode(block.toArray)
       val last = (flags & EndStream) != 0
       // Malformed headers end their stream and not the connection: they were decoded, so what follows still is.
-      var givenUp: Shutdown | Null = null
+      var givenUp: CancelSignal | Null = null
       val refused = synchronized {
         val flow = streams.get(stream)
         if flow != null then
@@ -524,7 +524,7 @@ private[http] final class Http2(
             accepted.addLast(flow)
             0
       }
-      if givenUp != null then givenUp.nn.request()
+      if givenUp != null then givenUp.nn.cancel()
       if refused != 0 then answer(ResetStream, 0, stream, Binary.encodeInt(refused))
     case PriorityFrame =>
       if payload.size != 5 then error("A priority that is not one", FrameSize)
@@ -544,7 +544,7 @@ private[http] final class Http2(
         else null
       }
       // Nobody is left to answer: what was answering stops, and no longer counts against what the peer may ask.
-      if givenUp != null then givenUp.request()
+      if givenUp != null then givenUp.cancel()
     case Settings =>
       if stream != 0 then error("Settings that are of a stream", Protocol)
       if (flags & Ack) != 0 then
@@ -1259,12 +1259,12 @@ private[http] final class Http2(
     opened
       .parEvalSink(Streams): serving =>
         // Given up already, or since: what answers it is stopped, as it is when that comes later.
-        val stop = Shutdown()
+        val stop = CancelSignal()
         if synchronized {
             serving.givenUp = stop
             serving.reset != null
           }
-        then stop.request()
+        then stop.cancel()
         // What the client is told if the stream is let go before its response has ended: that it was cut, where
         // the response failed, which is how it knows that what it has is not all of it.
         var code = NoError

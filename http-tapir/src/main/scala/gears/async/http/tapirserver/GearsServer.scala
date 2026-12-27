@@ -2,6 +2,7 @@ package gears.async.http.tapirserver
 
 import gears.async.Async
 import gears.async.AsyncOperations
+import gears.async.CancelSignal
 import gears.async.Future
 import gears.async.SyncChannel
 import gears.async.http.ContentEncoding
@@ -32,7 +33,6 @@ import gears.async.io.Resolving
 import gears.async.streams.ByteSource
 import gears.async.streams.Chunk
 import gears.async.streams.Scope
-import gears.async.streams.Shutdown
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.net.Connection
@@ -138,7 +138,7 @@ final case class GearsServer private (
       io: Io[IpStreams & Resolving & RegularFiles & BlockingOps],
       support: StreamApp.IoSupport
   )(using Scope, Async.Spawn): GearsServer.Binding =
-    val shutdown = Shutdown()
+    val shutdown = CancelSignal()
     val plain = GearsServer.handler(endpoints.toList, interceptors, shutdown, compressSockets = compression.isDefined)
     val handler = compression.fold(plain)(minimum => ContentEncoding.handler(plain, minimum))
     // What it listens with is its own, and is closed when it stops serving, however it does: so it is made where it
@@ -212,7 +212,7 @@ object GearsServer:
   /** A server that has started: where it listens, and the stopping of it. */
   final class Binding private[tapirserver] (
       val address: IpSocketAddress,
-      shutdown: Shutdown,
+      shutdown: CancelSignal,
       serving: Future[Unit]
   ):
     /** The port it listens on, which is the system's pick where none was said. */
@@ -222,7 +222,7 @@ object GearsServer:
       * settings give them (`grace`), and this returns when it has stopped.
       */
     def stop()(using Async): Unit =
-      shutdown.request()
+      shutdown.cancel()
       join()
 
     /** Returns when it has stopped serving, however it was stopped, and fails as it did if it failed. */
@@ -317,7 +317,7 @@ object GearsServer:
   def handler(
       endpoints: List[ServerEndpoint[GearsStreams & WebSockets, Direct]],
       interceptors: List[Interceptor[Direct]] = interceptors,
-      shutdown: Shutdown = Shutdown(),
+      shutdown: CancelSignal = CancelSignal(),
       compressSockets: Boolean = false
   )(using AsyncOperations, Io[RegularFiles & BlockingOps], StreamApp.IoSupport): HttpHandler =
     // What tapir says blocks, as its own reading of files does, is run as the backend runs what blocks.
@@ -404,7 +404,7 @@ object GearsServer:
       pipe: Stream[REQ] => Stream[RESP],
       o: WebSocketBodyOutput[?, REQ, RESP, ?, GearsStreams],
       opened: WebSocket,
-      shutdown: Shutdown
+      shutdown: CancelSignal
   )(using Async, AsyncOperations): Unit =
     // Of no buffer, so that the last message has been taken by the pipe when the reading is done.
     val received = SyncChannel[REQ]()
@@ -436,7 +436,7 @@ object GearsServer:
       val sending = Future:
         pipe(Stream.fromChannel(received)).sink { sent =>
           // What is to be sent after the socket was closed for a server that is stopping is dropped.
-          if !shutdown.requested then
+          if !shutdown.isCancelled then
             try
               o.responses.encode(sent) match
                 case WebSocketFrame.Text(text, _, _)    => opened.sendText(text)
@@ -444,7 +444,7 @@ object GearsServer:
                 case WebSocketFrame.Close(code, reason) => opened.close(code, reason)
                 case WebSocketFrame.Ping(payload)       => opened.ping(payload)
                 case WebSocketFrame.Pong(payload)       => opened.pong(payload)
-            catch case _: WebSocketException if shutdown.requested => ()
+            catch case _: WebSocketException if shutdown.isCancelled => ()
         }.foreachDrop
       o.autoPing.foreach: (every, ping) =>
         Future:
@@ -459,7 +459,7 @@ object GearsServer:
       // the other end has closed it.
       Async.either(reading, sending).awaitResult match
         case Left(read)  => read.get
-        case Right(sent) => if shutdown.requested then reading.awaitResult.get else sent.get
+        case Right(sent) => if shutdown.isCancelled then reading.awaitResult.get else sent.get
 
   /** Where `request` was sent, as its scheme, its authority and its target say. */
   private def uri(request: HttpRequest[ByteSource]): Uri =
@@ -584,7 +584,7 @@ object GearsServer:
             bytes
       stream.asInstanceOf[streams.BinaryStream]
 
-  private final class ResponseBodies(scope: Scope, async: Async, shutdown: Shutdown)(using
+  private final class ResponseBodies(scope: Scope, async: Async, shutdown: CancelSignal)(using
       AsyncOperations,
       Io[RegularFiles],
       StreamApp.IoSupport
