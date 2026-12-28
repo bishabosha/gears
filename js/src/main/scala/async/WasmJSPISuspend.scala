@@ -135,6 +135,7 @@ private[async] class JsAsync(val group: CompletionGroup)(using support: WasmAsyn
               Listener: (item, _) =>
                 resolve(item)
   def withGroup(group: CompletionGroup) = JsAsync(group)
+  override private[async] def cancelsWaits: Boolean = false
 
 /** An implementation of [[Async.FromSync]] that returns a [[scala.concurrent.Future]] for a top-level
   * [[Async.blocking]] computation.

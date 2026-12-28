@@ -44,6 +44,11 @@ trait Async private[async] (using val support: AsyncSupport, val scheduler: supp
   /** Returns an [[Async]] context of the same kind as this one, with a new cancellation group. */
   def withGroup(group: CompletionGroup): Async
 
+  /** Whether a wait in this context ends when its group is cancelled. It does in a [[Future]], but not at a program's
+    * root, which waits until its source has something for it.
+    */
+  private[async] def cancelsWaits: Boolean = true
+
   /** This context, except that its waits end only when their sources complete. Where a wait blocks its thread,
     * interrupting the thread does not end the wait: the interrupt is kept for the next wait that can be interrupted.
     */
@@ -115,6 +120,8 @@ object Async extends AsyncImpl:
 
     /** An Async of the same kind as this one, with a new cancellation group */
     override def withGroup(group: CompletionGroup): Async = Async.LockingAsync(group, interruptible)
+
+    override private[async] def cancelsWaits: Boolean = false
 
     override private[async] def uninterrupted: Async =
       if interruptible then Async.LockingAsync(group, interruptible = false) else this
