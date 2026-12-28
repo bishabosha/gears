@@ -1,10 +1,15 @@
 import gears.async.Async
+import gears.async.AsyncOperations.sleep
 import gears.async.Future
 import gears.async.default.given
 import gears.async.streams.Opening
 import gears.async.streams.Resource
 import gears.async.streams.Scope
 import gears.async.streams.Stream
+import gears.async.uninterruptible
+
+import java.util.concurrent.atomic.AtomicBoolean
+import scala.util.Success
 
 class StreamScopeBehavior extends munit.FunSuite {
 
@@ -234,5 +239,49 @@ class StreamScopeBehavior extends munit.FunSuite {
         }
       }
       assertEquals(both, Vector("open a", "open b", "close b", "close a"))
+  }
+
+  test("a future spawned in a scope outlives the group it is spawned in, and ends before what was opened earlier") {
+    Async.fromSync:
+      val log = Log()
+      val begun = Future.Promise[Unit]()
+      val go = Future.Promise[Unit]()
+      val went = Future.Promise[Unit]()
+      Scope:
+        log.open("a")
+        Async.group:
+          val spawn = Scope.spawning()
+          Future {
+            begun.complete(Success(()))
+            go.await
+            went.complete(Success(()))
+            try sleep(60_000)
+            finally log.entries :+= "future ended"
+          }(using spawn, spawn): Unit
+          begun.await
+        // The group has ended, and the future goes on.
+        go.complete(Success(()))
+        went.await
+      assertEquals(log.entries, Vector("open a", "future ended", "close a"))
+  }
+
+  test("a future spawned in a scope is waited for though the scope's user is cancelled") {
+    Async.fromSync:
+      val begun = Future.Promise[Unit]()
+      val ended = AtomicBoolean()
+      val user = Future:
+        Scope:
+          val spawn = Scope.spawning()
+          Future {
+            begun.complete(Success(()))
+            try sleep(60_000)
+            finally uninterruptible { sleep(50); ended.set(true) }
+          }(using spawn, spawn): Unit
+          sleep(60_000)
+      begun.await
+      user.cancel()
+      val left = user.awaitResult
+      assert(left.isFailure)
+      assert(ended.get(), "the scope ended before its future had")
   }
 }

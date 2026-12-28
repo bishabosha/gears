@@ -170,7 +170,7 @@ object Async extends AsyncImpl:
   def group[T](body: Async.Spawn ?=> T)(using Async): T =
     withNewCompletionGroup(CompletionGroup().link())(body)
 
-  private def cancelAndWaitGroup(group: CompletionGroup)(using async: Async) =
+  private[async] def cancelAndWaitGroup(group: CompletionGroup)(using async: Async) =
     val completionAsync =
       if CompletionGroup.Unlinked == async.group
       then async
@@ -187,22 +187,8 @@ object Async extends AsyncImpl:
     try body(using async.withGroup(group))
     finally cancelAndWaitGroup(group)(using async)
 
-  /** A Resource that grants access to the [[Spawn]] capability. On cleanup, every spawned [[Future]] is cancelled and
-    * awaited, similar to [[Async.group]].
-    *
-    * Note that the [[Spawn]] from the resource must not be used for awaiting after allocation.
-    */
-  val spawning = new Resource[Spawn]:
-    override def use[V](body: Spawn => V)(using Async): V = group(spawn ?=> body(spawn))
-    override def allocated(using allocAsync: Async): (Spawn, (Async) ?=> Unit) =
-      val group = CompletionGroup() // not linked to allocAsync's group because it would not unlink itself
-      (allocAsync.withGroup(group), closeAsync ?=> cancelAndWaitGroup(group)(using closeAsync))
-
-  /** `spawning` in a streams' scope: what it spawns is cancelled and waited for when the scope ends. */
-  def streamSpawning(using streams.Scope, Async): Spawn =
-    // Not linked to the caller's group because it would not unlink itself.
-    val group = streams.Scope.bracket(CompletionGroup())(cancelAndWaitGroup(_))
-    summon[Async].withGroup(group)
+  /** A context like the caller's, whose futures are `group`'s: see `streams.Scope.spawning`. */
+  private[async] def spawningIn(group: CompletionGroup)(using async: Async): Spawn = async.withGroup(group)
 
   /** An asynchronous data source. Sources can be persistent or ephemeral. A persistent source will always pass same
     * data to calls of [[Source!.poll]] and [[Source!.onComplete]]. An ephemeral source can pass new data in every call.

@@ -1,6 +1,7 @@
 package gears.async.streams
 
 import gears.async.Async
+import gears.async.CompletionGroup
 import gears.async.uninterruptible
 
 import scala.util.control.NonFatal
@@ -195,6 +196,20 @@ object Scope:
     */
   def bracket[A](using s: Scope^)(make: => s.Made[A])(close: s.Release[A])(using a: Async^): A^{s} =
     s.opened[A](make)(close)
+
+  /** What futures are spawned with that go on until `s` ends, whatever group they are spawned in: they are cancelled
+    * then, and waited for, before what was opened earlier in `s` is released.
+    * {{{
+    * def heartbeat(connection: Connection)(using Scope, Async): Unit =
+    *   given Async.Spawn = Scope.spawning()
+    *   Future(connection.ping()) // goes on after this returns
+    * }}}
+    * It is for spawning, and not for waiting: a wait with it is cancelled when `s` ends, and not with its caller.
+    */
+  def spawning()(using s: Scope^, a: Async^): Async.Spawn^{s, a} =
+    // Not linked to the caller's group, which may end before the scope does.
+    val group = bracket(CompletionGroup())(Async.cancelAndWaitGroup(_))
+    Async.spawningIn(group)
 
   /** Has `last` done when `s` ends, before what was opened earlier in it is released. For what must be done with what a
     * scope holds and opens nothing itself; it may use what `close` of `bracket` may.

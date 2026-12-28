@@ -26,3 +26,5 @@ def test(using Async^): Unit =
   // The stream of what is read, as a value: each run of it opens a scope for as long as it lasts.
   val reads: Stream[Int] = Stream.scoped { val c = open(); Stream(1, 2).map(i => c.read() + i) }
   println((Stream(0) ++ reads).runToList)
+  // Futures that go on until the scope ends.
+  println(Scope { val spawn = Scope.spawning(); Future(1)(using spawn, spawn).await })
