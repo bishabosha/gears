@@ -220,7 +220,7 @@ repeatable pooled read consumed as a gears channel, with the pool's window and t
 `SimpleIOResolveChecks` check their respective capabilities independently. Each demo takes the `Io` it runs with, over
 the capabilities it needs, and its `Async`, and only a backend's demo application starts a program:
 `ioReferenceDemos/run <command>`, or, for the Node.js backend, `ioPollerDemosJS/fastLinkJS` and then
-`node --stack-size=204800 target/out/sjs1/scala-3.9.0/iopollerdemos/iopollerdemos-fastopt/main.js <command>`.
+`node --stack-size=204800 target/out/sjs1/scala-3.10.1/iopollerdemos/iopollerdemos-fastopt/main.js <command>`.
 
 ## Running the suites
 

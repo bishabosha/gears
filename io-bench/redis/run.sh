@@ -45,8 +45,8 @@ next() { echo $((port + 1)); }
 
 drive "Redis" redis-server --port "$(next)" --save "" --appendonly no
 drive "plain Node.js" node io-bench/stacks/node/bench.mjs --serve "$(next)"
-drive "gears on Node.js" node target/out/sjs1/scala-3.9.0/iocapbench/iocapbench-opt/main.js --serve "$(next)"
-native=target/out/native0.5/scala-3.9.0/iocapbench/iocapbench
+drive "gears on Node.js" node target/out/sjs1/scala-3.10.1/iocapbench/iocapbench-opt/main.js --serve "$(next)"
+native=target/out/native0.5/scala-3.10.1/iocapbench/iocapbench
 for workers in 1 4; do
   drive "gears kqueue on $workers" "$native" --workers "$workers" --serve "$(next)"
 done

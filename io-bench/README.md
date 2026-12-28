@@ -25,10 +25,10 @@ sbt "ioCapBenchJVM/run --backend threads --workers 4 --scale 0.5 --repeat 5"
 sbt "ioCapBenchJVM/run --backend pool --workers 4 --scenarios pipe-pingpong,tcp-pingpong"
 
 sbt ioCapBenchNative/nativeLink
-target/out/native0.5/scala-3.9.0/iocapbench/iocapbench --workers 4
+target/out/native0.5/scala-3.10.1/iocapbench/iocapbench --workers 4
 
 sbt ioCapBenchJS/fullLinkJS
-node target/out/sjs1/scala-3.9.0/iocapbench/iocapbench-opt/main.js --scenarios tcp-pingpong,udp-pingpong
+node target/out/sjs1/scala-3.10.1/iocapbench/iocapbench-opt/main.js --scenarios tcp-pingpong,udp-pingpong
 ```
 
 `--scale` multiplies every scenario's count, `--repeat` runs the scenarios that many times in one process, and
