@@ -5,8 +5,8 @@ import gears.async.io.Interface
 import gears.async.io.Io
 import gears.async.streams.Buffers
 import gears.async.streams.Opening
+import gears.async.streams.Resource
 import gears.async.streams.Scope
-import gears.async.streams.Scoped
 import gears.async.streams.net.Connection
 
 import java.nio.ByteBuffer
@@ -25,7 +25,7 @@ import language.experimental.captureChecking
   * when the scope it is opened in ends, and nothing is asked of it after: what drives it is opened after it, and so is
   * released before it.
   */
-private[tls] abstract class Engine(using Opening^) extends Scoped:
+private[tls] abstract class Engine(using Opening^) extends Resource:
 
   /** One step of the handshake: whether it is done. If not, it wants more of what the peer sent. Fails with a
     * `TlsException` if the peer is refused, having left what says so in `output`.

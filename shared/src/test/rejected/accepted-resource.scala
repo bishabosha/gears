@@ -4,17 +4,17 @@ import language.experimental.captureChecking
 
 import gears.async.*
 import gears.async.default.given
-import gears.async.streams.{Opening, Scope, Scoped}
+import gears.async.streams.{Opening, Scope, Resource}
 
-class Session(using Opening^) extends Scoped:
+class Session(using Opening^) extends Resource:
   def read(): Int = 1
   def release()(using Ending^, Async^): Unit = ()
 class Framed(val under: Session^):
   def read(): Int = under.read()
 
-def session()(using s: Scope^, a: Async^): Session^{s} = Scoped.open(new Session)
+def session()(using s: Scope^, a: Async^): Session^{s} = Resource.open(new Session)
 
-class Over(under: Session^)(using Opening^) extends Scoped:
+class Over(under: Session^)(using Opening^) extends Resource:
   def read(): Int = under.read()
   def release()(using Ending^, Async^): Unit =
     under.read()
@@ -30,9 +30,9 @@ def several(using s: Scope^, a: Async^): Session^{s} = Scope.extend:
 def used(using Async^): Int = Scope:
   val a = session()
   val framed = Framed(a)
-  val over = Scoped.open(new Over(a))
+  val over = Resource.open(new Over(a))
   val inner = Scope(session().read() + a.read())
-  Scoped.open(new Extended).read() + framed.read() + over.read() + inner
+  Resource.open(new Extended).read() + framed.read() + over.read() + inner
 
 def shared(using Async^): Int = Async.group:
   Scope:
@@ -43,9 +43,9 @@ def shared(using Async^): Int = Async.group:
 
 def lent(theirs: Session^)(using Async^): Int =
   Scope {
-    val over = Scoped.borrowing(theirs)(new Over(theirs))
+    val over = Resource.borrowing(theirs)(new Over(theirs))
     over.read()
   } + theirs.read()
 
 def layered(theirs: Session^)(using s: Scope^, a: Async^): Over^{s, theirs} =
-  Scoped.borrowing(theirs)(new Over(theirs))
+  Resource.borrowing(theirs)(new Over(theirs))

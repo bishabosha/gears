@@ -2,8 +2,8 @@ import gears.async.Async
 import gears.async.Future
 import gears.async.default.given
 import gears.async.streams.Opening
+import gears.async.streams.Resource
 import gears.async.streams.Scope
-import gears.async.streams.Scoped
 import gears.async.streams.Stream
 
 class StreamScopeBehavior extends munit.FunSuite {
@@ -67,7 +67,7 @@ class StreamScopeBehavior extends munit.FunSuite {
         assertEquals(log.entries, Vector("open a", "open b", "close b", "close a"), thrown.toString)
   }
 
-  private class Own(log: Log, name: String)(using Opening) extends Scoped:
+  private class Own(log: Log, name: String)(using Opening) extends Resource:
     log.entries :+= s"open $name"
     def release()(using Ending, Async): Unit = log.entries :+= s"close $name"
 
@@ -80,15 +80,15 @@ class StreamScopeBehavior extends munit.FunSuite {
       Scope: s ?=>
         kept = s
         log.open("a")
-        Scoped.open(Own(log, "b"))
+        Resource.open(Own(log, "b"))
         log.open("c")
-        Scope.extend(Scoped.open(Own(log, "d")))
+        Scope.extend(Resource.open(Own(log, "d")))
         log.entries :+= "use"
       assertEquals(
         log.entries,
         Vector("open a", "open b", "open c", "open d", "use", "close d", "close c", "close b", "close a")
       )
-      intercept[IllegalStateException](Scoped.open(using kept.nn)(Own(log, "late")))
+      intercept[IllegalStateException](Resource.open(using kept.nn)(Own(log, "late")))
       assertEquals(log.entries.drop(9), Vector("open late", "close late"))
   }
 
@@ -96,12 +96,12 @@ class StreamScopeBehavior extends munit.FunSuite {
     Async.fromSync:
       val log = Log()
       Scope:
-        val first = Scoped.open(Own(log, "a"))
+        val first = Resource.open(Own(log, "a"))
         // Given what is open already: not to be released twice.
-        intercept[IllegalStateException](Scoped.open(first))
+        intercept[IllegalStateException](Resource.open(first))
         var kept: Opening | Null = null
         intercept[IllegalStateException]:
-          Scoped.open { o ?=>
+          Resource.open { o ?=>
             kept = o
             Own(log, "b")
             Own(log, "c")
@@ -117,11 +117,11 @@ class StreamScopeBehavior extends munit.FunSuite {
       Scope:
         intercept[IllegalArgumentException]:
           Scope.extend:
-            val a = Scoped.open(Own(log, "a"))
+            val a = Resource.open(Own(log, "a"))
             if log.entries.nonEmpty then throw IllegalArgumentException("greeting")
             a
         intercept[IllegalArgumentException]:
-          Scoped.open:
+          Resource.open:
             Own(log, "b")
             throw IllegalArgumentException("making")
         log.entries :+= "use"

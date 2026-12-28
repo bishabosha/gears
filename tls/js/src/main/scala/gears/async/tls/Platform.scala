@@ -8,8 +8,8 @@ import gears.async.streams.BufferBytes
 import gears.async.streams.Buffers
 import gears.async.streams.Bytes
 import gears.async.streams.Opening
+import gears.async.streams.Resource
 import gears.async.streams.Scope
-import gears.async.streams.Scoped
 import gears.async.streams.Turns
 import gears.async.streams.net.Connection
 
@@ -170,7 +170,7 @@ private final class NodeSecured(
     verifying: Boolean,
     start: js.Dynamic => js.Dynamic
 )(using Io[Interface], Opening)
-    extends Scoped
+    extends Resource
     with SecureConnection:
   private val receiving = Semaphore(1) // what is read from underneath is pushed in the order it came
   private val writing = Semaphore(1) // a chunk goes out whole, after the one before
@@ -498,7 +498,7 @@ private object NodeSecured:
       start: js.Dynamic => js.Dynamic
   )(using Io[Interface], Scope, Async): SecureConnection =
     Scope.extend:
-      val secured = Scoped.borrowing(under)(new NodeSecured(under, client, verifying, start))
+      val secured = Resource.borrowing(under)(new NodeSecured(under, client, verifying, start))
       secured.handshake()
       secured
 

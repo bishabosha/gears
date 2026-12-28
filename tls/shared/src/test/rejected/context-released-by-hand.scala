@@ -8,5 +8,5 @@ import gears.async.*
 import gears.async.streams.{Scope, StreamApp}
 
 def test(using s: Scope^, a: Async^): Unit =
-  val context = gears.async.streams.Scoped.open(Platform.clientContext(TlsContext.system, null))
+  val context = gears.async.streams.Resource.open(Platform.clientContext(TlsContext.system, null))
   context.release()

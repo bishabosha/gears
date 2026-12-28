@@ -3,8 +3,8 @@ package testkit
 
 import gears.async.Async
 import gears.async.streams.Opening
+import gears.async.streams.Resource
 import gears.async.streams.Scope
-import gears.async.streams.Scoped
 
 import java.nio.ByteBuffer
 
@@ -43,14 +43,14 @@ private[gears] trait OwnedArena extends BufferArena {
 
 object BufferArena {
 
-  private final class InScope(using Opening^) extends Scoped with BufferArena {
+  private final class InScope(using Opening^) extends Resource with BufferArena {
     private val memory = PlatformArena.open()
     def allocate(capacity: Int): ByteBuffer = memory.allocate(capacity)
     def release()(using Ending^, Async^): Unit = memory.free()
   }
 
   /** Opens an arena, whose buffers are freed when `s` ends. */
-  def open()(using s: Scope^, a: Async^): BufferArena^{s} = Scoped.open(new InScope)
+  def open()(using s: Scope^, a: Async^): BufferArena^{s} = Resource.open(new InScope)
 
   /** Runs `body` with an arena of its own, whose buffers are freed afterwards. */
   def scoped[A](body: BufferArena^ => A)(using Async^): A = Scope(body(open()))

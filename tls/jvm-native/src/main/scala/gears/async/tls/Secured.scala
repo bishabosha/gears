@@ -8,8 +8,8 @@ import gears.async.streams.Buffers
 import gears.async.streams.Bytes
 import gears.async.streams.Held
 import gears.async.streams.Opening
+import gears.async.streams.Resource
 import gears.async.streams.Scope
-import gears.async.streams.Scoped
 import gears.async.streams.net.Connection
 
 import java.io.IOException
@@ -32,7 +32,7 @@ import caps.unsafe.unsafeAssumePure
   */
 private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held^)(using io: Io[Interface])(using
     Opening^
-) extends Scoped
+) extends Resource
     with SecureConnection:
   private val receiving = Semaphore(1) // what is read from underneath is fed in the order it came
   private val writing = Semaphore(1) // a chunk goes out whole, after the one before
@@ -260,9 +260,9 @@ private[tls] object Secured:
     // In a turn, for what the engine is made of is there for as long as the pool is not closed, which takes one too.
     val engine = held.turns.taking:
       held.check()
-      Scoped.open(make(held.buffers))
+      Resource.open(make(held.buffers))
     // Made of `under`, which may end before the scope: `release` bears that, a peer it cannot tell is not told. And of
     // the buffers of `pool`, which may be closed before it: the engine is stopped as it is (`Held.stopping`).
-    val secured = Scoped.borrowingBoth(under, pool)(new Secured(engine, under, held))
+    val secured = Resource.borrowingBoth(under, pool)(new Secured(engine, under, held))
     secured.handshake()
     secured

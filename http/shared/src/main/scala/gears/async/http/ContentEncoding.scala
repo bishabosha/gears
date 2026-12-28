@@ -5,8 +5,8 @@ import gears.async.Semaphore
 import gears.async.streams.ByteSource
 import gears.async.streams.Bytes
 import gears.async.streams.Opening
+import gears.async.streams.Resource
 import gears.async.streams.Scope
-import gears.async.streams.Scoped
 import gears.async.streams.Stream
 
 import java.io.IOException
@@ -67,7 +67,7 @@ object ContentEncoding:
     * read to its end, or the scope it was opened in ends. After that a read fails, unless it had been read to its end:
     * what is left of it is not taken for nothing.
     */
-  final class Decoded private[ContentEncoding] (source: ByteSource^)(using Opening^) extends Scoped with ByteSource:
+  final class Decoded private[ContentEncoding] (source: ByteSource^)(using Opening^) extends Resource with ByteSource:
     private val reader = new Compressed.Reader
     private var ended = false
     // Held for the length of a call of the reader's, and not while the source is waited for: so what releases this waits
@@ -108,7 +108,7 @@ object ContentEncoding:
     * for as long as the scope.
     */
   def decode(source: ByteSource^)(using s: Scope^, a: Async^): Decoded^{s, source} =
-    Scoped.borrowing(source)(new Decoded(source))
+    Resource.borrowing(source)(new Decoded(source))
 
   /** The coding to answer with, of those here, that a request's `Accept-Encoding` likes best, `gzip` where it likes
     * them alike: none where it names none of them, or has no such header.

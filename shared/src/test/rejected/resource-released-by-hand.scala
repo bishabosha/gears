@@ -1,19 +1,19 @@
 //> using scala 3.10.1
-// A token to release with is made by a user.
+// What a scope releases is released by its user.
 import language.experimental.captureChecking
 
 import gears.async.*
 import gears.async.default.given
-import gears.async.streams.{Opening, Scope, Scoped}
+import gears.async.streams.{Opening, Scope, Resource}
 
-class Session(using Opening^) extends Scoped:
+class Session(using Opening^) extends Resource:
   def read(): Int = 1
   def release()(using Ending^, Async^): Unit = ()
 class Framed(val under: Session^):
   def read(): Int = under.read()
 
-def session()(using s: Scope^, a: Async^): Session^{s} = Scoped.open(new Session)
+def session()(using s: Scope^, a: Async^): Session^{s} = Resource.open(new Session)
 
 def test(using Async^): Unit = Scope:
   val a = session()
-  a.release()(using new a.Ending())
+  a.release()

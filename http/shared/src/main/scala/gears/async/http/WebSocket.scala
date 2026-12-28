@@ -5,8 +5,8 @@ import gears.async.Semaphore
 import gears.async.streams.ByteSource
 import gears.async.streams.Bytes
 import gears.async.streams.Opening
+import gears.async.streams.Resource
 import gears.async.streams.Scope
-import gears.async.streams.Scoped
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
 
@@ -64,7 +64,7 @@ final class WebSocket private[http] (
     maxMessage: Int,
     deflate: WebSocket.Deflate | Null = null
 )(using Opening^)
-    extends Scoped:
+    extends Resource:
   import WebSocket.*
 
   // What has come of the connection and is not yet a whole frame: the reader's.
@@ -653,7 +653,7 @@ object WebSocket:
         HttpBody.Upgrade { (connection, async) =>
           def served()(using Async^): Unit = Scope:
             val socket =
-              Scoped.borrowing(connection)(new WebSocket(connection, client = false, protocol, maxMessage, deflate))
+              Resource.borrowing(connection)(new WebSocket(connection, client = false, protocol, maxMessage, deflate))
             try serve(socket)
             finally
               // Here, and not left to the scope, whose releases are not cut short: a server that is stopped does not
@@ -711,7 +711,7 @@ object WebSocket:
     if protocol.exists(p => !protocols.contains(p)) then
       throw new HttpException(s"A web socket of a protocol that was not asked for: `${protocol.get}`", 502)
     val deflate = answered(head, compress)
-    Scoped.borrowing(upgraded)(new WebSocket(connection, client = true, protocol, maxMessage, deflate))
+    Resource.borrowing(upgraded)(new WebSocket(connection, client = true, protocol, maxMessage, deflate))
 
   /** SHA-1 of `bytes`, which the opening of a web socket is checked with. It is here because not every platform has the
     * JDK's, and is for nothing that has to be kept secret.
