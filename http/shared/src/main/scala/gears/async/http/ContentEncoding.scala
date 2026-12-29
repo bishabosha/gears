@@ -46,32 +46,32 @@ object ContentEncoding:
     val name = named(coding)
     if name == null then unknown(coding)
     Stream.withEmitter[Bytes] { emit =>
-      val writer = new Compressed.Writer(gzip = name == Gzip)
-      try
+      Scope:
+        val writer = Compressed.writer(gzip = name == Gzip)
         for chunk <- bytes do
           val out = writer.write(chunk)
           if out.nonEmpty then emit(out)
         emit(writer.end())
-      finally writer.close()
     }
 
   /** `bytes` compressed as `coding`, in one piece. */
   def encode(coding: String, bytes: Array[Byte])(using Async^): Array[Byte] =
     val name = named(coding)
     if name == null then unknown(coding)
-    val writer = new Compressed.Writer(gzip = name == Gzip)
-    try (writer.write(Bytes.wrap(bytes)) ++ writer.end()).toArray
-    finally writer.close()
+    Scope:
+      val writer = Compressed.writer(gzip = name == Gzip)
+      (writer.write(Bytes.wrap(bytes)) ++ writer.end()).toArray
 
   /** What a source of compressed bytes is of, read as it is read. It holds memory of the platform's until it has been
     * read to its end, or the scope it was opened in ends. After that a read fails, unless it had been read to its end:
     * what is left of it is not taken for nothing.
     */
-  final class Decoded private[ContentEncoding] (source: ByteSource^)(using Opening^) extends Resource with ByteSource:
-    private val reader = new Compressed.Reader
+  final class Decoded private[ContentEncoding] (source: ByteSource^, reader: Compressed.Reader^)(using Opening^)
+      extends Resource
+      with ByteSource:
     private var ended = false
-    // Held for the length of a call of the reader's, and not while the source is waited for: so what releases this waits
-    // for no more than that.
+    // Held for the length of a call of the reader's, and not while the source is waited for: so releasing this waits for
+    // no more than that.
     private val reading = Semaphore(1)
     @volatile private var released = false
 
@@ -96,19 +96,19 @@ object ContentEncoding:
           if made.nonEmpty then out = made
       out
 
-    /** Frees what it holds, wherever it was read to, once nothing is being read with it. */
+    /** Has the reader used no more, and waits until it is not being used: it is released next. */
     def release()(using Ending^, Async^): Unit =
       released = true
-      val guard = reading.acquire()
-      try reader.close()
-      finally guard.release()
+      reading.acquire().release()
 
   /** What `source` is of, which is compressed as `gzip` or `deflate`: it is told which by how the bytes begin. Bytes
     * that are not what they should be, or are cut short, fail the read that finds it, with an `IOException`. It is read
     * for as long as the scope.
     */
   def decode(source: ByteSource^)(using s: Scope^, a: Async^): Decoded^{s, source} =
-    Resource.borrowing[{source}](new Decoded(source))
+    Scope.extend[{source}]:
+      val reader = Compressed.reader()
+      Resource.borrowing[{source}](new Decoded(source, reader))
 
   /** The coding to answer with, of those here, that a request's `Accept-Encoding` likes best, `gzip` where it likes
     * them alike: none where it names none of them, or has no such header.

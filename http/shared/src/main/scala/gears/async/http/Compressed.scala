@@ -2,8 +2,13 @@ package gears.async.http
 
 import gears.async.Async
 import gears.async.streams.Bytes
+import gears.async.streams.Opening
+import gears.async.streams.Resource
+import gears.async.streams.Scope
 
 import java.io.IOException
+
+import language.experimental.captureChecking
 
 /** How compressed bytes are laid out, around the platform's deflate (`Zlib`), which is all that is asked of a platform:
   * gzip (RFC 1952), deflate in zlib's wrapping (RFC 1950) or none (RFC 1951), and a web socket's messages (RFC 7692). A
@@ -21,7 +26,9 @@ private[http] object Compressed:
   /** Writes gzip, or deflate in zlib's wrapping, which is what HTTP calls `deflate`. Each piece is flushed, so that
     * what was written so far can be read from what was made so far.
     */
-  final class Writer(gzip: Boolean):
+  def writer(gzip: Boolean)(using s: Scope^, a: Async^): Writer^{s} = Resource.open(new Writer(gzip))
+
+  final class Writer private[Compressed] (gzip: Boolean)(using Opening^) extends Resource:
     private val coder = Zlib.deflater(wrapped = !gzip, summed = gzip)
     private var size = 0L
     private var ahead: Bytes = if gzip then head else Bytes.empty
@@ -31,19 +38,19 @@ private[http] object Compressed:
       ahead = Bytes.empty
       whole
 
-    def write(bytes: Bytes)(using Async): Bytes =
+    def write(bytes: Bytes)(using Async^): Bytes =
       if bytes.isEmpty then Bytes.empty
       else
         size += bytes.size
         led(coder(bytes.toArray))
 
     /** There is no more: what was still held back, and gzip's check and length. */
-    def end()(using Async): Bytes =
+    def end()(using Async^): Bytes =
       val last = led(coder.end())
       if gzip then last ++ little(coder.sum) ++ little(size) else last
 
-    /** Frees what it holds, whether or not it was ended. It may be called more than once. */
-    def close(): Unit = coder.close()
+    /** Frees what it holds, whether or not it was ended. */
+    def release()(using Ending^, Async^): Unit = coder.close()
 
   private inline val Detect = 0 // what it is, of the first two bytes
   private inline val Head = 1 // gzip's, a field at a time
@@ -55,8 +62,12 @@ private[http] object Compressed:
 
   /** Reads gzip, deflate in zlib's wrapping, or deflate with none, which some servers send for it: told by how the
     * bytes begin. Gzip that follows gzip is read as more of the same.
+    *
+    * It holds memory of the platform's until the bytes have ended, or the scope has.
     */
-  final class Reader:
+  def reader()(using s: Scope^, a: Async^): Reader^{s} = Resource.open(new Reader)
+
+  final class Reader private[Compressed] ()(using Opening^) extends Resource:
     private var state = Detect
     private var held = Bytes.empty // what has come of a part that has not all come
     private var coder: Zlib.Coder | Null = null
@@ -71,7 +82,7 @@ private[http] object Compressed:
 
     private def unsigned(index: Int): Int = held(index) & 0xff
 
-    def read(bytes: Bytes)(using Async): Bytes =
+    def read(bytes: Bytes)(using Async^): Bytes =
       held = held ++ bytes
       var out = Bytes.empty
       var more = true
@@ -148,14 +159,14 @@ private[http] object Compressed:
       out
 
     // What is held, read as deflate: what of it follows deflate's end, where that was in it, is held still.
-    private def inflate()(using Async): Bytes =
+    private def inflate()(using Async^): Bytes =
       val in = coder.nn
       val made = in(held.toArray)
       held = if in.ended then held.drop(held.size - in.left) else Bytes.empty
       made
 
     /** There is no more: it fails if the bytes were cut short. */
-    def end()(using Async): Unit =
+    def end()(using Async^): Unit =
       val whole = state match
         case Detect | Between => held.isEmpty // nothing at all is nothing compressed
         case Done             => true
@@ -164,11 +175,14 @@ private[http] object Compressed:
           coder.nn.end()
           true
         case _ => false
-      close()
+      free()
       if !whole then fail("it was cut short")
 
-    /** Frees what it holds, wherever it was read to. It may be called more than once. */
-    def close(): Unit = if coder != null then coder.nn.close()
+    // A coder may be closed more than once.
+    private def free(): Unit = if coder != null then coder.nn.close()
+
+    /** Frees what it holds, wherever it was read to. */
+    def release()(using Ending^, Async^): Unit = free()
 
   /** Reads deflate with no wrapping, a piece at a time, over one window for as long as it is used: a web socket's
     * messages. A piece that ends the stream (a final block) ends the window too: what follows begins anew.
@@ -176,7 +190,7 @@ private[http] object Compressed:
   final class Windowed:
     private var coder: Zlib.Coder | Null = null
 
-    def read(bytes: Array[Byte])(using Async): Bytes =
+    def read(bytes: Array[Byte])(using Async^): Bytes =
       var out = Bytes.empty
       var rest = bytes
       while rest.nonEmpty do
