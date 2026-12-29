@@ -65,15 +65,12 @@ object Resource:
   def open[A <: Resource](using s: Scope^)(make: s.Opens[A])(using a: Async^): A^{s} =
     s.resource[A, {}](make)
 
-  /** As `open`, of a resource made of `from` too, which nothing says lasts as long as `s`: the result is still said to
-    * be made of `from`, so it goes no further than `from` does. But it is released when `s` ends, which may be after
-    * `from` has: use this only where its `release` can do without `from`, or bears its having ended.
+  /** As `open`, of a resource made of `X` too, which nothing says lasts as long as `s`: the result is still said to be
+    * made of `X`, so it goes no further than any of `X` does. But it is released when `s` ends, which may be after they
+    * have: use this only where its `release` can do without them, or bears their having ended.
+    * {{{
+    * Resource.borrowing[{connection}](new Framed(connection))
+    * }}}
     */
-  def borrowing[A <: Resource](using s: Scope^)(from: AnyRef^)(make: s.OpensOf[A, {from}])(using a: Async^): A^{s, from} =
-    s.resource[A, {from}](make)
-
-  /** As `borrowing`, of a resource made of `one` and of `other`: its `release` is to bear either's having ended. */
-  def borrowingBoth[A <: Resource](using s: Scope^)(one: AnyRef^, other: AnyRef^)(make: s.OpensOf[A, {one, other}])(using
-      a: Async^
-  ): A^{s, one, other} =
-    s.resource[A, {one, other}](make)
+  def borrowing[X^](using s: Scope^)[A <: Resource](make: s.OpensOf[A, X])(using a: Async^): A^{s, X} =
+    s.resource[A, X](make)

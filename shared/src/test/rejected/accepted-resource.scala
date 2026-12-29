@@ -43,9 +43,9 @@ def shared(using Async^): Int = Async.group:
 
 def lent(theirs: Session^)(using Async^): Int =
   Scope {
-    val over = Resource.borrowing(theirs)(new Over(theirs))
+    val over = Resource.borrowing[{theirs}](new Over(theirs))
     over.read()
   } + theirs.read()
 
 def layered(theirs: Session^)(using s: Scope^, a: Async^): Over^{s, theirs} =
-  Resource.borrowing(theirs)(new Over(theirs))
+  Resource.borrowing[{theirs}](new Over(theirs))

@@ -28,5 +28,5 @@ def test(outside: Connection^)(using outer: Scope^, a: Async^): Unit =
     println(Scope.bracket(Framed(mine))(f => println(f.read())).read())
   // Borrowed, and said to be.
   def framed(theirs: Connection^)(using s: Scope^, a: Async^): Framed^{s, theirs} =
-    Scope.borrowing(theirs)(Framed(theirs))(_ => ())
+    Scope.borrowing[{theirs}](Framed(theirs))(_ => ())
   println(framed(outside).read())

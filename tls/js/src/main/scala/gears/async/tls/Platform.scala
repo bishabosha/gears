@@ -498,7 +498,7 @@ private object NodeSecured:
       start: js.Dynamic => js.Dynamic
   )(using Io[Interface], Scope, Async): SecureConnection =
     Scope.extend:
-      val secured = Resource.borrowing(under)(new NodeSecured(under, client, verifying, start))
+      val secured = Resource.borrowing(new NodeSecured(under, client, verifying, start))
       secured.handshake()
       secured
 

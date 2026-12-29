@@ -19,4 +19,4 @@ class Over(under: Session^)(using Opening^) extends Resource:
   def release()(using Ending^, Async^): Unit = under.read()
 
 def test(theirs: Session^)(using s: Scope^, a: Async^): Over^{s} =
-  Resource.borrowing(theirs)(new Over(theirs))
+  Resource.borrowing[{theirs}](new Over(theirs))

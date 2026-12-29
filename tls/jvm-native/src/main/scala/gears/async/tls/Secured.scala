@@ -263,6 +263,6 @@ private[tls] object Secured:
       Resource.open(make(held.buffers))
     // Made of `under`, which may end before the scope: `release` bears that, a peer it cannot tell is not told. And of
     // the buffers of `pool`, which may be closed before it: the engine is stopped as it is (`Held.stopping`).
-    val secured = Resource.borrowingBoth(under, pool)(new Secured(engine, under, held))
+    val secured = Resource.borrowing[{under, pool}](new Secured(engine, under, held))
     secured.handshake()
     secured

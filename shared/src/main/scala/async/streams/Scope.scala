@@ -217,11 +217,12 @@ object Scope:
   def defer(using s: Scope^)(last: s.Deferred)(using a: Async^): Unit =
     s.deferred(last)
 
-  /** As `bracket`, of a resource made of `from` too, which nothing says lasts as long as `s`: the result is still said
-    * to be made of `from`, so it goes no further than `from` does. But `close` is given it when `s` ends, which may be
-    * after `from` has: use this only where `close` can do without `from`, or bears its having ended.
+  /** As `bracket`, of a resource made of `X` too, which nothing says lasts as long as `s`: the result is still said to
+    * be made of `X`, so it goes no further than any of `X` does. But `close` is given it when `s` ends, which may be
+    * after they have: use this only where `close` can do without them, or bears their having ended.
+    * {{{
+    * Scope.borrowing[{pool}](pool.take())(_.giveBack())
+    * }}}
     */
-  def borrowing[A](using s: Scope^)(from: AnyRef^)(make: => s.MadeOf[A, {from}])(close: s.ReleaseOf[A, {from}])(using
-      a: Async^
-  ): A^{s, from} =
-    s.openedOf[A, {from}](make)(close)
+  def borrowing[X^](using s: Scope^)[A](make: => s.MadeOf[A, X])(close: s.ReleaseOf[A, X])(using a: Async^): A^{s, X} =
+    s.openedOf[A, X](make)(close)

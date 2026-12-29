@@ -33,7 +33,7 @@ class WebSocketSuite extends IoSuite:
       maxMessage: Int,
       deflate: WebSocket.Deflate | Null = null
   )(using Scope, Async): WebSocket =
-    Resource.borrowing(connection)(new WebSocket(connection, client, protocol, maxMessage, deflate))
+    Resource.borrowing(new WebSocket(connection, client, protocol, maxMessage, deflate))
 
   private def inScope(body: (Io[backend.Interface], Async.Spawn, Scope) ?=> Unit): Unit =
     Io.run(using backend)(Scope(body))
