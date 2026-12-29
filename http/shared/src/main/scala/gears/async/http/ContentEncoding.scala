@@ -106,9 +106,8 @@ object ContentEncoding:
     * for as long as the scope.
     */
   def decode(source: ByteSource^)(using s: Scope^, a: Async^): Decoded^{s, source} =
-    Scope.extend[{source}]:
-      val reader = Compressed.reader()
-      Resource.borrowing[{source}](new Decoded(source, reader))
+    Scope.extend:
+      Resource.borrowing[{source}](new Decoded(source, Compressed.reader()))
 
   /** The coding to answer with, of those here, that a request's `Accept-Encoding` likes best, `gzip` where it likes
     * them alike: none where it names none of them, or has no such header.
