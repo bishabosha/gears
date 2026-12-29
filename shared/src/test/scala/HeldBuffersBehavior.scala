@@ -87,24 +87,29 @@ class HeldBuffersBehavior extends munit.FunSuite {
       intercept[ClosedChannelException](pool.lend(_.capacity()))
   }
 
-  test("a pool is not closed while a buffer of it is being made") {
+  test("a pool is not closed while a buffer of it is being made, and lends none that was") {
     Async.fromSync:
-      // Closed from within the making of a buffer, which is when there is none yet to end.
-      var closing: Option[Future[Unit]] = None
-      var close: () => Future[Unit] = () => Future.now(Success(()))
-      var early = false
+      // Ended from within the making of a buffer, which is when there is none yet that is in use.
+      var ending: () => Boolean = () => false
+      var over = false
       val pool = Buffers(16, 1) { size =>
-        val begun = close()
-        early = begun.poll().isDefined
-        closing = Some(begun)
+        over = ending()
         ByteBuffer.allocate(size)
       }
-      close = () => Future(pool.close())
-      val held = pool.take()
-      gears.async.AsyncOperations.sleep(50)
-      early ||= closing.get.poll().isDefined
-      assertEquals(early, false)
-      held.leave()
-      closing.get.await
+      ending = () =>
+        pool.sets.uses.end()
+        pool.sets.uses.isOver
+      intercept[ClosedChannelException](pool.lend(_ => ()))
+      assertEquals(over, false)
+      assertEquals(pool.sets.uses.isOver, true)
+  }
+
+  test("a pool that is closed waits for what is in use, and not for what is only held") {
+    Async.fromSync:
+      val pool = Buffers(16, 1)(ByteBuffer.allocate)
+      Scope:
+        val held = pool.hold()
+        pool.close()
+        intercept[ClosedChannelException](held.enter())
   }
 }
