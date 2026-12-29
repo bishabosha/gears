@@ -21,5 +21,5 @@ class Over(under: Session^)(using Opening^) extends Resource:
 def test(using s: Scope^, a: Async^): Int =
   val kept = Scope:
     val short = session()
-    Resource.borrowing[{short}](using s)(new Over(short))
+    Resource.open[{short}](using s)(new Over(short))
   kept.read()

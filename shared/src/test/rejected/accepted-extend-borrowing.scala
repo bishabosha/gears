@@ -21,10 +21,10 @@ class Over(under: Session^)(using Opening^) extends Resource:
 def typed(theirs: Session^)(using s: Scope^, a: Async^): Over^{s, theirs} =
   Scope.extend[{theirs}]:
     session()
-    Resource.borrowing[{theirs}](new Over(theirs))
+    Resource.open[{theirs}](new Over(theirs))
 
 def untyped(theirs: Session^)(using s: Scope^, a: Async^): Int =
   val over = Scope.extend[{theirs}]:
     session()
-    Resource.borrowing[{theirs}](new Over(theirs))
+    Resource.open[{theirs}](new Over(theirs))
   over.read()

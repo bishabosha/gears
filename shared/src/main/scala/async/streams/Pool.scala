@@ -213,7 +213,7 @@ final class Pool[K, R] private (
     val giving: (Boolean, Async^) -> Unit = unsafeAssumePure: (keep: Boolean, async: Async^) =>
       val extra = giveBack(key, entry, keep)
       if extra != null then close(extra)(using async)
-    Scope.borrowing[{this}](new Leased(entry.value, reused))(lease => giving(lease.kept, summon[Async]))
+    Scope.bracket[{this}](new Leased(entry.value, reused))(lease => giving(lease.kept, summon[Async]))
 
   private final class Leased(val value: R, val reused: Boolean) extends Lease[R]:
     @volatile var kept = false

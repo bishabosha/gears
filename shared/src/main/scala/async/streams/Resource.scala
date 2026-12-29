@@ -61,16 +61,13 @@ object Resource:
     *   session.greet()
     *   session
     * }}}
-    */
-  def open[A <: Resource](using s: Scope^)(make: s.Opens[A])(using a: Async^): A^{s} =
-    s.resource[A, {}](make)
-
-  /** As `open`, of a resource made of `X` too, which nothing says lasts as long as `s`: the result is still said to be
-    * made of `X`, so it goes no further than any of `X` does. But it is released when `s` ends, which may be after they
-    * have: use this only where its `release` can do without them, or bears their having ended.
+    *
+    * What it is made of besides, which nothing says lasts as long as `s`, is to be said: the result goes no further
+    * than that does. But it is released when `s` ends, which may be after that has: say it only where its `release` can
+    * do without it, or bears its having ended.
     * {{{
-    * Resource.borrowing[{connection}](new Framed(connection))
+    * Resource.open[{connection}](new Framed(connection))
     * }}}
     */
-  def borrowing[X^](using s: Scope^)[A <: Resource](make: s.OpensOf[A, X])(using a: Async^): A^{s, X} =
+  def open[X^](using s: Scope^)[A <: Resource](make: s.Opens[A, X])(using a: Async^): A^{s, X} =
     s.resource[A, X](make)

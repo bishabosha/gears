@@ -51,7 +51,7 @@ class StreamScopeBehavior extends munit.FunSuite {
       val second = intercept[IllegalStateException]:
         Scope:
           log2.open("a")
-          Scope.bracket[String](throw new IllegalStateException("open"))(_ => ())
+          Scope.bracket((throw new IllegalStateException("open")): String)(_ => ())
       assertEquals(second.getMessage, "open")
       assertEquals(log2.entries, Vector("open a", "close a"))
   }

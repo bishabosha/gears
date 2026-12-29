@@ -21,4 +21,4 @@ class Over(under: Session^)(using Opening^) extends Resource:
 def test(theirs: Session^)(using s: Scope^, a: Async^): Over^{s} =
   Scope.extend[{theirs}]:
     session()
-    Resource.borrowing[{theirs}](new Over(theirs))
+    Resource.open[{theirs}](new Over(theirs))

@@ -179,7 +179,7 @@ private[net] object DatagramSocket:
       close: H^ -> io.Op
   )(using s: Scope^, a: Async^): Parts[H]^{s, buffers} =
     // The socket first, so that it is closed after the buffer is given back, whatever becomes of the rest.
-    val socket = Scope.bracket[H] {
+    val socket: H^{s} = Scope.bracket {
       val slot = Slot[H]()
       io.perform(open(slot))
       slot.clear()

@@ -16,4 +16,4 @@ class Framed(val under: Connection^):
 def open()(using s: Scope^, a: Async^): Connection^{s} = Scope.bracket(Connection())(_.close())
 
 def test(using s: Scope^, a: Async^)(theirs: Connection^): Framed^{s} =
-  Scope.borrowing[{theirs}](Framed(theirs))(_ => ())
+  Scope.bracket[{theirs}](Framed(theirs))(_ => ())

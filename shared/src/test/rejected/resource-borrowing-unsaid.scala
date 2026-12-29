@@ -1,5 +1,5 @@
 //> using scala 3.10.1
-// What a resource is opened over is not said, as a borrowing is to say it.
+// What a resource is opened over is said in its type, and not where it is opened.
 import language.experimental.captureChecking
 
 import gears.async.*
@@ -19,4 +19,4 @@ class Over(under: Session^)(using Opening^) extends Resource:
   def release()(using Ending^, Async^): Unit = under.read()
 
 def test(theirs: Session^)(using s: Scope^, a: Async^): Over^{s, theirs} =
-  Resource.borrowing(new Over(theirs))
+  Resource.open(new Over(theirs))
