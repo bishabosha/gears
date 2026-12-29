@@ -176,8 +176,15 @@ object Scope:
 
   /** Runs `body` in an inner scope and transfers its resources to the outer scope on success. If `body` throws, the
     * inner scope is released immediately. For acquiring several resources atomically.
+    *
+    * What the value is made of besides, from outside of `body`, may be said, and is worked out where it is not:
+    * {{{
+    * Scope.extend[{source}]:
+    *   val reader = Resource.open(new Reader)
+    *   Resource.borrowing[{source}](new Decoded(source, reader)) // released before `reader`
+    * }}}
     */
-  def extend[A, X^](body: (inner: Scope^) ?=> A^{inner, X})(using outer: Scope^, async: Async^): A^{outer, X} =
+  def extend[X^](using Async^)[A](body: (inner: Scope^) ?=> A^{inner, X})(using outer: Scope^): A^{outer, X} =
     val own = outer.nested()
     // Unchecked: `inner` is widened to `outer`, which now owns its releases.
     val value: A^{X} =

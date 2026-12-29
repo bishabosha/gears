@@ -41,7 +41,7 @@ it. What is not stopped is done on purpose: a cleanup attached to a value that i
 - A datagram client's socket captures the client (`ConnectedDatagramSocket[A]^{s, this}`): it sends from the
   client's buffers, and so may not outlive the client, whichever scope it was connected in. A stream client's
   connection does not: it borrows its two buffers into its own scope and keeps nothing of the pool.
-- `Scope.extend` is typed by what its value captures besides its scope (`extend[A, C^]`): a socket made over a pool that is
+- `Scope.extend` is typed by what its value captures besides its scope (`extend[X^]`): a socket made over a pool that is
   the caller's captures the pool.
 - How a client's datagram sockets are made was a function to a context function, which is not supported when the
   result depends on both (`(b: Buffers^, ...) -> (s: Scope^, a: Async^) ?-> X^{s, b}`). It is a trait with one method.
