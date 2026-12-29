@@ -30,7 +30,7 @@ sealed trait StreamServer:
     * parallel (`parJoin`, `parEvalMap`) is given, so that neither waits on the other. With less, buffers are made that
     * are never used; with more, the stage's futures beyond this many have nothing to serve.
     */
-  final def connections: Int = buffers.count / 2 // one buffer for each direction
+  final def connections: Int = buffers.count // each has a set: a buffer for each direction
 
   /** Where the server listens: with the port it got, if it asked for port 0. */
   def address: IpSocketAddress | UnixAddress
@@ -102,7 +102,7 @@ object StreamServer:
   )(listen: Slot[io.ops.Listener] => io.Op)(using s: Scope^, a: Async^): StreamServer^{s} = Scope.extend:
     // First, so freed last: once the listener is closed and no connection holds a buffer of them.
     val buffers =
-      Buffers.within(bufferSize, 2 * connections)(support.buffers()) // a connection holds one for each direction
+      Buffers.within(bufferSize, connections, each = 2)(support.buffers()) // a connection holds one for each direction
     // Closed once: when the server is told to listen no more, or else with the scope.
     val closed = java.util.concurrent.atomic.AtomicBoolean(false)
     val listener = Scope.bracket {

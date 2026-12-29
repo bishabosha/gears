@@ -85,8 +85,8 @@ trait Connection extends ByteSource with ByteSink:
 
 object Connection:
 
-  /** A connection over the socket `open` opens, closed gracefully when the scope ends, reading into and writing from
-    * two of `buffers`, held until then.
+  /** A connection over the socket `open` opens, closed gracefully when the scope ends, reading into and writing from a
+    * set of two of `buffers`, held until then.
     */
   private[net] def opened(using
       io: Io[StreamSockets]
@@ -115,10 +115,10 @@ object Connection:
       a: Async^
   ): Connection^{o, sock, buffers} =
     // Two buffers for as long as the connection is open, one for each direction: an op is of one buffer, and each
-    // direction has one op. Taken together: of two connections with one each, neither would ever have its other.
-    val (forReads, forWrites) = buffers.holdTwo(reads, Turns())
-    val reader = ByteSource.reading(sock, forReads, endsOnce = true)
-    val writer = ByteSink.writing(sock, forWrites)
+    // direction has one op.
+    val held = buffers.hold()
+    val reader = ByteSource.reading(sock, held.buffers(0), held, reads, endsOnce = true)
+    val writer = ByteSink.writing(sock, held.buffers(1), held)
     new Connection {
       def readOrNull()(using Async^): Bytes | Null = reader.readOrNull()
       def write(bytes: Bytes)(using Async^): Unit =

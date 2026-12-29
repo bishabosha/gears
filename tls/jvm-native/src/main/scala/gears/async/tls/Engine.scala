@@ -75,7 +75,7 @@ private[tls] object Engine:
     case Ended
 
 /** A context whose connections are each an engine's, driven by `Secured`, with `buffers` of the pool each. */
-private[tls] abstract class EngineContext(pool: Buffers^, buffers: Int)(using Opening^) extends Context:
+private[tls] abstract class EngineContext(pool: Buffers^)(using Opening^) extends Context:
 
   /** A connection's engine, over `buffers` that are its own for as long as it is used: a client's to the server
     * `serverName`, a server's with none.
@@ -87,4 +87,4 @@ private[tls] abstract class EngineContext(pool: Buffers^, buffers: Int)(using Op
       s: Scope^,
       a: Async^
   ): SecureConnection^{s, under, this} =
-    Secured.opened(under, pool, buffers)(engine(serverName, _))
+    Secured.opened(under, pool)(engine(serverName, _))

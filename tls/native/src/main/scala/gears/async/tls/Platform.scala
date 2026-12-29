@@ -120,7 +120,7 @@ private[tls] object Platform:
       case e: Throwable =>
         gears_tls_context_free(context)
         throw e
-    new EngineContext(pool.nn, BuffersEach):
+    new EngineContext(pool.nn):
       def engine(serverName: String | Null, buffers: IndexedSeq[ByteBuffer])(using Opening): Engine =
         val tls = Zone {
           gears_tls_new(context, if serverName == null then null else toCString(serverName))

@@ -43,7 +43,7 @@ private[tls] object Platform:
   ): Context =
     val protocols = settings.offered
     val versions = if settings.older then Set("TLSv1.2") else Versions
-    new EngineContext(pool.nn, BuffersEach):
+    new EngineContext(pool.nn):
       def engine(serverName: String | Null, buffers: IndexedSeq[ByteBuffer])(using Opening): Engine =
         // The name is what the server is asked for (SNI), unless it is an address, and what its certificate is checked
         // against: no port, as no session is kept to be found by it.

@@ -9,6 +9,7 @@ import gears.async.streams.ByteSink
 import gears.async.streams.ByteSource
 import gears.async.streams.Scope
 import gears.async.streams.StreamApp
+import gears.async.streams.Turns
 
 import language.experimental.captureChecking
 
@@ -29,7 +30,8 @@ object fifo:
       io.perform(io.ops.openFifoForReading(path, slot))
       slot.clear()
     }(end => io.perform(io.ops.close(end)))
-    ByteSource.reading(end, pool.hold(), endsOnce = false)
+    val held = pool.hold()
+    ByteSource.reading(end, held.buffers(0), held, Turns(), endsOnce = false)
 
   /** The write end of the FIFO at `path`, closed when the scope ends, which is the end its reader then reads. Opening
     * it fails while the FIFO has no reader. It writes up to `bufferSize` bytes at a time.
@@ -44,4 +46,5 @@ object fifo:
       io.perform(io.ops.openFifoForWriting(path, slot))
       slot.clear()
     }(end => io.perform(io.ops.close(end)))
-    ByteSink.writing(end, pool.hold())
+    val held = pool.hold()
+    ByteSink.writing(end, held.buffers(0), held)

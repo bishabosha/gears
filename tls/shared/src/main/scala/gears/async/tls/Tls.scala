@@ -176,7 +176,7 @@ object Tls:
   )(using support: StreamApp.IoSupport, s: Scope^, a: Async^): (Buffers | Null)^{s} =
     require(connections > 0, s"A client or a server secures connections: $connections")
     if Platform.BuffersEach == 0 then null
-    else Buffers.within(Platform.BufferSize, connections * Platform.BuffersEach)(Platform.allocator(support.buffers()))
+    else Buffers.within(Platform.BufferSize, connections, Platform.BuffersEach)(Platform.allocator(support.buffers()))
 
   /** Has `buffers` closed before what was opened by now is released: a connection that goes on after its client or
     * server uses the context those share as it uses the buffers, and is stopped from using either while both are there.

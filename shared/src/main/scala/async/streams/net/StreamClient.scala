@@ -31,7 +31,7 @@ sealed trait StreamClient[-Address]:
   /** How many connections it has buffers for, and so how many can be open at once: one made beyond that waits for
     * another to be closed.
     */
-  final def connections: Int = buffers.count / 2 // one buffer for each direction
+  final def connections: Int = buffers.count // each has a set: a buffer for each direction
 
   /** A connection to `address`. It is closed gracefully when the scope ends: its output is ended, and what the peer
     * still sends is read to its end, so that the peer reads all that was written.
@@ -89,7 +89,7 @@ object StreamClient:
   )(open: (Address, Slot[io.ops.Connection]) -> io.Op)(using s: Scope^, a: Async^): StreamClient[Address]^{s} =
     Scope.extend:
       // A connection holds one buffer for each direction.
-      val pool = Buffers.within(bufferSize, 2 * connections)(support.buffers())
+      val pool = Buffers.within(bufferSize, connections, each = 2)(support.buffers())
       def socket(address: Address)(using Async^): io.ops.Connection =
         val slot = Slot[io.ops.Connection]
         io.perform(open(address, slot))

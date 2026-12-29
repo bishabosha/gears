@@ -11,6 +11,7 @@ import gears.async.streams.Scope
 import gears.async.streams.net.Connection
 
 import java.io.IOException
+import java.nio.channels.ClosedChannelException
 
 import TlsFixtures.*
 
@@ -67,7 +68,7 @@ class EndedPoolSuite extends OverBackend with TlsTestSupport:
     def readUntil(nanoTime: Long): Unit = ()
     def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = ()
 
-  test("a server's context is there for a handshake while its pool waits for another connection's write") {
+  test("a handshake under way as its server ends fails, also while the server waits for another connection's write") {
     Io.run(using backend):
       val (near, far) = pair()
       val (nearLater, farLater) = pair()
@@ -95,10 +96,13 @@ class EndedPoolSuite extends OverBackend with TlsTestSupport:
             val shaking = begun.asFuture.await
             summon[AsyncOperations].sleep(100) // by when the scope is ending, and waits for the write
             val asking = Future(second.secure(nearLater, "other.test"))
-            val here = shaking.await // first: a client whose server has failed hears nothing over this connection
-            val there = asking.await
-            assertEquals(there.protocol, Some("h2"))
-            assertEquals(here.protocol, Some("h2"))
+            // Without a call to its engine, whose context is about to be freed.
+            val shaken = shaking.awaitResult
+            assert(shaken.failed.toOption.exists(_.isInstanceOf[ClosedChannelException]), shaken.toString)
+            // The server is there still, for the write.
+            val ended = serving.poll()
+            assert(ended.isEmpty, "the server did not wait")
+            asking.cancel() // it hears nothing over this connection
           finally stuck.gate.complete(scala.util.Success(()))
           serving.awaitResult: Unit
         }

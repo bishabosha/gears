@@ -11,6 +11,7 @@ import gears.async.streams.Held
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
+import gears.async.streams.Turns
 
 import java.nio.ByteBuffer
 
@@ -149,15 +150,16 @@ private[net] object DatagramSocket:
     * queues a datagram socket's callers, and need none of the socket's own before that.
     */
   private final class Parts[H](val socket: H^, held: Held^, buffers: Buffers^):
-    def incoming: ByteBuffer = held.buffer
+    private val turns = Turns() // to receive
+    val incoming: ByteBuffer = held.buffers(0)
 
     /** Does `receive`, which leaves a packet in `incoming`, and gives what `made` makes of it: one receiver at a time.
       */
     inline def receiving[A](inline receive: Unit)(inline made: A)(using Async^): A =
-      held.turns.taking:
-        held.check()
-        receive
-        made
+      turns.taking:
+        held.use:
+          receive
+          made
 
     /** Sends `bytes` as `send` sends a buffer: one of the pool's, holding them, for as long as that takes. */
     inline def sending(bytes: Bytes)(inline send: ByteBuffer^ => Unit)(using Async^): Unit =

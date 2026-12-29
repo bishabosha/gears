@@ -90,19 +90,20 @@ object ByteSource:
       */
     def until(nanoTime: Long): Unit
 
-  /** What is read from `handle` into the buffer that is `held`: one read op, performed by one reader at a time. A read
-    * once that has ended fails, with a `ClosedChannelException`, unless the end had been read. With `endsOnce` the end,
-    * once read, is the end from then on; without, each read asks again, for what may have an end and then more, as a
-    * FIFO has between its writers.
+  /** What is read from `handle` into `buf`, one of those `held`: one read op, performed by one reader at a time. A read
+    * once `held` has ended fails, with a `ClosedChannelException`, unless the end had been read. With `endsOnce` the
+    * end, once read, is the end from then on; without, each read asks again, for what may have an end and then more, as
+    * a FIFO has between its writers.
     */
   private[streams] def reading(using
       io: Io[ByteStreams]
   )(
       handle: io.ops.Readable^,
-      held: Held^, // its turn is that to read: the op and its buffer are one reader's at a time
+      buf: ByteBuffer,
+      held: Held^,
+      turns: gears.async.streams.Turns, // to read: the op and its buffer are one reader's at a time
       endsOnce: Boolean
   ): Timed^{handle, held} =
-    val buf = held.buffer
     val readOp = io.ops.read(handle, buf)
     var atEnd = false // with the turn
     @volatile var limit: FiniteDuration | Null = null
@@ -123,32 +124,32 @@ object ByteSource:
       def until(nanoTime: Long): Unit = by = if nanoTime == 0L then 1L else nanoTime
 
       def readOrNull()(using Async^): Bytes | Null =
-        held.turns.taking:
+        turns.taking:
           if atEnd then null
           else
-            held.check()
-            buf.clear()
-            readSome()
-            buf.flip()
-            if buf.hasRemaining then Bytes.fromBuffer(buf) // copied: the buffer is for the next read
-            else // a read that adds nothing is the end
-              atEnd = endsOnce
-              null
+            held.use:
+              buf.clear()
+              readSome()
+              buf.flip()
+              if buf.hasRemaining then Bytes.fromBuffer(buf) // copied: the buffer is for the next read
+              else // a read that adds nothing is the end
+                atEnd = endsOnce
+                null
 
       override private[async] def readBuffer(f: ByteBuffer^ => Unit)(using Async^): Boolean =
-        held.turns.taking:
+        turns.taking:
           if atEnd then false
           else
-            held.check()
-            buf.clear()
-            readSome()
-            buf.flip()
-            if buf.hasRemaining then
-              f(buf)
-              true
-            else
-              atEnd = endsOnce
-              false
+            held.use:
+              buf.clear()
+              readSome()
+              buf.flip()
+              if buf.hasRemaining then
+                f(buf)
+                true
+              else
+                atEnd = endsOnce
+                false
 
 object ByteSink:
 
@@ -165,14 +166,13 @@ object ByteSink:
       */
     def within(limit: FiniteDuration | Null): Unit
 
-  /** What is written to `handle` from the buffer that is `held`: one write op, performed by one writer at a time, a
-    * buffer's worth at a time. A write once that has ended fails, with a `ClosedChannelException`.
+  /** What is written to `handle` from `buf`, one of those `held`: one write op, performed by one writer at a time, a
+    * buffer's worth at a time. A write once `held` has ended fails, with a `ClosedChannelException`.
     */
   private[streams] def writing(using
       io: Io[ByteStreams]
-  )(handle: io.ops.Writable^, held: Held^): Turns^{handle, held} =
-    // The turn that comes with what is held is that to write: the op and its buffer are one writer's at a time.
-    val buf = held.buffer
+  )(handle: io.ops.Writable^, buf: ByteBuffer, held: Held^): Turns^{handle, held} =
+    val turns = gears.async.streams.Turns() // to write: the op and its buffer are one writer's at a time
     val writeOp = io.ops.write(handle, buf)
     var broken: IOException | Null = null // with the turn: a write did not finish, so nothing can follow it
     var done = false // with the turn
@@ -188,46 +188,46 @@ object ByteSink:
       def within(limit0: FiniteDuration | Null): Unit = limit = limit0
 
       def write(bytes: Bytes)(using Async^): Unit =
-        held.turns.taking:
+        turns.taking:
           val failed = broken
           if failed != null then throw failed
-          held.check()
-          var rest = bytes
-          try
-            while rest.nonEmpty do // a chunk of any size, a buffer's worth at a time
-              val (now, later) = rest.splitAt(buf.capacity())
-              buf.clear()
-              now.copyToBuffer(buf)
-              buf.flip()
-              while buf.hasRemaining() do some(writeOp) // a write may take only part of what remains
-              rest = later
-          catch
-            case e: Throwable =>
-              // Some of the chunk may have gone and some not.
-              broken = e match
-                case io: IOException => io
-                case other           => new IOException("An earlier write did not finish", other)
-              throw e
+          held.use:
+            var rest = bytes
+            try
+              while rest.nonEmpty do // a chunk of any size, a buffer's worth at a time
+                val (now, later) = rest.splitAt(buf.capacity())
+                buf.clear()
+                now.copyToBuffer(buf)
+                buf.flip()
+                while buf.hasRemaining() do some(writeOp) // a write may take only part of what remains
+                rest = later
+            catch
+              case e: Throwable =>
+                // Some of the chunk may have gone and some not.
+                broken = e match
+                  case io: IOException => io
+                  case other           => new IOException("An earlier write did not finish", other)
+                throw e
 
       override private[async] def writeBuffer(src: ByteBuffer^)(using Async^): Unit =
-        held.turns.taking:
+        turns.taking:
           val failed = broken
           if failed != null then throw failed
-          held.check()
-          if lentFrom ne src then
-            lentOp = io.ops.write(handle, src)
-            lentFrom = unsafeAssumePure(src) // kept to tell whether the next write is from the same one
-          val op = lentOp.nn
-          try while src.hasRemaining() do some(op)
-          catch
-            case e: Throwable =>
-              broken = e match
-                case io: IOException => io
-                case other           => new IOException("An earlier write did not finish", other)
-              throw e
+          held.use:
+            if lentFrom ne src then
+              lentOp = io.ops.write(handle, src)
+              lentFrom = unsafeAssumePure(src) // kept to tell whether the next write is from the same one
+            val op = lentOp.nn
+            try while src.hasRemaining() do some(op)
+            catch
+              case e: Throwable =>
+                broken = e match
+                  case io: IOException => io
+                  case other           => new IOException("An earlier write did not finish", other)
+                throw e
 
       def once(body: Async^ ?=> Unit)(using Async^): Unit =
-        held.turns.taking:
+        turns.taking:
           if !done then
             done = true
             body
