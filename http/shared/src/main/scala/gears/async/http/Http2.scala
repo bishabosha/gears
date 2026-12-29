@@ -1199,8 +1199,7 @@ private[http] final class Http2(
   // Begins a stream with `headers`. One at a time from its number to its head: a server takes streams in the order of
   // their numbers, and no other.
   private def open(headers: Seq[Header], last: Boolean)(using Async^): Flow =
-    val guard = opening.acquire()
-    try
+    opening.withPermit:
       val flow = synchronized {
         if failure != null then throw new Http2Refused(s"The connection has ended: ${failure.nn.getMessage}")
         if finished || peerLeft != Int.MaxValue then throw new Http2Refused("The server is leaving")
@@ -1217,7 +1216,6 @@ private[http] final class Http2(
           synchronized(streams.remove(flow.id))
           throw e
       flow
-    finally guard.release()
 
   /** Lets go of the request that `answer` is of: whatever of its body was not read is given up. */
   def done(answer: Http2.Answer^)(using Async^): Unit =

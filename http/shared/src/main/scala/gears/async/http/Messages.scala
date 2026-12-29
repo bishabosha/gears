@@ -217,10 +217,8 @@ private[http] final class Lent(body: ByteSource^) extends ReceivedBody:
   private val uses = Uses()
 
   def readOrNull()(using Async^): Bytes | Null =
-    if !uses.enter() then
+    uses.use(body.readOrNull()):
       throw new IllegalStateException("The body of a request that has been answered is not read")
-    try body.readOrNull()
-    finally uses.leave()
 
   def trailers: Seq[Header] = ReceivedBody.trailers(body)
 

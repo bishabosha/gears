@@ -217,13 +217,11 @@ object StreamServer:
       // With the turn, so that no accept is under way on what is closed: one that waits for a client is stopped.
       def unlisten()(using async: Async^): Unit =
         unlistened.cancel()
-        val mine = turn.acquire()
-        try
+        turn.withPermit:
           if listening then
             listened = io.ops.localAddress(l)
             listening = false
             close(async)
-        finally mine.release()
       // The socket first, so that it is closed whatever becomes of the rest, and after its buffers are given back.
       def accept()(using s: Scope^, a: Async^): Connection^{s, this} = Connection.opened(buffers)(next())
 

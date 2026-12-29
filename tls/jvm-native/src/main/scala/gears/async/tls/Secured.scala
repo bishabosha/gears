@@ -10,7 +10,7 @@ import gears.async.streams.Held
 import gears.async.streams.Opening
 import gears.async.streams.Resource
 import gears.async.streams.Scope
-import gears.async.streams.Turns
+import gears.async.streams.acquireWithin
 import gears.async.streams.net.Connection
 
 import java.io.IOException
@@ -38,7 +38,7 @@ private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held
   private val writing = Semaphore(1) // a chunk goes out whole, after the one before
   // The engine's output is taken and sent as one step, in a turn at the engine's buffers: they are not another's while
   // what is in them is being sent.
-  private val sending = Turns()
+  private val sending = Semaphore(1)
 
   // Each guarded by the engine's monitor.
   private var released = false
@@ -68,7 +68,7 @@ private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held
     * What the engine gave is sent whole or kept: if the write is cancelled or fails, the rest is sent first by the next
     * flush. A record that is dropped leaves every later one unreadable to the peer.
     */
-  private def flush()(using Async^): Unit = sending.taking(held.use(flushing()))
+  private def flush()(using Async^): Unit = sending.withPermit(held.use(flushing()))
 
   /** As `flush`, for whoever has the turn to send, and is using the buffers. */
   private def flushing()(using Async^): Unit =
@@ -102,47 +102,46 @@ private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held
 
   /** What the peer wrote, lent in the engine's own buffer: what was decrypted is copied nowhere. */
   override private[async] def readBuffer(f: ByteBuffer^ => Unit)(using Async^): Boolean =
-    val turn = receiving.acquire()
-    try
-      var read = false
-      var reading = !locked(inputEnded)
-      while reading do
-        // Lent within the call, for the buffer is the engine's: `f` takes what it wants of it, and waits for nothing.
-        val signal = locked {
-          engine.read() match
-            case bytes: ByteBuffer =>
-              f(bytes)
-              null
-            case why: Engine.Signal => why
-        }
-        signal match
-          case null =>
-            read = true
-            reading = false
-          case Engine.Signal.Ended =>
-            // Before TLS 1.3 an end is of both directions: the notice of ours answers the peer's. The JDK's engine
-            // does so whatever is asked of it, and what it does is what every platform's is made to do.
-            val answered = locked {
-              inputEnded = true
-              val both = !outputEnded && engine.version != "TLSv1.3"
-              if both then
-                outputEnded = true
-                endedWithPeer = true
-                engine.end()
-              both
-            }
-            if answered then flushQuietly()
-            reading = false
-          case Engine.Signal.WantsInput =>
-            flush() // what it answered the last with, if anything
-            if !under.readBuffer(feeding) then
-              throw new TlsException("The connection was closed without TLS's notice of the end: it may be cut short")
-      read
-    catch
-      case failure: TlsException =>
-        flushQuietly()
-        throw failure
-    finally turn.release()
+    receiving.withPermit:
+      try
+        var read = false
+        var reading = !locked(inputEnded)
+        while reading do
+          // Lent within the call, for the buffer is the engine's: `f` takes what it wants of it, and waits for nothing.
+          val signal = locked {
+            engine.read() match
+              case bytes: ByteBuffer =>
+                f(bytes)
+                null
+              case why: Engine.Signal => why
+          }
+          signal match
+            case null =>
+              read = true
+              reading = false
+            case Engine.Signal.Ended =>
+              // Before TLS 1.3 an end is of both directions: the notice of ours answers the peer's. The JDK's engine
+              // does so whatever is asked of it, and what it does is what every platform's is made to do.
+              val answered = locked {
+                inputEnded = true
+                val both = !outputEnded && engine.version != "TLSv1.3"
+                if both then
+                  outputEnded = true
+                  endedWithPeer = true
+                  engine.end()
+                both
+              }
+              if answered then flushQuietly()
+              reading = false
+            case Engine.Signal.WantsInput =>
+              flush() // what it answered the last with, if anything
+              if !under.readBuffer(feeding) then
+                throw new TlsException("The connection was closed without TLS's notice of the end: it may be cut short")
+        read
+      catch
+        case failure: TlsException =>
+          flushQuietly()
+          throw failure
 
   def readOrNull()(using Async^): Bytes | Null =
     var result: Bytes | Null = null
@@ -152,8 +151,7 @@ private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held
   /** Writes from `src` as it is: the engine encrypts from it into its own buffer. */
   override private[async] def writeBuffer(src: ByteBuffer^)(using Async^): Unit =
     if src.hasRemaining then
-      val turn = writing.acquire()
-      try
+      writing.withPermit:
         while src.hasRemaining do
           locked {
             if outputEnded then
@@ -164,7 +162,6 @@ private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held
             engine.write(src)
           }
           flush() // which is also what makes the engine room, where it took nothing
-      finally turn.release()
 
   def write(bytes: Bytes)(using Async^): Unit =
     if bytes.nonEmpty then writeBuffer(ByteBuffer.wrap(bytes.toArray))
@@ -186,8 +183,7 @@ private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held
   override private[async] def writeLimit: scala.concurrent.duration.FiniteDuration | Null = under.writeLimit
 
   def endOfOutput()(using Async^): Unit =
-    val turn = writing.acquire()
-    try
+    writing.withPermit:
       val first = locked {
         val first = !outputEnded
         if first then
@@ -200,7 +196,6 @@ private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held
       if !underOutputEnded then
         underOutputEnded = true
         under.endOfOutput()
-    finally turn.release()
 
   /** Ends the output, if that was not done, and lets go of the engine: no call to it is under way after, and none is
     * made, so that the scope can release it next. The peer is waited for only to take the notice of the end, and what
@@ -217,7 +212,7 @@ private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held
         val had = under.writeLimit
         val limit = if had == null then Secured.Notice else had
         under.writeWithin(limit)
-        val mine = sending.takeWithin(limit)
+        val mine = sending.acquireWithin(limit)
         if mine == null then under.reset()
         else
           try
@@ -230,7 +225,7 @@ private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held
           catch
             case _: IOException      => () // a peer that has gone is not told
             case _: TimeoutException => under.reset()
-          finally sending.done(mine)
+          finally mine.release()
     finally engine.synchronized { released = true }
 
   /** For the tests: has the engine do `what`, which nothing of a connection's asks of it, and sends what comes of it.

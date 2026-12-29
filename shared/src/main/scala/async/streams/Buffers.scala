@@ -1,15 +1,10 @@
 package gears.async.streams
 
 import gears.async.Async
-import gears.async.Future
-import gears.async.Semaphore
 import gears.async.Uses
 import gears.async.io.ClosedChannelException
-import gears.async.io.Interface
-import gears.async.io.Io
 
 import java.nio.ByteBuffer
-import scala.concurrent.duration.FiniteDuration
 import scala.language.experimental.captureChecking
 
 /** A pool of buffers to read into and write from, lent in sets: at most `count` sets, of `each` buffers of `bufferSize`
@@ -110,7 +105,7 @@ object Buffers:
   * are the pool's again once this has ended and nothing is using them, and not before: a read that is under way as its
   * connection's scope ends, begun by one who does not end with it, goes on with a buffer that is nobody else's.
   *
-  * Whose turn it is with one of them is for whoever uses it to say: see `Turns`.
+  * Whose turn it is with one of them is for whoever uses it to say, as with a `Semaphore`.
   */
 private[async] final class Held private[streams] (set: Array[ByteBuffer | Null], pool: Uses):
   private[streams] val own = Uses()
@@ -136,30 +131,3 @@ private[async] final class Held private[streams] (set: Array[ByteBuffer | Null],
   def leave(): Unit =
     own.leave()
     pool.leave()
-
-/** Turns, taken one after another in the order they are asked for. */
-private[async] final class Turns:
-  private val turn = Semaphore(1)
-
-  /** Does `body` in a turn of its own. */
-  inline def taking[A](inline body: A)(using Async^): A =
-    val mine = take()
-    try body
-    finally done(mine)
-
-  def take()(using Async^): Semaphore.Guard = turn.acquire()
-
-  /** A turn if there is one within `limit`, to be ended with `done`: else `null`. */
-  def takeWithin(limit: FiniteDuration)(using io: Io[Interface])(using Async^): Semaphore.Guard | Null =
-    turn.poll() match
-      case Some(mine) => mine
-      case None       =>
-        Async.group:
-          val late = Future(io.perform(io.ops.timer(limit)))
-          try
-            Async.either(turn, late).awaitResult match
-              case Left(mine) => mine
-              case Right(_)   => null
-          finally late.cancel()
-
-  def done(mine: Semaphore.Guard): Unit = mine.release()

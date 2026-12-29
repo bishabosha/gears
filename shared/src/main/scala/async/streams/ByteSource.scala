@@ -1,6 +1,7 @@
 package gears.async.streams
 
 import gears.async.Async
+import gears.async.Semaphore
 import gears.async.io.ByteStreams
 import gears.async.io.Io
 
@@ -101,7 +102,7 @@ object ByteSource:
       handle: io.ops.Readable^,
       buf: ByteBuffer,
       held: Held^,
-      turns: gears.async.streams.Turns, // to read: the op and its buffer are one reader's at a time
+      reading: Semaphore, // to read: the op and its buffer are one reader's at a time
       endsOnce: Boolean
   ): Timed^{handle, held} =
     val readOp = io.ops.read(handle, buf)
@@ -124,7 +125,7 @@ object ByteSource:
       def until(nanoTime: Long): Unit = by = if nanoTime == 0L then 1L else nanoTime
 
       def readOrNull()(using Async^): Bytes | Null =
-        turns.taking:
+        reading.withPermit:
           if atEnd then null
           else
             held.use:
@@ -137,7 +138,7 @@ object ByteSource:
                 null
 
       override private[async] def readBuffer(f: ByteBuffer^ => Unit)(using Async^): Boolean =
-        turns.taking:
+        reading.withPermit:
           if atEnd then false
           else
             held.use:
@@ -154,7 +155,7 @@ object ByteSource:
 object ByteSink:
 
   /** A sink whose writers' turns something else can take too: what ends the output after the write under way. */
-  private[streams] trait Turns extends ByteSink:
+  private[streams] trait Timed extends ByteSink:
 
     /** Does `body` in a turn of its own, after the write that is under way, the first time it is asked and never again.
       */
@@ -171,8 +172,8 @@ object ByteSink:
     */
   private[streams] def writing(using
       io: Io[ByteStreams]
-  )(handle: io.ops.Writable^, buf: ByteBuffer, held: Held^): Turns^{handle, held} =
-    val turns = gears.async.streams.Turns() // to write: the op and its buffer are one writer's at a time
+  )(handle: io.ops.Writable^, buf: ByteBuffer, held: Held^): Timed^{handle, held} =
+    val writing = Semaphore(1) // to write: the op and its buffer are one writer's at a time
     val writeOp = io.ops.write(handle, buf)
     var broken: IOException | Null = null // with the turn: a write did not finish, so nothing can follow it
     var done = false // with the turn
@@ -184,11 +185,11 @@ object ByteSink:
     def some(op: io.ops.Op)(using Async^): Unit =
       val within = limit
       if within == null then io.perform(op) else io.perform(op, within)
-    new Turns:
+    new Timed:
       def within(limit0: FiniteDuration | Null): Unit = limit = limit0
 
       def write(bytes: Bytes)(using Async^): Unit =
-        turns.taking:
+        writing.withPermit:
           val failed = broken
           if failed != null then throw failed
           held.use:
@@ -210,7 +211,7 @@ object ByteSink:
                 throw e
 
       override private[async] def writeBuffer(src: ByteBuffer^)(using Async^): Unit =
-        turns.taking:
+        writing.withPermit:
           val failed = broken
           if failed != null then throw failed
           held.use:
@@ -227,7 +228,7 @@ object ByteSink:
                 throw e
 
       def once(body: Async^ ?=> Unit)(using Async^): Unit =
-        turns.taking:
+        writing.withPermit:
           if !done then
             done = true
             body

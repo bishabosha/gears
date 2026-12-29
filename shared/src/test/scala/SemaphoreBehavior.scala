@@ -31,6 +31,15 @@ class SemaphoreBehavior extends munit.FunSuite {
       sem.acquire()
   }
 
+  test("withPermit holds a grant for as long as its body, and returns it also if that fails") {
+    Async.fromSync:
+      val sem = Semaphore(1)
+      val inside = sem.withPermit(sem.poll().isDefined)
+      assertEquals(inside, false)
+      intercept[IllegalStateException](sem.withPermit(throw new IllegalStateException("failed")))
+      assertEquals(sem.withPermit(1), 1)
+  }
+
   test("binary semaphore") {
     Async.fromSync:
       val sem = Semaphore(1)

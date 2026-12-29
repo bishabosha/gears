@@ -35,6 +35,25 @@ class UsesBehavior extends munit.FunSuite {
     assertEquals((done, uses.isOver, uses.enter()), (1, true, false))
   }
 
+  test("what takes turns and is closed: who has the turn goes on, and who waits for one is told") {
+    Async.fromSync:
+      val uses = Uses()
+      val turn = Semaphore(1)
+      val go = Future.Promise[Unit]()
+      def taking(body: => String)(using Async) = turn.withPermit(uses.use(body)("ended"))
+      val first = Future(taking { go.asFuture.await; "done" })
+      AsyncOperations.sleep(50)
+      val next = Future(taking("begun"))
+      val closing = Future(uses.close())
+      AsyncOperations.sleep(50)
+      val early = (next.poll(), closing.poll())
+      assertEquals(early, (None, None))
+      assert(uses.isEnded)
+      go.complete(Success(()))
+      closing.await
+      assertEquals((first.await, next.await), ("done", "ended"))
+  }
+
   test("closing waits for the last use, whoever closes") {
     Async.fromSync:
       val uses = Uses()

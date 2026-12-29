@@ -1,6 +1,7 @@
 package gears.async.streams.net
 
 import gears.async.Async
+import gears.async.Semaphore
 import gears.async.io.Io
 import gears.async.io.IpSocketAddress
 import gears.async.io.StreamSockets
@@ -11,7 +12,7 @@ import gears.async.streams.ByteSource
 import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
-import gears.async.streams.Turns
+import gears.async.streams.acquireWithin
 
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -95,7 +96,7 @@ object Connection:
       // The socket first, so that it is closed whatever becomes of the rest, and after the buffers are given back.
       // How it is to be closed: 0 as one whose peer is told its end and heard to its own, 1 at once, 2 with a reset.
       val leaving = java.util.concurrent.atomic.AtomicInteger(0)
-      val reads = Turns() // whose turn it is to read: closing it takes one too
+      val reads = Semaphore(1) // whose turn it is to read: closing it takes one too
       val sock = Scope.bracket(open) { sock =>
         leaving.get() match
           case 0 => closeGracefully(sock, reads)
@@ -110,7 +111,7 @@ object Connection:
   /** A connection over `sock`, which is the caller's to close, after this scope's buffers are given back. */
   private def over(using
       io: Io[StreamSockets]
-  )(buffers: Buffers^, sock: io.ops.Connection^, reads: Turns, leaving: Int -> Unit)(using
+  )(buffers: Buffers^, sock: io.ops.Connection^, reads: Semaphore, leaving: Int -> Unit)(using
       o: Scope^,
       a: Async^
   ): Connection^{o, sock, buffers} =
@@ -156,7 +157,7 @@ object Connection:
 
   private[net] def closeGracefully(using
       io: Io[StreamSockets]
-  )(handle: io.ops.Connection^, reads: Turns, timeout: scala.concurrent.duration.FiniteDuration = Linger)(using
+  )(handle: io.ops.Connection^, reads: Semaphore, timeout: scala.concurrent.duration.FiniteDuration = Linger)(using
       Async^
   ): Unit =
     try {
@@ -167,7 +168,7 @@ object Connection:
       val deadline = System.nanoTime() + timeout.toNanos
       // A read that is under way still, begun by one who does not end with the scope, is waited for: it has what the
       // peer sends next, or its end, and none begins after it.
-      val mine = reads.takeWithin(timeout)
+      val mine = reads.acquireWithin(timeout)
       if mine != null then
         try
           // What the peer still sends is read and dropped. Allocated only now, and on the heap: most peers have ended.
@@ -186,7 +187,7 @@ object Connection:
               open = scratch.position() > 0 // a read that adds nothing is the peer's end
             }
           }
-        finally reads.done(mine)
+        finally mine.release()
     } catch {
       case _: IOException | _: TimeoutException => () // reset, or never ended: closed on all the same
     } finally io.perform(io.ops.close(handle))

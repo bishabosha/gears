@@ -10,7 +10,7 @@ import gears.async.streams.Bytes
 import gears.async.streams.Opening
 import gears.async.streams.Resource
 import gears.async.streams.Scope
-import gears.async.streams.Turns
+import gears.async.streams.acquireWithin
 import gears.async.streams.net.Connection
 
 import java.io.IOException
@@ -174,7 +174,7 @@ private final class NodeSecured(
     with SecureConnection:
   private val receiving = Semaphore(1) // what is read from underneath is pushed in the order it came
   private val writing = Semaphore(1) // a chunk goes out whole, after the one before
-  private val sending = Turns() // what Node has for the peer is sent in the order it was written
+  private val sending = Semaphore(1) // what Node has for the peer is sent in the order it was written
 
   // What Node wrote for the peer, each with what tells Node it has gone.
   private val outbox = mutable.Queue.empty[(Uint8Array, js.Function1[js.Any, Unit])]
@@ -250,7 +250,7 @@ private final class NodeSecured(
 
   /** Sends what Node has for the peer: whether there was anything. */
   private def flush()(using Async): Boolean =
-    sending.taking:
+    sending.withPermit:
       var any = false
       while outbox.nonEmpty do
         // Sent whole or kept: a write that is cancelled leaves the rest for the next flush to send first, as a record
@@ -300,38 +300,37 @@ private final class NodeSecured(
 
   /** What the peer wrote next, as Node gave it, or `null` at the end. */
   private def next()(using Async): Uint8Array | Null =
-    val turn = receiving.acquire()
-    try
-      var result: Uint8Array | Null = null
-      var reading = true
-      while reading do
-        if released then throw new IOException("The connection has been released")
-        if plain.nonEmpty then
-          result = plain.dequeue()
-          reading = false
-        else if failure != null then throw failure.nn
-        else if ended then
-          // Before TLS 1.3 an end is of both directions, as on the other platforms: see `Secured`.
-          if !outputEnded && agreedVersion != "TLSv1.3" then
-            endedWithPeer = true
-            if failure == null then
-              try end()
-              catch case _: IOException => ()
-            else outputEnded = true
-          reading = false
-        else if underEnded then
-          // Node gives a stream that was cut as one that ended. It did not say the peer ended, having taken all the
-          // peer sent, so the peer did not.
-          throw new TlsException("The connection was closed without TLS's notice of the end: it may be cut short")
-        else
-          if !under.readBuffer(pushing) then underEnded = true
-          pump()
-      result
-    catch
-      case failed: TlsException =>
-        pumpQuietly()
-        throw failed
-    finally turn.release()
+    receiving.withPermit:
+      try
+        var result: Uint8Array | Null = null
+        var reading = true
+        while reading do
+          if released then throw new IOException("The connection has been released")
+          if plain.nonEmpty then
+            result = plain.dequeue()
+            reading = false
+          else if failure != null then throw failure.nn
+          else if ended then
+            // Before TLS 1.3 an end is of both directions, as on the other platforms: see `Secured`.
+            if !outputEnded && agreedVersion != "TLSv1.3" then
+              endedWithPeer = true
+              if failure == null then
+                try end()
+                catch case _: IOException => ()
+              else outputEnded = true
+            reading = false
+          else if underEnded then
+            // Node gives a stream that was cut as one that ended. It did not say the peer ended, having taken all the
+            // peer sent, so the peer did not.
+            throw new TlsException("The connection was closed without TLS's notice of the end: it may be cut short")
+          else
+            if !under.readBuffer(pushing) then underEnded = true
+            pump()
+        result
+      catch
+        case failed: TlsException =>
+          pumpQuietly()
+          throw failed
 
   def readOrNull()(using Async): Bytes | Null =
     val chunk = next()
@@ -347,8 +346,7 @@ private final class NodeSecured(
 
   /** Gives Node `chunk`, which is Node's from here, to send, and waits for it to have gone underneath. */
   private def send(chunk: Uint8Array)(using Async): Unit =
-    val turn = writing.acquire()
-    try
+    writing.withPermit:
       usable()
       if outputEnded then
         throw new IOException(
@@ -368,7 +366,6 @@ private final class NodeSecured(
       if failure != null then throw failure.nn
       if !js.isUndefined(error) && error != null then
         throw new IOException(Platform.describe(error.asInstanceOf[js.Dynamic]))
-    finally turn.release()
 
   def write(bytes: Bytes)(using Async): Unit =
     if bytes.nonEmpty then
@@ -401,15 +398,13 @@ private final class NodeSecured(
   override private[async] def writeLimit: scala.concurrent.duration.FiniteDuration | Null = under.writeLimit
 
   def endOfOutput()(using Async): Unit =
-    val turn = writing.acquire()
-    try
+    writing.withPermit:
       if released then throw new IOException("The connection has been released")
       if !outputEnded then if failure == null then end() else outputEnded = true
       // Also where the output was ended with the peer's: the connection underneath has not been told.
       if !underOutputEnded then
         underOutputEnded = true
         under.endOfOutput()
-    finally turn.release()
 
   /** Ends the output, if that was not done, and gives Node's socket back. The peer is waited for as on the other
     * platforms: see `Secured`.
@@ -422,10 +417,10 @@ private final class NodeSecured(
           val had = under.writeLimit
           val limit = if had == null then NodeSecured.Notice else had
           under.writeWithin(limit)
-          val mine = sending.takeWithin(limit)
+          val mine = sending.acquireWithin(limit)
           if mine == null then under.reset()
           else
-            sending.done(mine)
+            mine.release()
             try end()
             catch
               case _: IOException                           => () // a peer that has gone is not told

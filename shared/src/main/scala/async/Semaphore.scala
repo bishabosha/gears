@@ -44,6 +44,18 @@ class Semaphore(initialValue: Int) extends Async.Source[Semaphore.Guard]:
   inline def acquire()(using Async): Semaphore.Guard =
     this.awaitResult // do not short-circuit because cancellation should be considered first
 
+  /** Runs `body` with a grant, which is returned when `body` completes or throws. Waits until one is available.
+    * {{{
+    * val writing = Semaphore(1)
+    * writing.withPermit:
+    *   connection.write(frame) // one at a time
+    * }}}
+    */
+  inline def withPermit[T](inline body: T)(using Async): T =
+    val permit = acquire()
+    try body
+    finally permit.release()
+
   private object guard extends Semaphore.Guard:
     /** Increase the number of grants available to this semaphore, possibly waking up a waiting [[acquire]].
       */

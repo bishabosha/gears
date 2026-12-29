@@ -2,6 +2,7 @@ package gears.async.http
 
 import gears.async.Async
 import gears.async.Semaphore
+import gears.async.Uses
 import gears.async.streams.ByteSource
 import gears.async.streams.Bytes
 import gears.async.streams.Opening
@@ -9,8 +10,9 @@ import gears.async.streams.Resource
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 
-import java.io.IOException
 import scala.util.Try
+
+import java.io.IOException
 
 import language.experimental.captureChecking
 
@@ -73,15 +75,12 @@ object ContentEncoding:
     // Held for the length of a call of the reader's, and not while the source is waited for: so releasing this waits
     // for no more than that.
     private val reading = Semaphore(1)
-    @volatile private var released = false
+    private val uses = Uses()
 
     /** Does `body`, which uses the reader, unless this has been released. */
     private inline def decoding[A](inline body: A)(using Async^): A =
-      val guard = reading.acquire()
-      try
-        if released then throw new IOException("The body is read after its scope has ended, and before its own end")
-        body
-      finally guard.release()
+      reading.withPermit(uses.use(body):
+        throw new IOException("The body is read after its scope has ended, and before its own end"))
 
     def readOrNull()(using Async^): Bytes | Null =
       var out: Bytes | Null = null
@@ -97,9 +96,7 @@ object ContentEncoding:
       out
 
     /** Has the reader used no more, and waits until it is not being used: it is released next. */
-    def release()(using Ending^, Async^): Unit =
-      released = true
-      reading.acquire().release()
+    def release()(using Ending^, Async^): Unit = uses.close()
 
   /** What `source` is of, which is compressed as `gzip` or `deflate`: it is told which by how the bytes begin. Bytes
     * that are not what they should be, or are cut short, fail the read that finds it, with an `IOException`. It is read

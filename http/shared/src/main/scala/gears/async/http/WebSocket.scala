@@ -2,6 +2,7 @@ package gears.async.http
 
 import gears.async.Async
 import gears.async.Semaphore
+import gears.async.Uses
 import gears.async.streams.ByteSource
 import gears.async.streams.Bytes
 import gears.async.streams.Opening
@@ -84,18 +85,14 @@ final class WebSocket private[http] (
   // frees them waits for no more than that.
   private val deflating = Semaphore(1)
   private val inflating = Semaphore(1)
-  @volatile private var released = false
+  private val coders = Uses() // of either
 
   /** Whether its messages are compressed, as both ends agreed. */
   def compressed: Boolean = deflate != null
 
   /** Does `body` with `turn`, unless the socket has been released: what would be freed is then not used, nor made. */
   private inline def coding[A](turn: Semaphore)(inline body: A)(using Async^): A =
-    val guard = turn.acquire()
-    try
-      if released then throw new IOException("The socket has been released")
-      body
-    finally guard.release()
+    turn.withPermit(coders.use(body)(throw new IOException("The socket has been released")))
 
   /** Closes the socket, if it was not, and frees what compressing holds, once no message is being compressed or read
     * with it, and none is after. The socket's end, on either side. The peer has the time to take the close in that it
@@ -115,14 +112,10 @@ final class WebSocket private[http] (
     finally free()
 
   private def free()(using Ending^, Async^): Unit =
-    released = true
-    val sent = deflating.acquire()
-    try
-      val out = deflater
-      deflater = null
-      if out != null then out.close()
-    finally sent.release()
-    inflating.acquire().release() // it is not being used, nor will be: `inflater` is released next
+    coders.close() // neither is being used, nor will be: `inflater` is released next
+    val out = deflater
+    deflater = null
+    if out != null then out.close()
 
   /** The code and the reason the other end closed with, once it has: 1005 where it gave no code. */
   def closedWith: Option[(Int, String)] = peerClose
@@ -245,7 +238,7 @@ final class WebSocket private[http] (
         try coding(inflating)(inflater.read(java.util.Arrays.copyOfRange(whole, at, until)))
         catch
           case e: IOException =>
-            if released then throw e
+            if coders.isEnded then throw e
             refuse(1007, "A message that is not compressed as it says")
       if out.size.toLong + made.size > maxMessage then refuse(1009, s"A message of more than $maxMessage bytes")
       out = out ++ made
@@ -262,8 +255,7 @@ final class WebSocket private[http] (
     * after it fails.
     */
   private def write(kind: Int, content: Array[Byte], squeezing: Boolean = false)(using Async^): Unit =
-    val guard = writing.acquire()
-    try
+    writing.withPermit:
       if cut != null then throw new IOException("An earlier frame was not written whole: nothing can follow it", cut)
       // Looked at again with the turn, as the socket may have been closed while this waited for it. A ping may still be
       // answered.
@@ -276,7 +268,6 @@ final class WebSocket private[http] (
         case e: Exception =>
           cut = e
           throw e
-    finally guard.release()
 
   /** Writes one frame. With the turn to write. */
   private def framed(kind: Int, payload: Array[Byte], marked: Boolean)(using Async^): Unit =

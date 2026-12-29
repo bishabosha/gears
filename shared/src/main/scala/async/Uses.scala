@@ -28,11 +28,21 @@ private[async] final class Uses:
   /** A use is over. Called once for each that `enter` began. */
   def leave(): Unit = if count.decrementAndGet() == Uses.Ended then finish()
 
+  /** Does `body` in a use of its own, or `ended` if this has ended. */
+  inline def use[A](inline body: A)(inline ended: A): A =
+    if enter() then
+      try body
+      finally leave()
+    else ended
+
   /** Lets no more uses begin. Doing it again does nothing. */
   def end(): Unit =
     var now = count.get()
     while now >= 0 && !count.compareAndSet(now, now + Uses.Ended) do now = count.get()
     if now == 0 then finish()
+
+  /** Whether no more uses begin. */
+  def isEnded: Boolean = count.get() < 0
 
   /** Whether this has ended, and the last use is over. */
   def isOver: Boolean = count.get() == Uses.Ended

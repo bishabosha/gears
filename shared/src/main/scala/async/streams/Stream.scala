@@ -130,15 +130,14 @@ sealed trait Stream[+A]:
 
         val out = new Sink[B] {
           def apply(y: B)(using Async^): Unit =
-            val turn = emitting.acquire()
-            try
-              check() // it may have failed while this waited for its turn
-              downstream(y)
-            catch
-              case e: Throwable =>
-                fail(e) // recorded before the turn is given up, so that whoever has it next sees it
-                throw e
-            finally turn.release()
+            emitting.withPermit:
+              try
+                check() // it may have failed while this waited for its turn
+                downstream(y)
+              catch
+                case e: Throwable =>
+                  fail(e) // recorded before the turn is given up, so that whoever has it next sees it
+                  throw e
         }
 
         // Upstream runs in a future of its own, so that a failure can cancel it wherever it waits: leaving the group
