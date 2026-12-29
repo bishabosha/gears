@@ -62,6 +62,7 @@ final class WebSocket private[http] (
     client: Boolean,
     val protocol: Option[String],
     maxMessage: Int,
+    inflater: Compressed.Windowed^, // what reads the messages received that are compressed: the reader's
     deflate: WebSocket.Deflate | Null = null
 )(using Opening^)
     extends Resource:
@@ -75,10 +76,9 @@ final class WebSocket private[http] (
   @volatile private var closeSent = false
   @volatile private var peerClose: Option[(Int, String)] = None
 
-  // What compresses the messages sent, the writer's, and what reads those received, the reader's: made when first
-  // needed, and anew for each message where the window is not kept from one to the next.
+  // What compresses the messages sent, the writer's: made when first needed, and anew for each message where the window
+  // is not kept from one to the next.
   private var deflater: Zlib.Coder | Null = null
-  private var inflater: Compressed.Windowed | Null = null
   private var squeezed = false // the message being received is compressed
   // Held for the length of a call of the one and of the other, which waits for nothing of the connection's: so what
   // frees them waits for no more than that.
@@ -122,12 +122,7 @@ final class WebSocket private[http] (
       deflater = null
       if out != null then out.close()
     finally sent.release()
-    val received = inflating.acquire()
-    try
-      val in = inflater
-      inflater = null
-      if in != null then in.close()
-    finally received.release()
+    inflating.acquire().release() // it is not being used, nor will be: `inflater` is released next
 
   /** The code and the reason the other end closed with, once it has: 1005 where it gave no code. */
   def closedWith: Option[(Int, String)] = peerClose
@@ -237,11 +232,7 @@ final class WebSocket private[http] (
   /** A message's `payload` as it was before it was compressed, which is `maxMessage` bytes at most. */
   private def unsqueeze(payload: Array[Byte])(using Async^): Array[Byte] =
     coding(inflating):
-      val before = inflater
-      if before != null && !deflate.nn.keepsReceiving then
-        before.close()
-        inflater = null
-      if inflater == null then inflater = new Compressed.Windowed
+      if !deflate.nn.keepsReceiving then inflater.reset()
     var out = Bytes.empty
     // A slice at a time, so that what a little comes to is seen before much is made of it.
     val whole = java.util.Arrays.copyOf(payload, payload.length + 4)
@@ -251,7 +242,7 @@ final class WebSocket private[http] (
     while at < whole.length do
       val until = math.min(whole.length, at + Slice)
       val made =
-        try coding(inflating)(inflater.nn.read(java.util.Arrays.copyOfRange(whole, at, until)))
+        try coding(inflating)(inflater.read(java.util.Arrays.copyOfRange(whole, at, until)))
         catch
           case e: IOException =>
             if released then throw e
@@ -652,8 +643,8 @@ object WebSocket:
         headers,
         HttpBody.Upgrade { (connection, async) =>
           def served()(using Async^): Unit = Scope:
-            val socket =
-              Resource.borrowing[{connection}](new WebSocket(connection, client = false, protocol, maxMessage, deflate))
+            val socket = Resource.borrowing[{connection}]:
+              new WebSocket(connection, client = false, protocol, maxMessage, Compressed.windowed(), deflate)
             try serve(socket)
             finally
               // Here, and not left to the scope, whose releases are not cut short: a server that is stopped does not
@@ -711,7 +702,8 @@ object WebSocket:
     if protocol.exists(p => !protocols.contains(p)) then
       throw new HttpException(s"A web socket of a protocol that was not asked for: `${protocol.get}`", 502)
     val deflate = answered(head, compress)
-    Resource.borrowing[{upgraded}](new WebSocket(connection, client = true, protocol, maxMessage, deflate))
+    Resource.borrowing[{upgraded}]:
+      new WebSocket(connection, client = true, protocol, maxMessage, Compressed.windowed(), deflate)
 
   /** SHA-1 of `bytes`, which the opening of a web socket is checked with. It is here because not every platform has the
     * JDK's, and is for nothing that has to be kept secret.

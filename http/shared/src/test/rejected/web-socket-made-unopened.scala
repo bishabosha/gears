@@ -7,5 +7,5 @@ import language.experimental.captureChecking
 import gears.async.*
 import gears.async.streams.net.Connection
 
-def test(connection: Connection^)(using Async^): WebSocket^{connection} =
-  new WebSocket(connection, client = true, None, 1024)
+def test(connection: Connection^, inflater: Compressed.Windowed^)(using Async^): WebSocket^{connection, inflater} =
+  new WebSocket(connection, client = true, None, 1024, inflater)

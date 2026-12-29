@@ -70,8 +70,8 @@ object ContentEncoding:
       extends Resource
       with ByteSource:
     private var ended = false
-    // Held for the length of a call of the reader's, and not while the source is waited for: so releasing this waits for
-    // no more than that.
+    // Held for the length of a call of the reader's, and not while the source is waited for: so releasing this waits
+    // for no more than that.
     private val reading = Semaphore(1)
     @volatile private var released = false
 

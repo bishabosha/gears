@@ -186,8 +186,12 @@ private[http] object Compressed:
 
   /** Reads deflate with no wrapping, a piece at a time, over one window for as long as it is used: a web socket's
     * messages. A piece that ends the stream (a final block) ends the window too: what follows begins anew.
+    *
+    * It holds memory of the platform's from when it is first read with, until it is `reset` or the scope has ended.
     */
-  final class Windowed:
+  def windowed()(using s: Scope^, a: Async^): Windowed^{s} = Resource.open(new Windowed)
+
+  final class Windowed private[Compressed] ()(using Opening^) extends Resource:
     private var coder: Zlib.Coder | Null = null
 
     def read(bytes: Array[Byte])(using Async^): Bytes =
@@ -204,13 +208,16 @@ private[http] object Compressed:
         else
           // A final block: what is left of the piece, and what comes after, is a stream of its own.
           val left = in.left
-          close()
+          reset()
           // One that had ended with the piece before may have known of it only now, having read none of this one.
           if left >= rest.length && fresh then fail("it ends where it begins")
           rest = java.util.Arrays.copyOfRange(rest, rest.length - left, rest.length)
       out
 
-    def close(): Unit =
+    /** Frees the window: what is read next begins anew. */
+    def reset(): Unit =
       val in = coder
       coder = null
       if in != null then in.close()
+
+    def release()(using Ending^, Async^): Unit = reset()
