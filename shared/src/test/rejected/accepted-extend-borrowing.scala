@@ -5,7 +5,8 @@ import language.experimental.separationChecking
 
 import gears.async.*
 import gears.async.default.given
-import gears.async.streams.{Opening, Scope, Resource}
+import gears.async.streams.{Scope, Resource}
+import gears.async.streams.Resource.Opening
 
 class Session(using Opening^) extends Resource:
   def read(): Int = 1

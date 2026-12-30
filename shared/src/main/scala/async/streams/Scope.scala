@@ -21,7 +21,7 @@ import caps.unsafe.{unsafeAssumePure, untrackedCaptures}
   * }}}
   * Under capture checking a resource is typed `A^{s}` for its scope `s`, and cannot escape it.
   */
-sealed abstract class Scope private[streams] () extends caps.SharedCapability:
+sealed abstract class Scope private[Scope] () extends caps.SharedCapability:
   self: Scope^ =>
 
   /** What the releases of this scope may use, besides what was opened in it: what whoever began the scope may use, and
@@ -47,7 +47,7 @@ sealed abstract class Scope private[streams] () extends caps.SharedCapability:
   /** Has `last` done when this is released, before what was added earlier. In a scope that has ended, as one may while
     * something is being opened in it, it is done at once, since nothing else will do it, and then this fails.
     */
-  private[streams] def add(last: Deferred)(using Async^): Unit =
+  private[Scope] def add(last: Deferred)(using Async^): Unit =
     val taken = synchronized:
       if !closed then releases = ::[Deferred](last, releases)
       !closed
@@ -58,32 +58,20 @@ sealed abstract class Scope private[streams] () extends caps.SharedCapability:
       throw ended
 
   /** Has `close` release what `make` opens. */
-  private[streams] def opened[A, X^](make: => Made[A, X])(close: Release[A, X])(using Async^): A^{this, X} =
+  private[Scope] def opened[A, X^](make: => Made[A, X])(close: Release[A, X])(using Async^): A^{this, X} =
     val made: A = unsafeAssumePure(make) // unchecked: owned by this scope, and still said to be made of `X`
     val closing: Release[A, X] = close
     add(closing(made))
     made
 
   /** A scope whose releases may use what this one's may, and this one. */
-  private[streams] def nested(): Scope.Of[{C, this}]^{C, this} =
+  private[Scope] def nested(): Scope.Of[{C, this}]^{C, this} =
     unsafeAssumePure(new Scope.Of[{C, this}]()) // unchecked: made of nothing, and released by this scope
-
-  /** As `opened`, of a resource, which `make` makes with the `Opening` it is given, and its own `release` releases. */
-  private[streams] def resource[A <: Resource, X^](make: (o: Opening^) ?=> Made[A, {o, X}])(using Async^): A^{this, X} =
-    opened[A, X] {
-      val opening = new Opening()
-      var made: AnyRef | Null = null
-      val it: A =
-        try unsafeAssumePure(make(using opening)) // unchecked: `opening` is over at once
-        finally made = opening.end()
-      if made ne it then throw IllegalStateException("Resource.open was given what it did not make")
-      it
-    }(it => it.release()(using new it.Ending()))
 
   /** Releases all of it, the last acquired first, each whatever the others did: the first failure is thrown once all
     * have been tried, with the others suppressed in it. Nothing more is taken.
     */
-  private[streams] def close()(using Async^): Unit =
+  private[Scope] def close()(using Async^): Unit =
     var left = synchronized {
       closed = true
       val all = releases
@@ -102,7 +90,7 @@ sealed abstract class Scope private[streams] () extends caps.SharedCapability:
   /** Does `body`, which opens things in this: if it fails they are released, and what that fails with is suppressed in
     * the failure.
     */
-  private[streams] inline def releasedIfFailing[A](inline body: A)(using Async^): A =
+  private[Scope] inline def releasedIfFailing[A](inline body: A)(using Async^): A =
     try body
     catch
       case e: Throwable if Scope.released(e) =>
@@ -120,13 +108,13 @@ object Scope:
   type Deferring[S1^, S2^] = (a: Async^) ?->{S1, S2} Unit
 
   /** A scope whose releases may use `X`. */
-  final class Of[X^] private[streams] () extends Scope:
+  final class Of[X^] private[Scope] () extends Scope:
     type C = X
 
   /** Whether a scope whose body was left with `e` is released: however it was left, as by an interrupt or a `return`
     * from within it, but where the machine itself has failed, and can be asked for nothing more.
     */
-  private[streams] def released(e: Throwable): Boolean = !e.isInstanceOf[VirtualMachineError]
+  private[Scope] def released(e: Throwable): Boolean = !e.isInstanceOf[VirtualMachineError]
 
   /** Runs `body` in a new scope, released when `body` completes or throws. What the scope's releases may use is what
     * `body` may: say it (`Scope.allowing[{io}]`) where a release uses something from outside the

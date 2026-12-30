@@ -2,8 +2,8 @@ package gears.async.http
 
 import gears.async.Async
 import gears.async.streams.Bytes
-import gears.async.streams.Opening
 import gears.async.streams.Resource
+import gears.async.streams.Resource.Opening
 import gears.async.streams.Scope
 
 import java.io.IOException

@@ -7,8 +7,8 @@ import gears.async.io.Io
 import gears.async.streams.BufferBytes
 import gears.async.streams.Buffers
 import gears.async.streams.Bytes
-import gears.async.streams.Opening
 import gears.async.streams.Resource
+import gears.async.streams.Resource.Opening
 import gears.async.streams.Scope
 import gears.async.streams.acquireWithin
 import gears.async.streams.net.Connection

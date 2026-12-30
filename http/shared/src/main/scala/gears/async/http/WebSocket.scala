@@ -5,7 +5,7 @@ import gears.async.Semaphore
 import gears.async.Uses
 import gears.async.streams.ByteSource
 import gears.async.streams.Bytes
-import gears.async.streams.Opening
+import gears.async.streams.Resource.Opening
 import gears.async.streams.Resource
 import gears.async.streams.Scope
 import gears.async.streams.Stream

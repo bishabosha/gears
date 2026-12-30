@@ -1,7 +1,7 @@
 package gears.async.tls
 
 import gears.async.Async
-import gears.async.streams.Opening
+import gears.async.streams.Resource.Opening
 
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets

@@ -4,6 +4,7 @@ import gears.async.Async
 import gears.async.Semaphore
 import gears.async.Uses
 import gears.async.io.ClosedChannelException
+import gears.async.streams.Resource.Opening
 
 import java.nio.ByteBuffer
 import java.util.ArrayDeque

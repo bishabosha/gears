@@ -2,8 +2,8 @@ import gears.async.Async
 import gears.async.AsyncOperations.sleep
 import gears.async.Future
 import gears.async.default.given
-import gears.async.streams.Opening
 import gears.async.streams.Resource
+import gears.async.streams.Resource.Opening
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.uninterruptible
