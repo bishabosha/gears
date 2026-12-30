@@ -163,7 +163,7 @@ private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held
           flush() // which is also what makes the engine room, where it took nothing
 
   def write(bytes: Bytes)(using Async^): Unit =
-    if bytes.nonEmpty then writeBuffer(ByteBuffer.wrap(bytes.toArray))
+    if bytes.nonEmpty then bytes.lend(writeBuffer(_))
 
   def abandon(): Unit = under.abandon()
 

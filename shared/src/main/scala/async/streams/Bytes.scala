@@ -107,6 +107,14 @@ sealed trait Bytes:
     */
   final def copyToBuffer(dest: ByteBuffer^): Unit = foreachPiece(_.putTo(dest))
 
+  /** Does `f` with the bytes in a buffer, between its position and its limit: over the array they are in, where they
+    * are in one, and else over one they are copied into together. `f` keeps nothing of the buffer, which under capture
+    * checking it cannot, and writes nothing in it, as nothing checks: these are gears' own calls.
+    */
+  private[async] final def lend[A](f: ByteBuffer^ => A): A = this match
+    case piece: Bytes.Piece => f(piece.buffer)
+    case _                  => f(ByteBuffer.wrap(toArray))
+
   /** The bytes in a new array, which is its caller's. */
   final def toArray: Array[Byte] =
     val out = new Array[Byte](size)
@@ -150,6 +158,7 @@ object Bytes:
     private[streams] def copyTo(dest: Array[Byte], destPos: Int): Unit =
       System.arraycopy(values, offset, dest, destPos, size)
     private[streams] def putTo(dest: ByteBuffer^): Unit = BufferBytes.put(values, offset, size, dest)
+    private[streams] def buffer: ByteBuffer = ByteBuffer.wrap(values, offset, size)
     private[streams] def text(charset: Charset): String = new String(values, offset, size, charset)
 
     /** Where `byte` first is in the stretch, from `from` on, which is not before it: -1 if it is not there. */

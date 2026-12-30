@@ -375,9 +375,7 @@ private final class NodeSecured(
         throw new IOException(Platform.describe(error.asInstanceOf[js.Dynamic]))
 
   def write(bytes: Bytes)(using Async): Unit =
-    if bytes.nonEmpty then
-      val values = bytes.toArray
-      send(BufferBytes.chunkOf(values, 0, values.length))
+    if bytes.nonEmpty then send(bytes.lend(BufferBytes.chunkOf(_)))
 
   override private[async] def writeBuffer(src: ByteBuffer)(using Async): Unit =
     if src.hasRemaining() then send(BufferBytes.chunkOf(src))

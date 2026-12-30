@@ -28,14 +28,14 @@ trait ByteSource:
     * nothing: where the source reads into a buffer of its own, as a connection does, that buffer is what `f` is lent.
     *
     * The buffer is `f`'s for as long as `f` runs, and no longer: the next read is into it. `f` takes what it wants of
-    * it, and what it leaves is passed over. Nothing holds `f` to that, which is why this is gears' own, for what is
-    * layered on a source within it, as TLS is.
+    * it, writes nothing in it, and what it leaves is passed over. Nothing holds `f` to that, which is why this is
+    * gears' own, for what is layered on a source within it, as TLS is.
     */
   private[async] def readBuffer(f: ByteBuffer^ => Unit)(using Async^): Boolean =
     val chunk = readOrNull()
     if chunk == null then false
     else
-      f(ByteBuffer.wrap(chunk.toArray))
+      chunk.lend(f)
       true
 
   /** `readOrNull`, with `None` for the end. */
