@@ -9,13 +9,16 @@ import scala.concurrent.duration.*
 
 class PoolBehavior extends munit.FunSuite {
 
+  /** What was opened and closed, as told from any thread: a pool closes what it has all at once. */
   private class Log:
-    var entries = Vector.empty[String]
+    @volatile var entries = Vector.empty[String]
     private var opened = 0
+    def add(entry: String): Unit = synchronized { entries :+= entry }
     def open(key: String)(using Scope, Async): String =
-      opened += 1
-      val name = s"$key${opened}"
-      Scope.bracket { entries :+= s"open $name"; name }(_ => entries :+= s"close $name")
+      val name = synchronized:
+        opened += 1
+        s"$key${opened}"
+      Scope.bracket { add(s"open $name"); name }(_ => add(s"close $name"))
 
   /** Room for any number, of what is named `s`, and for one of anything else. */
   private val many: String => Int = name => if name.startsWith("s") then Int.MaxValue else 1
@@ -86,7 +89,7 @@ class PoolBehavior extends munit.FunSuite {
         val kept = use(pool, "b")
         val fresh = use(pool, "b", fresh = true)
         assertEquals((kept, fresh), (("b2", true), ("b4", false)))
-        log.entries :+= "the pool's scope ends"
+        log.add("the pool's scope ends")
       // What waited is closed with the pool.
       val after = log.entries.dropWhile(_ != "the pool's scope ends").tail.toSet
       assertEquals(after, Set("close b2", "close b4"))
@@ -252,8 +255,10 @@ class PoolBehavior extends munit.FunSuite {
           val pool = Pool[String, String](idle = 1.minute, kept = 2)(log.open)
           pool.lease("a")(using outer).keep()
           pool.lease("b")(using outer)
-        log.entries :+= "the pool's scope has ended"
-      assertEquals(log.entries, Vector("open a1", "open b2", "close b2", "close a1", "the pool's scope has ended"))
+        log.add("the pool's scope has ended")
+      val (before, after) = log.entries.span(_ != "the pool's scope has ended")
+      assertEquals(before.toSet, Set("open a1", "open b2", "close b2", "close a1"))
+      assertEquals(after.size, 1)
   }
 
   test("what is being opened as the pool's scope ends is waited for, and closed by then") {
@@ -275,7 +280,7 @@ class PoolBehavior extends munit.FunSuite {
           asked.asFuture.await
           apart { summon[AsyncOperations].sleep(100); gate.complete(scala.util.Success(())) }
           asking
-        log.entries :+= "the pool's scope has ended"
+        log.add("the pool's scope has ended")
         val refused = asking.awaitResult.isFailure
         assert(refused)
       assertEquals(log.entries, Vector("open a1", "close a1", "the pool's scope has ended"))
@@ -293,12 +298,40 @@ class PoolBehavior extends munit.FunSuite {
             Scope.bracket(key) { _ =>
               closing.complete(scala.util.Success(()))
               summon[AsyncOperations].sleep(100)
-              log.entries :+= s"close $key"
+              log.add(s"close $key")
             }
           }
           apart(use(pool, "a", keep = false))
           closing.asFuture.await
-        log.entries :+= "the pool's scope has ended"
+        log.add("the pool's scope has ended")
       assertEquals(log.entries, Vector("close a", "the pool's scope has ended"))
+  }
+
+  test("one that never opens is given up as the pool's scope ends, or as whoever asks for it is cancelled") {
+    Async.fromSync:
+      val log = Log()
+      Async.group:
+        // Of the group, which outlasts the pool's scope.
+        def apart[A](body: Async ?=> A): Future[A] = Future(body)
+        val left = Scope:
+          val asked = List.fill(2)(Future.Promise[Unit]())
+          val pool = Pool[String, String](idle = 1.minute, kept = 2) { key =>
+            val made = log.open(key)
+            asked(key.toInt).complete(scala.util.Success(()))
+            Future.Promise[Unit]().asFuture.await
+            made
+          }
+          val cancelled = apart(use(pool, "0"))
+          asked(0).asFuture.await
+          cancelled.cancel()
+          val gone = cancelled.awaitResult.isFailure
+          assert(gone)
+          assertEquals(log.entries, Vector("open 01", "close 01"))
+          val left = apart(use(pool, "1"))
+          asked(1).asFuture.await
+          left
+        assertEquals(log.entries.drop(2), Vector("open 12", "close 12"))
+        val refused = left.awaitResult
+        assert(refused.failed.toOption.exists(_.isInstanceOf[IllegalStateException]), refused.toString)
   }
 }

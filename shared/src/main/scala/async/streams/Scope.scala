@@ -2,10 +2,8 @@ package gears.async.streams
 
 import gears.async.Async
 import gears.async.CompletionGroup
-import gears.async.Future
 import gears.async.uninterruptible
 
-import scala.util.Success
 import scala.util.control.NonFatal
 
 import language.experimental.captureChecking
@@ -43,24 +41,19 @@ sealed abstract class Scope private[streams] () extends caps.SharedCapability:
   type Deferred = Scope.Deferring[C, {this}]
 
   // What is to be done when this ends, the last added first. Under its own lock.
-  @untrackedCaptures private var releases: List[Scope.Last[{C, this}]^{C, this}] = Nil
+  @untrackedCaptures private var releases: List[Deferred] = Nil
   @untrackedCaptures private var closed = false
-  @untrackedCaptures private var over = false // closed, and all of it done
-  // What whoever else closes this waits for while it is being closed: there only if someone does.
-  @untrackedCaptures private var ending: Future.Promise[Unit] | Null = null
 
   /** Has `last` done when this is released, before what was added earlier. In a scope that has ended, as one may while
     * something is being opened in it, it is done at once, since nothing else will do it, and then this fails.
     */
-  private[streams] def add(last: Deferred)(using Async^): Unit = register(Scope.Last[{C, this}](null, last))
-
-  private def register(last: Scope.Last[{C, this}]^{C, this})(using Async^): Unit =
+  private[streams] def add(last: Deferred)(using Async^): Unit =
     val taken = synchronized:
-      if !closed then releases = last :: releases
+      if !closed then releases = ::[Deferred](last, releases)
       !closed
     if !taken then
       val ended = IllegalStateException("Opened in a scope that has ended")
-      try uninterruptible(last.doing)
+      try uninterruptible(last)
       catch case NonFatal(e) => ended.addSuppressed(e)
       throw ended
 
@@ -74,17 +67,6 @@ sealed abstract class Scope private[streams] () extends caps.SharedCapability:
   /** A scope whose releases may use what this one's may, and this one. */
   private[streams] def nested(): Scope.Of[{C, this}]^{C, this} =
     unsafeAssumePure(new Scope.Of[{C, this}]()) // unchecked: made of nothing, and released by this scope
-
-  /** Begins a scope within this one, which is released with it, unless `end` releases it before. */
-  private[streams] def begin()(using Async^): Scope^{this} =
-    val inner: Scope^{} = unsafeAssumePure(nested()) // unchecked: owned by this scope
-    register(Scope.Last[{C, this}](inner, inner.close()))
-    inner
-
-  /** Releases `inner`, which `begin` began: this one holds it no more. */
-  private[streams] def end(inner: Scope^)(using Async^): Unit =
-    try inner.close()
-    finally synchronized { releases = releases.filterNot(_.scope eq inner) }
 
   /** As `opened`, of a resource, which `make` makes with the `Opening` it is given, and its own `release` releases. */
   private[streams] def resource[A <: Resource, X^](make: (o: Opening^) ?=> Made[A, {o, X}])(using Async^): A^{this, X} =
@@ -102,34 +84,19 @@ sealed abstract class Scope private[streams] () extends caps.SharedCapability:
     * have been tried, with the others suppressed in it. Nothing more is taken.
     */
   private[streams] def close()(using Async^): Unit =
-    val (left, elsewhere) = synchronized {
-      if over then (Nil, null)
-      else if closed then
-        if ending == null then ending = Future.Promise[Unit]()
-        (Nil, ending)
-      else
-        closed = true
-        val all = releases
-        releases = Nil
-        (all, null)
+    var left = synchronized {
+      closed = true
+      val all = releases
+      releases = Nil
+      all
     }
-    if elsewhere != null then elsewhere.asFuture.await
-    else release(left)
-
-  private def release(all: List[Scope.Last[{C, this}]^{C, this}])(using Async^): Unit =
-    var left = all
     var failure: Throwable | Null = null
     while left.nonEmpty do
       // A release is not cut short: if whoever releases has been cancelled, as a server being stopped is, what the
       // release does that waits, a graceful close, is still done.
-      try uninterruptible(left.head.doing)
+      try uninterruptible(left.head)
       catch case e: Throwable => if failure == null then failure = e else failure.addSuppressed(e)
       left = left.tail
-    val waiting = synchronized {
-      over = true
-      ending
-    }
-    if waiting != null then waiting.complete(Success(()))
     if failure != null then throw failure
 
   /** Does `body`, which opens things in this: if it fails they are released, and what that fails with is suppressed in
@@ -155,10 +122,6 @@ object Scope:
   /** A scope whose releases may use `X`. */
   final class Of[X^] private[streams] () extends Scope:
     type C = X
-
-  /** What a scope does as it ends: `scope`'s release, if that is a scope within it. */
-  private final class Last[X^](val scope: Scope^{} | Null, last: (a: Async^) ?->{X} Unit):
-    def doing(using a: Async^): Unit = last(using a)
 
   /** Whether a scope whose body was left with `e` is released: however it was left, as by an interrupt or a `return`
     * from within it, but where the machine itself has failed, and can be asked for nothing more.
