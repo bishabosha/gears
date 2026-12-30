@@ -1085,7 +1085,7 @@ private[http] final class Http2(
 
   // ---- A client's
 
-  private var begun = false
+  @volatile private var begun = false
 
   /** Whether a request may be begun on it: it has not ended, nor has its peer said it is leaving. */
   /** How many requests the server takes at once over this connection. */
@@ -1126,14 +1126,15 @@ private[http] final class Http2(
         catch case NonFatal(_) => ()
         throw e
 
-  // Says what this end's settings are, before the first thing it asks.
+  // Says what this end's settings are, before the first thing it asks: whoever else asks meanwhile waits until that is
+  // written. One that is cancelled before it has written them leaves it to the next.
   private def begin()(using Async^): Unit =
-    val first = synchronized {
-      val first = !begun
-      begun = true
-      first
-    }
-    if first then start()
+    if !begun then
+      opening.withPermit:
+        // Of a connection that has failed there is nothing to begin: what is asked of it is refused.
+        if !begun && synchronized(failure == null) then
+          start()
+          begun = true
 
   /** Whether the server lets a stream be asked for as another protocol's, which it says with its settings: they are
     * waited for, as long as the head of a response is (`within`), and it fails with a `TimeoutException` where they
