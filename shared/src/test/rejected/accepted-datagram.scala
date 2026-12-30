@@ -1,6 +1,7 @@
 //> using scala 3.10.1
 // The control: datagram sockets, a FIFO, used as they may be. This one compiles.
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 import gears.async.*
 import gears.async.io.*

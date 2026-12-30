@@ -8,6 +8,7 @@ import gears.async.streams.Text
 import java.nio.charset.StandardCharsets.UTF_8
 
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 /** One of the events a server sends over a response that stays open (`text/event-stream`): its data, which may be of
   * several lines, the kind of event it is, where the server names one, and the id the server gives it, which a client

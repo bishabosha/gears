@@ -1,6 +1,7 @@
 //> using scala 3.10.1
 // What is made in a scope is used until the scope ends: by several, by what is made of it, and in an inner scope.
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 import gears.async.*
 import gears.async.default.given

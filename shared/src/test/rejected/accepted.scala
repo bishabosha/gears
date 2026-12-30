@@ -1,6 +1,7 @@
 //> using scala 3.10.1
 // The control: the same setting, used as it may be. This one compiles.
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 import gears.async.*
 import gears.async.default.given

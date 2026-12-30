@@ -3,6 +3,7 @@
 package gears.async.streams
 
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 import gears.async.*
 

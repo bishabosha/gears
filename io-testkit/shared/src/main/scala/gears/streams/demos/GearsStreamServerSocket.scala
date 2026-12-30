@@ -19,6 +19,7 @@ import java.io.EOFException
 import java.io.IOException
 
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 /** `GearsServerSocket`'s echo server with each connection a stream too: its bytes in, through the framing, to its bytes
   * out. Nothing here reads, writes, spawns or closes: the connections are joined, and each is closed when its stream

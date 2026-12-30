@@ -22,6 +22,7 @@ import scala.concurrent.TimeoutException
 import scala.concurrent.duration.*
 
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 /** A connected stream socket: what the peer sends is read from it (`ByteSource`), until the peer's end, and what is
   * written to it goes to the peer (`ByteSink`), until its output is ended.

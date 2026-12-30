@@ -10,6 +10,7 @@ import gears.async.streams.Scope
 import gears.async.streams.StreamApp
 
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 /** Servers and clients of Unix domain stream sockets: stream sockets at paths. They are `tcp`'s in every way but the
   * address: the same servers, clients and connections. And Unix domain datagram sockets, which are `udp`'s likewise.

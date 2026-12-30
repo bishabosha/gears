@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.*
 
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 /** Happy Eyeballs (RFC 8305): a host has several addresses, of both families, and some may not answer, so they are
   * tried one after another without waiting for each to fail. An attempt is begun when the one before it has failed, or

@@ -11,6 +11,7 @@ import gears.async.streams.StreamApp
 import gears.async.streams.handle
 
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 /** A regular file, read and written at offsets: nothing it does depends on a position kept between calls, so several
   * may read and write it at once, each somewhere else, as many as it has buffers for.

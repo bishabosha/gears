@@ -2,6 +2,7 @@ package gears.async
 
 import java.util.concurrent.atomic.AtomicInteger
 import scala.language.experimental.captureChecking
+import scala.language.experimental.separationChecking
 import scala.util.Success
 
 /** Counts who is using something, so that it is let go of when nobody is, and not before. Once this is ended no use

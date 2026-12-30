@@ -1,6 +1,7 @@
 //> using scala 3.10.1
 // Several resources opened as one, over something borrowed, with and without the type written.
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 import gears.async.*
 import gears.async.default.given

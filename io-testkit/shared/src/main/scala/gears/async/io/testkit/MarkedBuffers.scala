@@ -22,12 +22,14 @@ final class MarkedBuffers(allocate: Int => ByteBuffer) extends StreamApp.IoSuppo
 
   def buffers()(using Scope, Async): Int => ByteBuffer =
     val made = new ConcurrentLinkedQueue[ByteBuffer]
-    Scope.bracket(())(_ => made.forEach { buffer =>
-      val all = buffer.duplicate()
-      all.clear()
-      while all.hasRemaining() do all.put(Mark)
-      freed.add(buffer): Unit
-    })
+    Scope.bracket(())(_ =>
+      made.forEach { buffer =>
+        val all = buffer.duplicate()
+        all.clear()
+        while all.hasRemaining() do all.put(Mark)
+        freed.add(buffer): Unit
+      }
+    )
     size =>
       val buffer = allocate(size)
       made.add(buffer)

@@ -12,6 +12,7 @@ import gears.async.streams.StreamApp
 import gears.async.streams.handle
 
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 /** The ends of FIFOs: named pipes, which there are already, at paths. */
 object fifo:

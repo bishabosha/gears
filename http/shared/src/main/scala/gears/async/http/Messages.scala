@@ -149,7 +149,7 @@ final class Incoming(
   def body: ReceivedBody^{this} = ReceivedBody(source, source)
 
   /** The scope the request is answered in, which ends when it has been. */
-  def scope: Scope^{this} = within
+  def scope: Scope^{this.only[caps.SharedCapability]} = within
 
   def method: String = head.method
   def scheme: String = head.scheme

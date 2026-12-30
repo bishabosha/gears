@@ -20,6 +20,7 @@ import gears.io.demos.GearsKeyValue.Store
 import java.io.IOException
 
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 /** `GearsKeyValue`'s pipelined key-value service, with each session two streams: one reads commands and executes them,
   * and the other writes their replies, each read's in one write. As in that demo they are joined by a bounded channel

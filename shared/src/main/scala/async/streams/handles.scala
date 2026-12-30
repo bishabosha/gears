@@ -6,6 +6,7 @@ import gears.async.io.Io
 import gears.async.io.Slot
 
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 /** What the op `open` makes puts in the slot it is given. */
 private[streams] def made[H <: AnyRef](using io: Io[Handles])(open: Slot[H] => io.Op)(using Async^): H =

@@ -30,7 +30,8 @@ import scala.util.boundary
   * @see
   *   [[Async$.group Async.group]] and [[Future$.apply Future.apply]] for [[Async]]-subscoping operations.
   */
-trait Async private[async] (using val support: AsyncSupport, val scheduler: support.Scheduler):
+trait Async private[async] (using val support: AsyncSupport, val scheduler: support.Scheduler)
+    extends caps.SharedCapability:
   /** Waits for completion of source `src` and returns the result. Suspends the computation.
     *
     * @see

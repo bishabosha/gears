@@ -8,6 +8,7 @@ import gears.async.io.Io
 
 import scala.concurrent.duration.FiniteDuration
 import scala.language.experimental.captureChecking
+import scala.language.experimental.separationChecking
 
 extension (semaphore: Semaphore)
   /** As `acquire`, if there is a grant within `limit`: else `null`. */

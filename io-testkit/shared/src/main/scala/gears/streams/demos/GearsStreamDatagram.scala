@@ -21,6 +21,7 @@ import java.util.concurrent.TimeoutException
 import scala.concurrent.duration.*
 
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 /** `GearsDatagram` with the streams: a bound socket's packets are a stream, each with its sender, and sending is a
   * pipe, so that an echo server is the one put through the other.

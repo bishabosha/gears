@@ -9,6 +9,7 @@ import gears.async.streams.StreamApp
 import scala.concurrent.duration.*
 
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 /** `GearsTimer` with the streams: time as streams. */
 object GearsStreamTimer {

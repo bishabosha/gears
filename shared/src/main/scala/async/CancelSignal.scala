@@ -4,6 +4,7 @@ import java.util.concurrent.CancellationException
 import scala.util.Success
 
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 /** Cancels chosen pieces of work, wherever they run, while what is around them goes on.
   *

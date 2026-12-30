@@ -6,6 +6,7 @@ import java.nio.ByteBuffer
 import java.nio.charset.Charset
 
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 object StreamApp:
 

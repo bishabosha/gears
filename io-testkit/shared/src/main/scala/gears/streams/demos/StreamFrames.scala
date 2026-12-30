@@ -8,6 +8,7 @@ import java.io.EOFException
 import java.nio.charset.StandardCharsets
 
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 /** The demos' framing (`DemoIO.StreamProtocol`: a four-byte length, then that many bytes of UTF-8) as stages of a
   * stream, for a connection's `reads` and `writes`. Decoding keeps what has arrived until it is a whole frame; encoding

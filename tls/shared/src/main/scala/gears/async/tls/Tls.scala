@@ -68,7 +68,7 @@ trait TlsClient:
     * }}}
     */
   def secure(connection: Connection^, serverName: String)(using
-      s: Scope^,
+      s: Scope^{connection, caps.any},
       a: Async^
   ): SecureConnection^{s, connection, this}
 
@@ -115,7 +115,9 @@ trait TlsServer:
     * others', in a stage that runs its streams in parallel, so that a client that is slow about its own keeps no other
     * waiting.
     */
-  def secure(connection: Connection^)(using s: Scope^, a: Async^): SecureConnection^{s, connection, this}
+  def secure(
+      connection: Connection^
+  )(using s: Scope^{connection, caps.any}, a: Async^): SecureConnection^{s, connection, this}
 
 /** TLS over the streams' connections. What a client or a server is set up with is a `TlsContext`, made of PEM text the
   * same way on every platform.
@@ -143,7 +145,7 @@ object Tls:
       private val context: Context^{made} = made
       private val pool: (Buffers | Null)^{opened} = opened
       def secure(connection: Connection^, serverName: String)(using
-          s: Scope^,
+          s: Scope^{connection, caps.any},
           a: Async^
       ): SecureConnection^{s, connection, this} =
         require(serverName.nonEmpty, "A server has a name, or an address")
@@ -165,7 +167,10 @@ object Tls:
     new TlsServer:
       private val context: Context^{made} = made
       private val pool: (Buffers | Null)^{opened} = opened
-      def secure(connection: Connection^)(using s: Scope^, a: Async^): SecureConnection^{s, connection, this} =
+      def secure(connection: Connection^)(using
+          s: Scope^{connection, caps.any},
+          a: Async^
+      ): SecureConnection^{s, connection, this} =
         this.context.secure(connection, null, this.pool)
 
   /** The buffers of `connections` connections, as many each and as large as the platform's library wants: none where it

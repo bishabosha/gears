@@ -20,6 +20,7 @@ import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.*
 
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 /** What an application makes its connections with (`tcp.client`, `unix.client`), to addresses of the kind it is a
   * client of: they share its buffers, as a server's connections share the server's.
@@ -142,10 +143,10 @@ object StreamClient:
               catch case closing: Throwable => if closing ne e then e.addSuppressed(closing)
             throw e
         won.get().getOrElse {
-          val all = failures.toArray(new Array[IOException](0))
+          val all = java.util.ArrayList(failures)
           if all.isEmpty then throw new IOException(s"None of ${addresses.mkString(", ")} connected")
-          val last = all.last
-          all.init.foreach(last.addSuppressed)
+          val last = all.remove(all.size - 1)
+          all.forEach(last.addSuppressed(_))
           throw last
         }
 

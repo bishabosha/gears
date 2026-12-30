@@ -13,6 +13,7 @@ import gears.async.streams.Scope
 import gears.async.streams.StreamApp
 
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 /** Servers and clients of TCP: stream sockets at IP addresses. */
 object tcp:

@@ -8,7 +8,8 @@ import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NonFatal
 
 import language.experimental.captureChecking
-import caps.unsafe.unsafeAssumePure
+import language.experimental.separationChecking
+import caps.unsafe.{unsafeAssumePure, untrackedCaptures}
 
 /** A keyed pool of reusable resources, such as a client's connections per server.
   * {{{
@@ -41,21 +42,22 @@ final class Pool[K, R] private (
   import Pool.*
 
   /** A resource, and the scope it is open in. Guarded by the pool's lock. */
-  private final class Entry(val value: R, val scope: Scope):
-    var users = 1 // current leases
-    var since = 0L // nanoTime when it became idle
-    var broken = false // returned without `keep`: not leased again, released by its last user
+  private final class Entry(val value: R, val scope: Scope^{}):
+    @untrackedCaptures var users = 1 // current leases
+    @untrackedCaptures var since = 0L // nanoTime when it became idle
+    @untrackedCaptures var broken = false // returned without `keep`: not leased again, released by its last user
 
   /** Per-key state, there while the key has leases or entries. Guarded by the pool's lock. */
   private final class Slot(val key: K):
-    var leases = 0 // current, and being made
-    @volatile var single = false // the last resource opened had capacity 1: do not wait on opens
-    var entries = List.empty[Entry] // that may be leased, most recently returned first: idle, or of capacity > 1
+    @untrackedCaptures var leases = 0 // current, and being made
+    @untrackedCaptures @volatile var single = false // the last resource opened had capacity 1: do not wait on opens
+    // Those that may be leased, the most recently returned first: idle, or of capacity > 1.
+    @untrackedCaptures var entries = List.empty[Entry]
     val opening = Semaphore(1) // to open one that others wait on
 
   // Guarded by the pool's lock.
   private val slots = HashMap[K, Slot]()
-  private var closed = false
+  @untrackedCaptures private var closed = false
 
   private def enter(key: K): Slot = synchronized {
     if closed then throw new IllegalStateException("The pool is closed")
@@ -92,7 +94,7 @@ final class Pool[K, R] private (
 
   /** Leases a new entry, opened in a scope of its own. */
   private def make(slot: Slot)(using Async^): Entry =
-    val scope = Scope.alone()
+    val scope: Scope^{} = unsafeAssumePure(Scope.alone()) // unchecked: the entry's, which closes it
     val entry = new Entry(scope.releasedIfFailing(open(slot.key)(using scope)), scope)
     synchronized {
       slot.single = capacity(entry.value) <= 1
@@ -171,7 +173,7 @@ object Pool:
     *   its server: a failure on it may be worth retrying on a `fresh` lease
     */
   final class Lease[+R] private[Pool] (resource: R, val reused: Boolean):
-    @volatile private[Pool] var kept = false
+    @untrackedCaptures @volatile private[Pool] var kept = false
 
     def value: R^{this} = resource
 

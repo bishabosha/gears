@@ -7,7 +7,8 @@ import gears.async.uninterruptible
 import scala.util.control.NonFatal
 
 import language.experimental.captureChecking
-import caps.unsafe.unsafeAssumePure
+import language.experimental.separationChecking
+import caps.unsafe.{unsafeAssumePure, untrackedCaptures}
 
 /** A resource scope. Resources acquired in it are released when it ends, in reverse acquisition order. All releases
   * run, regardless of failure of another or cancellation of the caller.
@@ -20,7 +21,7 @@ import caps.unsafe.unsafeAssumePure
   * }}}
   * Under capture checking a resource is typed `A^{s}` for its scope `s`, and cannot escape it.
   */
-sealed abstract class Scope private[streams] ():
+sealed abstract class Scope private[streams] () extends caps.SharedCapability:
   self: Scope^ =>
 
   /** What the releases of this scope may use, besides what was opened in it: what whoever began the scope may use, and
@@ -37,8 +38,8 @@ sealed abstract class Scope private[streams] ():
   type Release[A, X^] = Scope.Releasing[A^{this, X}, C, {this}]
 
   // The releases of what was opened, the last added first. Under its own lock.
-  private var releases: List[() ->{C, this} (a: Async^) ?->{C, this} Unit] = Nil
-  private var closed = false
+  @untrackedCaptures private var releases: List[() ->{C, this} (a: Async^) ?->{C, this} Unit] = Nil
+  @untrackedCaptures private var closed = false
 
   /** Has `close` release what `make` opens when this is released, before what was opened earlier. All that is released
     * by a scope is registered here. In a scope that has ended, as one may while `make` is under way, it is released at
@@ -60,7 +61,8 @@ sealed abstract class Scope private[streams] ():
     made
 
   /** A scope whose releases may use what this one's may, and this one. */
-  private[streams] def nested(): Scope.Of[{C, this}]^{C, this} = new Scope.Of[{C, this}]()
+  private[streams] def nested(): Scope.Of[{C, this}]^{C, this} =
+    unsafeAssumePure(new Scope.Of[{C, this}]()) // unchecked: made of nothing, and released by this scope
 
   /** As `opened`, of a resource, which `make` makes with the `Opening` it is given, and its own `release` releases. */
   private[streams] def resource[A <: Resource, X^](make: (o: Opening^) ?=> Made[A, {o, X}])(using Async^): A^{this, X} =
@@ -129,7 +131,7 @@ object Scope:
     * scope.
     */
   def apply[X^](using a: Async^)[R](body: Of[X]^ ?->{X} R): R =
-    val scope: Of[X]^{X} = new Of[X]()
+    val scope = new Of[X]()
     val result = scope.releasedIfFailing(body(using scope))
     scope.close()
     result
@@ -172,7 +174,9 @@ object Scope:
     * }}}
     * What is only to be done as the scope ends is the release of nothing: `Scope.bracket(())(_ => println("over"))`.
     */
-  def bracket[X^](using s: Scope^)[A](make: => s.Made[A, X])(close: s.Release[A, X])(using a: Async^): A^{s, X} =
+  def bracket[X^](using s: Scope^)[A](make: ->{s, X, caps.any} s.Made[A, X])(close: s.Release[A, X])(using
+      a: Async^
+  ): A^{s, X} =
     s.opened[A, X](make)(close)
 
   /** What futures are spawned with that go on until `s` ends, whatever group they are spawned in: they are cancelled

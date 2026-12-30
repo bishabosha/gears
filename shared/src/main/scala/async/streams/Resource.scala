@@ -3,14 +3,15 @@ package gears.async.streams
 import gears.async.Async
 
 import language.experimental.captureChecking
-import caps.unsafe.unsafeAssumePure
+import language.experimental.separationChecking
+import caps.unsafe.{unsafeAssumePure, untrackedCaptures}
 
-/** What a [[Resource]] is made with: had only within `Resource.open`, which has what is made with it released, and good for
-  * one. Under capture checking it does not leave there, and neither does what is made with it but as the result.
+/** What a [[Resource]] is made with: had only within `Resource.open`, which has what is made with it released, and good
+  * for one. Under capture checking it does not leave there, and neither does what is made with it but as the result.
   */
 final class Opening private[streams] () extends caps.ExclusiveCapability:
   // What was made with it, and then `Over`, once it makes nothing more.
-  private var made: AnyRef | Null = null
+  @untrackedCaptures private var made: AnyRef | Null = null
 
   private[streams] def makes(resource: AnyRef^): Unit = synchronized {
     if made eq Opening.Over then throw IllegalStateException("Made outside of Resource.open, or by one that is over")
@@ -73,5 +74,7 @@ object Resource:
     * Resource.open[{connection}](new Framed(connection))
     * }}}
     */
-  def open[X^](using s: Scope^)[A <: Resource](make: (o: Opening^) ?=> s.Made[A, {o, X}])(using a: Async^): A^{s, X} =
+  def open[X^](using s: Scope^)[A <: Resource](make: (o: Opening^) ?->{s, X, caps.any} s.Made[A, {o, X}])(using
+      a: Async^
+  ): A^{s, X} =
     s.resource[A, X](make)

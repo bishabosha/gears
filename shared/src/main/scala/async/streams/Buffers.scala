@@ -7,10 +7,12 @@ import gears.async.io.ClosedChannelException
 
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
+import java.util.ArrayList
 import java.util.HashSet
 import scala.language.experimental.captureChecking
+import scala.language.experimental.separationChecking
 
-import caps.unsafe.unsafeAssumePure
+import caps.unsafe.{unsafeAssumePure, untrackedCaptures}
 
 /** A pool of buffers to read into and write from, lent in sets: at most `sets` of them, of `perSet` buffers of
   * `bufferSize` bytes, made by `allocate` when first wanted and then used again and again, so that whoever borrows one
@@ -41,7 +43,7 @@ private[async] final class Buffers private (val bufferSize: Int, val sets: Int, 
   // Under this one's lock, as is `allocate`, which so is not called once this is closed.
   private val free = ArrayDeque[IndexedSeq[ByteBuffer]]()
   private val out = HashSet[Held]()
-  private var closed = false
+  @untrackedCaptures private var closed = false
 
   // A set, its buffers cleared, until it is ended.
   private def take()(using Async^): Held =
@@ -83,9 +85,9 @@ private[async] final class Buffers private (val bufferSize: Int, val sets: Int, 
   def release()(using Ending^, Async^): Unit =
     val all = synchronized:
       closed = true
-      out.toArray(new Array[Held](0))
-    all.foreach(_.uses.end())
-    all.foreach(_.uses.close())
+      ArrayList(out)
+    all.forEach(_.uses.end())
+    all.forEach(_.uses.close())
 
 private[async] object Buffers:
 

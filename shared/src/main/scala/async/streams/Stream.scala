@@ -30,6 +30,8 @@ import scala.util.Try
 import scala.util.control.NonFatal
 
 import language.experimental.captureChecking
+import language.experimental.separationChecking
+import caps.unsafe.untrackedCaptures
 
 /** Where a stream's stage puts its elements: applying it to an element (`sink(x)`) emits the element. An emit is
   * performed on its caller's `Async`: it suspends the caller until the element is taken (backpressure), and fails if
@@ -72,7 +74,7 @@ sealed trait Stream[+A]:
     * cancelled, and the failure is thrown to the stream's runner. No result of a later element than the one that failed
     * is emitted.
     */
-  def parEvalMap(parallelism: Int)[B](f: A => Async^ ?=> B): Stream[B]^{this, f} =
+  def parEvalMap(parallelism: Int)[B](f: A ->{this, caps.any} Async^ ?=> B): Stream[B]^{this, f} =
     Stream
       .withEmitter[Stream.Ordered[A]] { emit =>
         // Each element with the turn of the one before it, and its own to hand on: given out here, where the elements
@@ -98,19 +100,20 @@ sealed trait Stream[+A]:
   /** `parEvalMap`, with the results in the order in which they complete: one that is ready is emitted, whatever is
     * still under way. Upstream waits while `parallelism` elements are under way. Fails as `parEvalMap` does.
     */
-  def parEvalMapUnordered(parallelism: Int)[B](f: A => Async^ ?=> B): Stream[B]^{this, f} =
+  def parEvalMapUnordered(parallelism: Int)[B](f: A ->{this, caps.any} Async^ ?=> B): Stream[B]^{this, f} =
     parRun(parallelism)((x, emit, async) => emit(f(x)(using async))(using async))
 
   /** Performs `f` on up to `parallelism` elements at once, each in its own future, and emits nothing: `sink`, in
     * parallel. Upstream waits while `parallelism` elements are under way. Fails as `parEvalMap` does.
     */
-  def parEvalSink(parallelism: Int)(f: A => Async^ ?=> Unit): Stream[Nothing]^{this, f} =
+  def parEvalSink(parallelism: Int)(f: A ->{this, caps.any} Async^ ?=> Unit): Stream[Nothing]^{this, f} =
     parRun[Nothing](parallelism)((x, _, async) => f(x)(using async))
 
   /** Works on up to `parallelism` elements at once, each in its own future, with `out` to emit to: what the futures
     * emit goes downstream one element at a time.
     */
-  private[streams] def parRun[B](parallelism: Int)(work: (A, Sink[B]^, Async^) => Unit): Stream[B]^{this, work} =
+  private[streams] def parRun[B](parallelism: Int)(work: (A, Sink[B]^, Async^) ->{this,
+    caps.any} Unit): Stream[B]^{this, work} =
     new Stream[B] {
       protected def run(downstream: Sink[B]^)(using Async^): Unit = Async.group { spawn ?=>
         val permits = Semaphore(parallelism)
@@ -182,7 +185,7 @@ sealed trait Stream[+A]:
     * compute, or may suspend, to read, write or wait, and is performed one element at a time, upstream waiting while it
     * is. `parEvalMap` is this for several elements at once.
     */
-  def map[B](f: A => Async^ ?=> B): Stream[B]^{this, f} = new Stream[B] {
+  def map[B](f: A ->{this, caps.any} Async^ ?=> B): Stream[B]^{this, f} = new Stream[B] {
     protected def run(downstream: Sink[B]^)(using Async^): Unit =
       Stream.this.run(new Sink[A] {
         def apply(x: A)(using Async^): Unit = downstream(f(x))
@@ -190,7 +193,7 @@ sealed trait Stream[+A]:
   }
 
   /** The elements `p` holds of. */
-  def filter(p: A => Async^ ?=> Boolean): Stream[A]^{this, p} = new Stream[A] {
+  def filter(p: A ->{this, caps.any} Async^ ?=> Boolean): Stream[A]^{this, p} = new Stream[A] {
     protected def run(downstream: Sink[A]^)(using Async^): Unit =
       Stream.this.run(new Sink[A] {
         def apply(x: A)(using Async^): Unit = if p(x) then downstream(x)
@@ -198,12 +201,12 @@ sealed trait Stream[+A]:
   }
 
   /** `filter`, for a `for` over a stream with an `if`. */
-  def withFilter(p: A => Async^ ?=> Boolean): Stream[A]^{this, p} = filter(x => p(x))
+  def withFilter(p: A ->{this, caps.any} Async^ ?=> Boolean): Stream[A]^{this, p} = filter(x => p(x))
 
   /** Runs the stream `f` makes of each element into downstream, one at a time, on upstream's `Async`: the inner stream
     * is run to its end, and what it acquired released, before upstream's emit returns, and its failure is upstream's.
     */
-  def flatMap[B](f: A => Async^ ?=> Stream[B]^): Stream[B]^{this, f} = new Stream[B] {
+  def flatMap[B](f: A ->{this, caps.any} Async^ ?=> Stream[B]^): Stream[B]^{this, f} = new Stream[B] {
     protected def run(downstream: Sink[B]^)(using Async^): Unit =
       Stream.this.run(new Sink[A] {
         def apply(x: A)(using Async^): Unit = f(x).run(downstream)
@@ -214,7 +217,7 @@ sealed trait Stream[+A]:
     * if downstream wanted no more. With a stream that emits nothing (`Stream.evalSink`) on either side, it is something
     * done before a stream is begun, or after it has ended.
     */
-  def ++[B >: A](that: Stream[B]^): Stream[B]^{this, that} = new Stream[B] {
+  def ++[B >: A](that: Stream[B]^{this, caps.any}): Stream[B]^{this, that} = new Stream[B] {
     protected def run(downstream: Sink[B]^)(using Async^): Unit =
       Stream.this.run(downstream)
       that.run(downstream)
@@ -224,7 +227,7 @@ sealed trait Stream[+A]:
     * time. It ends when both have ended, and fails at once if either fails, the other being stopped: `parJoin`, of the
     * two. For a stream that should end with this one, whatever `that` is doing, there is `concurrently`.
     */
-  def merge[B >: A](that: Stream[B]^): Stream[B]^{this, that} =
+  def merge[B >: A](that: Stream[B]^{this, caps.any}): Stream[B]^{this, that} =
     Stream[Stream[B]^{this, that}](this, that).parJoin(2)
 
   /** This stream again and again, each time it ends, for ever: each time is a run of its own, which acquires and
@@ -259,7 +262,7 @@ sealed trait Stream[+A]:
   /** The elements before the first that `p` does not hold of. That one is not emitted: upstream is stopped at it, where
     * it is, and what it acquired is released.
     */
-  def takeWhile(p: A => Async^ ?=> Boolean): Stream[A]^{this, p} = new Stream[A] {
+  def takeWhile(p: A ->{this, caps.any} Async^ ?=> Boolean): Stream[A]^{this, p} = new Stream[A] {
     protected def run(downstream: Sink[A]^)(using Async^): Unit =
       val stop = new Stream.Stop
       try
@@ -298,11 +301,11 @@ sealed trait Stream[+A]:
         // Has each group end, by `end`: its runner still has what waits in it.
         def endAll(end: Channel[A] => Unit): Unit =
           val all = groups.synchronized {
-            val left = groups.values().toArray(new Array[Stream.Group[A]](0))
+            val left = new java.util.ArrayList(groups.values())
             groups.clear()
             left
           }
-          for group <- all do end(group.channel)
+          all.forEach(group => end(group.channel))
         try
           Stream.this.run(Sink.emitter { x =>
             val k = key(x)
@@ -315,8 +318,12 @@ sealed trait Stream[+A]:
                 else if groups.size() >= maxGroups then null // no room for another: the element is dropped
                 else
                   fresh = true
-                  val made =
-                    Stream.Group[A](BufferedChannel(buffer), g => groups.synchronized { groups.remove(k, g); () })
+                  val channel = BufferedChannel[A](buffer)
+                  def ended(): Unit = groups.synchronized {
+                    val now = groups.get(k) // which may be the group after this one
+                    if now != null && (now.channel eq channel) then groups.remove(k): Unit
+                  }
+                  val made = Stream.Group[A](channel, () => ended())
                   groups.put(k, made)
                   made
               }
@@ -343,7 +350,7 @@ sealed trait Stream[+A]:
     * and may suspend: it is performed one element at a time, and upstream waits while it is. `parEvalSink` is this for
     * several elements at once.
     */
-  def sink(f: A => Async^ ?=> Unit): Stream[Nothing]^{this, f} = new Stream[Nothing] {
+  def sink(f: A ->{this, caps.any} Async^ ?=> Unit): Stream[Nothing]^{this, f} = new Stream[Nothing] {
     protected def run(downstream: Sink[Nothing]^)(using Async^): Unit =
       Stream.this.run(new Sink[A] {
         def apply(x: A)(using Async^): Unit = f(x)
@@ -357,7 +364,7 @@ sealed trait Stream[+A]:
     * This is for a stream that only makes sense while another runs: the requests written to a connection as its replies
     * are read.
     */
-  def concurrently[B](that: Stream[B]^): Stream[A]^{this, that} = new Stream[A] {
+  def concurrently[B](that: Stream[B]^{this, caps.any}): Stream[A]^{this, that} = new Stream[A] {
     protected def run(downstream: Sink[A]^)(using async: Async^): Unit = Async.group { spawn ?=>
       // Completed only by `that`'s failure, so that the runner need not wait for this stream to notice it.
       val failed = Future.Promise[Unit]()
@@ -387,7 +394,7 @@ sealed trait Stream[+A]:
     * What waits weighs `most` at most, by `weigh`, unless one element alone weighs more: upstream waits while what it
     * has to emit would not fit. If either side fails the stream fails, and the other is stopped.
     */
-  def conflate[B >: A](most: Long, weigh: B => Async^ ?=> Long)(
+  def conflate[B >: A](most: Long, weigh: B ->{this, caps.any} Async^ ?=> Long)(
       join: (B, B) => Async^ ?=> B
   ): Stream[B]^{this, weigh, join} =
     new Stream[B] {
@@ -486,23 +493,24 @@ sealed trait Stream[+A]:
     * are handled: one thrown by downstream as it takes an element is downstream's, and neither a cancellation nor a
     * fatal error is handled.
     */
-  def handleErrorWith[B >: A](handler: Throwable => Stream[B]^): Stream[B]^{this, handler} = new Stream[B] {
-    protected def run(downstream: Sink[B]^)(using Async^): Unit =
-      val downstreamFailed = AtomicBoolean(false)
-      val guarded = new Sink[A] {
-        def apply(x: A)(using Async^): Unit =
-          try downstream(x)
-          catch
-            case e: Throwable =>
-              downstreamFailed.set(true)
-              throw e
-      }
-      try Stream.this.run(guarded)
-      catch
-        case NonFatal(e)
-            if !downstreamFailed.get() && !e.isInstanceOf[CancellationException] && !e.isInstanceOf[Stream.Stop] =>
-          handler(e).run(downstream)
-  }
+  def handleErrorWith[B >: A](handler: Throwable ->{this, caps.any} Stream[B]^): Stream[B]^{this, handler} =
+    new Stream[B] {
+      protected def run(downstream: Sink[B]^)(using Async^): Unit =
+        val downstreamFailed = AtomicBoolean(false)
+        val guarded = new Sink[A] {
+          def apply(x: A)(using Async^): Unit =
+            try downstream(x)
+            catch
+              case e: Throwable =>
+                downstreamFailed.set(true)
+                throw e
+        }
+        try Stream.this.run(guarded)
+        catch
+          case NonFatal(e)
+              if !downstreamFailed.get() && !e.isInstanceOf[CancellationException] && !e.isInstanceOf[Stream.Stop] =>
+            handler(e).run(downstream)
+    }
 
   def foreachDrop(using Async^): Unit =
     run(new Sink[A] {
@@ -512,7 +520,7 @@ sealed trait Stream[+A]:
   /** Runs the stream within a stage (`Stream.withEmitter`), performing `f` on each element, on upstream's `Async`: what
     * a `for` over a stream does.
     */
-  def foreach(f: A => Async^ ?=> Unit)(using Async^): Unit =
+  def foreach(f: A ->{this, caps.any} Async^ ?=> Unit)(using Async^): Unit =
     run(new Sink[A] {
       def apply(x: A)(using Async^): Unit = f(x)
     })
@@ -543,7 +551,7 @@ sealed trait Stream[+A]:
     * the publisher is for use while that `Spawn` lasts. The stream emits an element when the subscriber has asked for
     * it, and is stopped when the subscriber cancels.
     */
-  def toPublisher[B >: A](using Async.Spawn): Flow.Publisher[B]^{this} = new Flow.Publisher[B]:
+  def toPublisher[B >: A](using spawn: Async.Spawn): Flow.Publisher[B]^{this, spawn} = new Flow.Publisher[B]:
     def subscribe(subscriber: Flow.Subscriber[? >: B]): Unit =
       if subscriber == null then throw NullPointerException()
       Subscribed[B](Stream.this, subscriber).start()
@@ -561,7 +569,7 @@ object Stream:
   /** One of `groupBy`'s groups: the channel its elements wait in, and the stream that reads them, once, and says
     * (`ended`) when its runner is done.
     */
-  private final class Group[A](val channel: BufferedChannel[A], ended: Group[A]^ => Unit):
+  private final class Group[A](val channel: BufferedChannel[A], ended: () => Unit):
     private val begun = AtomicBoolean(false)
     val stream: Stream[A]^{this} = new Stream[A] {
       protected def run(downstream: Sink[A]^)(using Async^): Unit =
@@ -574,19 +582,19 @@ object Stream:
               case Left(Channel.Failed(cause)) => throw cause
               case Left(_)                     => open = false
         finally
-          ended(Group.this)
+          ended()
           channel.cancel() // who still sends to it is told, and begins the next group
     }
 
   /** What `conflate`'s upstream has emitted and its downstream has not yet taken, joined: one putter's and one taker's.
     */
   private final class Conflated[B](most: Long, weigh: B => Async^ ?=> Long, join: (B, B) => Async^ ?=> B):
-    private var held: Any = Absent // what waits, or `Absent` where nothing does
-    private var weight = 0L
-    private var ended = false
-    private var failure: Throwable | Null = null
+    @untrackedCaptures private var held: Any = Absent // what waits, or `Absent` where nothing does
+    @untrackedCaptures private var weight = 0L
+    @untrackedCaptures private var ended = false
+    @untrackedCaptures private var failure: Throwable | Null = null
     // Whoever waits for the other side, to be told when it has moved: the taker for something, or the putter for room.
-    private var parked: Future.Promise[Unit] | Null = null
+    @untrackedCaptures private var parked: Future.Promise[Unit] | Null = null
 
     private def wake(): Future.Promise[Unit] | Null =
       val was = parked
@@ -661,7 +669,7 @@ object Stream:
       taken
 
   private final class Racer:
-    @volatile var future: Future[Unit] | Null = null
+    @untrackedCaptures @volatile var future: Future[Unit] | Null = null
     def cancel(): Unit =
       val f = future
       if f != null then f.cancel()

@@ -9,6 +9,7 @@ import gears.async.streams.Scope
 import gears.async.streams.StreamApp
 
 import language.experimental.captureChecking
+import language.experimental.separationChecking
 
 /** Sockets of UDP: datagram sockets at IP addresses. */
 object udp:
