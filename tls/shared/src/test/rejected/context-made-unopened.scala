@@ -7,4 +7,4 @@ import language.experimental.captureChecking
 import gears.async.*
 import gears.async.streams.{Scope, StreamApp}
 
-def test(using s: Scope^, a: Async^): Context^ = Platform.clientContext(TlsContext.system, null)
+def test(using s: Scope^, a: Async^): Context^ = Platform.clientContext(TlsContext.system)

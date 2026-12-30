@@ -114,7 +114,7 @@ private[net] object DatagramSocket:
   )(using s: Scope^, a: Async^): Buffers^{s} =
     require(sockets > 0, s"A pool has room for a socket: $sockets")
     require(senders > 0, s"A socket has room for a sender: $senders")
-    Buffers.within(maxPacketSize, sockets * (1 + senders))(support.buffers())
+    Buffers.open(maxPacketSize, sockets * (1 + senders))(support.buffers())
 
   /** How a client's sockets are made, of its buffers: what differs between one kind of datagram socket and another. */
   trait Connecting[Address]:

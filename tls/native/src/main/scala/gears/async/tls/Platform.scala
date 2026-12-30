@@ -1,7 +1,6 @@
 package gears.async.tls
 
 import gears.async.Async
-import gears.async.streams.Buffers
 import gears.async.streams.Opening
 
 import java.nio.ByteBuffer
@@ -105,7 +104,7 @@ private[tls] object Platform:
         s"The program was built for OpenSSL ${built >>> 8}.${built & 0xff} or later of that series, and runs with $library"
       )
 
-  private def context(server: Boolean, names: Seq[String], pool: Buffers | Null)(
+  private def context(server: Boolean, names: Seq[String])(
       configure: Ptr[Byte] => Unit
   )(using Opening): Context =
     checked
@@ -120,7 +119,7 @@ private[tls] object Platform:
       case e: Throwable =>
         gears_tls_context_free(context)
         throw e
-    new EngineContext(pool.nn):
+    new EngineContext:
       def engine(serverName: String | Null, buffers: IndexedSeq[ByteBuffer])(using Opening): Engine =
         val tls = Zone {
           gears_tls_new(context, if serverName == null then null else toCString(serverName))
@@ -147,15 +146,15 @@ private[tls] object Platform:
       gears_tls_context_identity(context, chain.at(0), chain.length, key.at(0), key.length) < 0
     then throw failure("The certificate and its key were not accepted")
 
-  def clientContext(settings: TlsContext, pool: Buffers | Null)(using Opening): Context =
-    context(server = false, settings.offered, pool) { context =>
+  def clientContext(settings: TlsContext)(using Opening): Context =
+    context(server = false, settings.offered) { context =>
       trust(context, settings)
       settings.identified.foreach(identify(context, _))
       if settings.older && gears_tls_context_older_only(context) < 0 then throw failure("TLS 1.2 could not be set")
     }
 
-  def serverContext(settings: TlsContext, pool: Buffers | Null)(using Opening): Context =
-    context(server = true, settings.offered, pool) { context =>
+  def serverContext(settings: TlsContext)(using Opening): Context =
+    context(server = true, settings.offered) { context =>
       identify(
         context,
         settings.identified.getOrElse(

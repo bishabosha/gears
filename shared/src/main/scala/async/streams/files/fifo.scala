@@ -24,7 +24,7 @@ object fifo:
       io: Io[Fifos],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): ByteSource^{s} = Scope.extend:
-    val pool = Buffers.within(bufferSize, 1)(support.buffers()) // first, so that it is freed last
+    val pool = Buffers.open(bufferSize, 1)(support.buffers()) // first, so that it is freed last
     val end = Scope.bracket {
       val slot = Slot[io.ops.Readable]()
       io.perform(io.ops.openFifoForReading(path, slot))
@@ -40,7 +40,7 @@ object fifo:
       io: Io[Fifos],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): ByteSink^{s} = Scope.extend:
-    val pool = Buffers.within(bufferSize, 1)(support.buffers())
+    val pool = Buffers.open(bufferSize, 1)(support.buffers())
     val end = Scope.bracket {
       val slot = Slot[io.ops.Writable]()
       io.perform(io.ops.openFifoForWriting(path, slot))

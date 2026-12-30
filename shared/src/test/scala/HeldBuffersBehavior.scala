@@ -11,9 +11,9 @@ import scala.util.Success
 class HeldBuffersBehavior extends munit.FunSuite {
 
   test("a set has its buffers together, and is one of the pool's count") {
-    Async.fromSync:
+    Async.fromSync(Scope {
       var made = 0
-      val pool = Buffers(16, 1, each = 2) { size => made += 1; ByteBuffer.allocate(size) }
+      val pool = Buffers.open(16, 1, each = 2) { size => made += 1; ByteBuffer.allocate(size) }
       Scope:
         val held = pool.hold()
         assert(held.buffers(0) ne held.buffers(1))
@@ -24,13 +24,14 @@ class HeldBuffersBehavior extends munit.FunSuite {
         another.cancel()
       assertEquals(pool.lend(_.capacity()), 16)
       assertEquals(made, 2)
+    })
   }
 
   test("a set of which one buffer could not be made keeps the others, for the next who has it") {
-    Async.fromSync:
+    Async.fromSync(Scope {
       var made = 0
       var failing = true
-      val pool = Buffers(16, 1, each = 2) { size =>
+      val pool = Buffers.open(16, 1, each = 2) { size =>
         if made == 1 && failing then throw new IllegalStateException("no memory")
         made += 1
         ByteBuffer.allocate(size)
@@ -40,11 +41,12 @@ class HeldBuffersBehavior extends munit.FunSuite {
       failing = false
       assertEquals(Scope(pool.hold().all.size), 2)
       assertEquals(made, 2)
+    })
   }
 
   test("a set in use as its scope ends is another's once that is over, and is used no more") {
-    Async.fromSync:
-      val pool = Buffers(16, 1)(ByteBuffer.allocate)
+    Async.fromSync(Scope {
+      val pool = Buffers.open(16, 1)(ByteBuffer.allocate)
       val held = Scope:
         val held = pool.hold()
         held.enter()
@@ -59,40 +61,51 @@ class HeldBuffersBehavior extends munit.FunSuite {
       val lent = next.await
       assert(lent eq held.buffers(0))
       assertEquals(lent.position(), 0)
+    })
   }
 
-  test("a pool that is closed waits for what is in use, and lends no more: who waited for a set is told") {
+  /** A pool in a scope of its own, which ends when `end` is complete: `ended` is then complete too, once it has. */
+  private final class PoolOfItsOwn(count: Int)(using Async.Spawn):
+    private val opened = Future.Promise[Buffers]()
+    val end = Future.Promise[Unit]()
+    val ended = Future(Scope {
+      opened.complete(Success(Buffers.open(16, count)(ByteBuffer.allocate)))
+      end.asFuture.await
+    })
+    val pool = opened.asFuture.await
+
+  test("a pool whose scope ends waits for what is in use, and lends no more: who waited for a set is told") {
     Async.fromSync:
-      val pool = Buffers(16, 2)(ByteBuffer.allocate)
+      val own = PoolOfItsOwn(2)
+      val pool = own.pool
       Scope:
         val (one, other) = (pool.hold(), pool.hold())
         one.enter()
         other.enter()
         val waiter = Future(pool.lend(_.capacity()))
         gears.async.AsyncOperations.sleep(50)
-        val closing = Future(pool.close())
+        own.end.complete(Success(()))
         gears.async.AsyncOperations.sleep(50)
         // Both have ended at once, whichever is waited for.
         intercept[ClosedChannelException](one.enter())
         intercept[ClosedChannelException](other.enter())
         one.leave()
         gears.async.AsyncOperations.sleep(50)
-        val early = closing.poll()
+        val early = own.ended.poll()
         assert(early.isEmpty, "closed with a set in use")
         other.leave()
-        closing.await
+        own.ended.await
         val told = waiter.awaitResult
         assert(told.failed.toOption.exists(_.isInstanceOf[ClosedChannelException]), told.toString)
-      pool.close() // once more, with nothing out
       intercept[ClosedChannelException](pool.lend(_.capacity()))
   }
 
   test("a pool is not closed while a buffer of it is being made, and lends none that was") {
-    Async.fromSync:
+    Async.fromSync(Scope {
       // Ended from within the making of a buffer, which is when there is none yet that is in use.
       var ending: () => Boolean = () => false
       var over = false
-      val pool = Buffers(16, 1) { size =>
+      val pool = Buffers.open(16, 1) { size =>
         over = ending()
         ByteBuffer.allocate(size)
       }
@@ -102,14 +115,16 @@ class HeldBuffersBehavior extends munit.FunSuite {
       intercept[ClosedChannelException](pool.lend(_ => ()))
       assertEquals(over, false)
       assertEquals(pool.sets.uses.isOver, true)
+    })
   }
 
-  test("a pool that is closed waits for what is in use, and not for what is only held") {
+  test("a pool whose scope ends does not wait for what is only held") {
     Async.fromSync:
-      val pool = Buffers(16, 1)(ByteBuffer.allocate)
+      val own = PoolOfItsOwn(1)
       Scope:
-        val held = pool.hold()
-        pool.close()
+        val held = own.pool.hold()
+        own.end.complete(Success(()))
+        own.ended.await
         intercept[ClosedChannelException](held.enter())
   }
 }

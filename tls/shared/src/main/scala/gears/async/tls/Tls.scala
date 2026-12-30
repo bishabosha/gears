@@ -137,17 +137,17 @@ object Tls:
       io: Io[Interface],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): TlsClient^{s} = Scope.extend:
-    val buffers = pool(connections)
-    val made = Resource.open(Platform.clientContext(context, buffers))
-    ending(buffers)
+    val made = Resource.open(Platform.clientContext(context))
+    val opened = buffers(connections)
     new TlsClient:
       private val context: Context^{made} = made
+      private val pool: (Buffers | Null)^{opened} = opened
       def secure(connection: Connection^, serverName: String)(using
           s: Scope^,
           a: Async^
       ): SecureConnection^{s, connection, this} =
         require(serverName.nonEmpty, "A server has a name, or an address")
-        this.context.secure(connection, serverName)
+        this.context.secure(connection, serverName, this.pool)
 
   /** A server set up with `context`, which says who it is. Its buffers are as a client's: `connections` of them can be
     * secured at once.
@@ -160,29 +160,25 @@ object Tls:
       io: Io[Interface],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): TlsServer^{s} = Scope.extend:
-    val buffers = pool(connections)
-    val made = Resource.open(Platform.serverContext(context, buffers))
-    ending(buffers)
+    val made = Resource.open(Platform.serverContext(context))
+    val opened = buffers(connections)
     new TlsServer:
       private val context: Context^{made} = made
+      private val pool: (Buffers | Null)^{opened} = opened
       def secure(connection: Connection^)(using s: Scope^, a: Async^): SecureConnection^{s, connection, this} =
-        this.context.secure(connection, null)
+        this.context.secure(connection, null, this.pool)
 
   /** The buffers of `connections` connections, as many each and as large as the platform's library wants: none where it
-    * keeps its own.
+    * keeps its own. They are opened after the context, and so closed before it is released: a connection that goes on
+    * after its client or server uses the context those share as it uses the buffers, and is stopped from using either
+    * while both are there.
     */
-  private def pool(
+  private def buffers(
       connections: Int
   )(using support: StreamApp.IoSupport, s: Scope^, a: Async^): (Buffers | Null)^{s} =
     require(connections > 0, s"A client or a server secures connections: $connections")
     if Platform.BuffersEach == 0 then null
-    else Buffers.within(Platform.BufferSize, connections, Platform.BuffersEach)(Platform.allocator(support.buffers()))
-
-  /** Has `buffers` closed before what was opened by now is released: a connection that goes on after its client or
-    * server uses the context those share as it uses the buffers, and is stopped from using either while both are there.
-    */
-  private def ending(using s: Scope^)(buffers: (Buffers | Null)^{s})(using a: Async^): Unit =
-    if buffers != null then Scope.defer(buffers.close())
+    else Buffers.open(Platform.BufferSize, connections, Platform.BuffersEach)(Platform.allocator(support.buffers()))
 
   /** The TLS library in use, as it describes itself. */
   def library: String = Platform.library

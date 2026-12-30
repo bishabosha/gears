@@ -1,7 +1,6 @@
 package gears.async.tls
 
 import gears.async.Async
-import gears.async.streams.Buffers
 import gears.async.streams.Opening
 
 import java.nio.ByteBuffer
@@ -38,12 +37,12 @@ private[tls] object Platform:
   /** A context of the platform's own: an `SSLContext`. */
   type Own = SSLContext
 
-  private def context(server: Boolean, settings: TlsContext, ssl: SSLContext, pool: Buffers | Null)(using
+  private def context(server: Boolean, settings: TlsContext, ssl: SSLContext)(using
       Opening
   ): Context =
     val protocols = settings.offered
     val versions = if settings.older then Set("TLSv1.2") else Versions
-    new EngineContext(pool.nn):
+    new EngineContext:
       def engine(serverName: String | Null, buffers: IndexedSeq[ByteBuffer])(using Opening): Engine =
         // The name is what the server is asked for (SNI), unless it is an address, and what its certificate is checked
         // against: no port, as no session is kept to be found by it.
@@ -61,20 +60,20 @@ private[tls] object Platform:
         new JsseEngine(engine, buffers)
       def release()(using Ending, Async): Unit = ()
 
-  def clientContext(settings: TlsContext, pool: Buffers | Null)(using Opening): Context =
+  def clientContext(settings: TlsContext)(using Opening): Context =
     val ssl =
       if settings.own != null then settings.own.nn
       else if settings.trusted.isEmpty && settings.identified.isEmpty then SSLContext.getDefault
       else Pem.context(settings)
-    context(server = false, settings, ssl, pool)
+    context(server = false, settings, ssl)
 
-  def serverContext(settings: TlsContext, pool: Buffers | Null)(using Opening): Context =
+  def serverContext(settings: TlsContext)(using Opening): Context =
     val ssl =
       if settings.own != null then settings.own.nn
       else if settings.identified.isEmpty then
         throw new TlsException("A server needs a certificate and its key: the context has none")
       else Pem.context(settings)
-    context(server = true, settings, ssl, pool)
+    context(server = true, settings, ssl)
 
   /** An `SSLEngine` as an engine: what it asks to be done between its calls (its tasks, and the wraps and unwraps a
     * handshake is made of) is done here, until it wants more from the peer. It wraps and unwraps between buffers, and

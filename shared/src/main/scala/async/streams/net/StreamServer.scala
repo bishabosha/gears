@@ -102,7 +102,7 @@ object StreamServer:
   )(listen: Slot[io.ops.Listener] => io.Op)(using s: Scope^, a: Async^): StreamServer^{s} = Scope.extend:
     // First, so freed last: once the listener is closed and no connection holds a buffer of them.
     val buffers =
-      Buffers.within(bufferSize, connections, each = 2)(support.buffers()) // a connection holds one for each direction
+      Buffers.open(bufferSize, connections, each = 2)(support.buffers()) // a connection holds one for each direction
     // Closed once: when the server is told to listen no more, or else with the scope.
     val closed = java.util.concurrent.atomic.AtomicBoolean(false)
     val listener = Scope.bracket {

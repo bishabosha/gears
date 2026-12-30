@@ -21,6 +21,6 @@ def exchange(using Io[IpDatagrams & Fifos], StreamApp.IoSupport, Async^): Unit =
       Scope.extend(Pair(clients.connect(server.address), clients.connect(server.address)))
     Scope { val pair = paired(); println(pair.first.peer) }
     println(Scope(fifo.reader("/tmp/fifo").read().fold(0)(_.size)))
-    println(Scope(Buffers(8192, 2)(summon[StreamApp.IoSupport].buffers()).count))
+    println(Scope(Buffers.open(8192, 2)(summon[StreamApp.IoSupport].buffers()).count))
 
 class Pair(val first: ConnectedDatagramSocket[IpSocketAddress]^, val second: ConnectedDatagramSocket[IpSocketAddress]^)

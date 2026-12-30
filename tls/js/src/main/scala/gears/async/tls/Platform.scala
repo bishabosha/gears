@@ -113,10 +113,14 @@ private[tls] object Platform:
     if protocols.nonEmpty then options.ALPNProtocols = js.Array(protocols*)
     options
 
-  def clientContext(context: TlsContext, pool: Buffers | Null)(using Opening): Context =
+  def clientContext(context: TlsContext)(using Opening): Context =
     val nodeContext = secured(context)
     new Context:
-      def secure(under: Connection, serverName: String | Null)(using Io[Interface], Scope, Async): SecureConnection =
+      def secure(under: Connection, serverName: String | Null, pool: Buffers | Null)(using
+          Io[Interface],
+          Scope,
+          Async
+      ): SecureConnection =
         NodeSecured.opened(under, client = true, verifying = false) { stream =>
           val connecting = options(context.offered, nodeContext)
           connecting.socket = stream
@@ -128,7 +132,7 @@ private[tls] object Platform:
         }
       def release()(using Ending, Async): Unit = ()
 
-  def serverContext(context: TlsContext, pool: Buffers | Null)(using Opening): Context =
+  def serverContext(context: TlsContext)(using Opening): Context =
     // One of the application's own may say who the server is, for all that is known.
     if context.own == null && context.identified.isEmpty then
       throw new TlsException("A server needs a certificate and its key: the context has none")
@@ -137,7 +141,11 @@ private[tls] object Platform:
     val byName: Map[String, js.Object] =
       context.named.map((name, identity) => name -> secureContext(context.trusted, Some(identity), context.older))
     new Context:
-      def secure(under: Connection, serverName: String | Null)(using Io[Interface], Scope, Async): SecureConnection =
+      def secure(under: Connection, serverName: String | Null, pool: Buffers | Null)(using
+          Io[Interface],
+          Scope,
+          Async
+      ): SecureConnection =
         NodeSecured.opened(under, client = false, verifying = context.certified) { stream =>
           val accepting = options(context.offered, nodeContext)
           accepting.isServer = true

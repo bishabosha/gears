@@ -74,17 +74,17 @@ private[tls] object Engine:
     /** The peer has ended its output. */
     case Ended
 
-/** A context whose connections are each an engine's, driven by `Secured`, with `buffers` of the pool each. */
-private[tls] abstract class EngineContext(pool: Buffers^)(using Opening^) extends Context:
+/** A context whose connections are each an engine's, driven by `Secured`, over buffers of the pool. */
+private[tls] abstract class EngineContext(using Opening^) extends Context:
 
   /** A connection's engine, over `buffers` that are its own for as long as it is used: a client's to the server
     * `serverName`, a server's with none.
     */
   def engine(serverName: String | Null, buffers: IndexedSeq[ByteBuffer])(using Opening^): Engine
 
-  final def secure(under: Connection^, serverName: String | Null)(using
+  final def secure(under: Connection^, serverName: String | Null, pool: (Buffers | Null)^)(using
       io: Io[Interface],
       s: Scope^,
       a: Async^
-  ): SecureConnection^{s, under, this} =
-    Secured.opened(under, pool)(engine(serverName, _))
+  ): SecureConnection^{s, under, pool, this} =
+    Secured.opened(under, pool.nn)(engine(serverName, _))
