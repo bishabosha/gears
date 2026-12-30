@@ -185,7 +185,7 @@ object StreamServer:
         if ended.get() then uninterruptible(closeWaiting(waiting))
 
     // Before what it accepted is closed: whoever waits for a connection is told, and accepts no more meanwhile.
-    Scope.defer(close(listener))
+    Scope.bracket(())(_ => close(listener))
     new StreamServer:
       private val buffers: Buffers^{pool} = pool
       def connections: Int = buffers.sets

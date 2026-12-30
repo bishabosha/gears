@@ -9,20 +9,24 @@ import caps.unsafe.unsafeAssumePure
   * one. Under capture checking it does not leave there, and neither does what is made with it but as the result.
   */
 final class Opening private[streams] () extends caps.ExclusiveCapability:
+  // What was made with it, and then `Over`, once it makes nothing more.
   private var made: AnyRef | Null = null
-  private var over = false
 
   private[streams] def makes(resource: AnyRef^): Unit = synchronized {
-    if over then throw IllegalStateException("Made outside of Resource.open, or by one that is over")
+    if made eq Opening.Over then throw IllegalStateException("Made outside of Resource.open, or by one that is over")
     if made != null then throw IllegalStateException("Resource.open opens one resource: each is opened by its own")
     made = unsafeAssumePure(resource) // unchecked: only compared
   }
 
-  /** Makes nothing more. Whether `resource` is what was made. */
-  private[streams] def ends(resource: AnyRef | Null): Boolean = synchronized {
-    over = true
-    resource != null && (made eq resource)
+  /** Makes nothing more. What it made, if anything. */
+  private[streams] def end(): AnyRef | Null = synchronized {
+    val was = made
+    made = Opening.Over
+    was
   }
+
+private object Opening:
+  private object Over
 
 /** A resource that lives as long as the scope it is opened in: for a value with state that is to be released.
   * {{{
@@ -69,5 +73,5 @@ object Resource:
     * Resource.open[{connection}](new Framed(connection))
     * }}}
     */
-  def open[X^](using s: Scope^)[A <: Resource](make: s.Opens[A, X])(using a: Async^): A^{s, X} =
+  def open[X^](using s: Scope^)[A <: Resource](make: (o: Opening^) ?=> s.Made[A, {o, X}])(using a: Async^): A^{s, X} =
     s.resource[A, X](make)

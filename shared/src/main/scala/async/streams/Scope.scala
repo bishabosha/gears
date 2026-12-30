@@ -36,62 +36,43 @@ sealed abstract class Scope private[streams] ():
   /** What releases such an `A`: it may use the `A`, what else was opened in the scope, and `C`. */
   type Release[A, X^] = Scope.Releasing[A^{this, X}, C, {this}]
 
-  /** What makes an `A` that is opened in this scope, with the `Opening` that takes: see `Resource.open`. */
-  type Opens[A, X^] = (o: Opening^) ?=> Made[A, {o, X}]
-
-  /** Something to do when this scope ends, that opens nothing: it may use what was opened in the scope, and `C`. */
-  type Deferred = Scope.Deferring[C, {this}]
-
   // The releases of what was opened, the last added first. Under its own lock.
   private var releases: List[() ->{C, this} (a: Async^) ?->{C, this} Unit] = Nil
   private var closed = false
 
-  /** Has `release` performed when this is released, before what was added earlier. */
-  private[streams] def add(release: () ->{C, this} (a: Async^) ?->{C, this} Unit): Unit = synchronized {
-    if closed then throw IllegalStateException("Opened in a scope that has ended: there is nothing to close it")
-    releases = release :: releases
-  }
-
-  /** As `add`, of the release of something that is open already: in a scope that has ended, as one that ends while it is
-    * being opened, it is performed at once, since nothing else will, and then this fails.
+  /** Has `close` release what `make` opens when this is released, before what was opened earlier. All that is released
+    * by a scope is registered here. In a scope that has ended, as one may while `make` is under way, it is released at
+    * once, since nothing else will do it, and then this fails.
     */
-  private[streams] def addOr(release: () ->{C, this} (a: Async^) ?->{C, this} Unit)(using Async^): Unit =
-    try add(release)
-    catch
-      case ended: IllegalStateException =>
-        try uninterruptible(release())
-        catch case NonFatal(e) => ended.addSuppressed(e)
-        throw ended
+  private[streams] def opened[A, X^](make: => Made[A, X])(close: Release[A, X])(using Async^): A^{this, X} =
+    val made: A = unsafeAssumePure(make) // unchecked: owned by this scope, and still said to be made of `X`
+    val closing: Release[A, X] = close
+    val release: () ->{C, this} (a: Async^) ?->{C, this} Unit =
+      () => (releasing: Async^) ?=> closing(using releasing)(made)
+    val taken = synchronized:
+      if !closed then releases = release :: releases
+      !closed
+    if !taken then
+      val ended = IllegalStateException("Opened in a scope that has ended")
+      try uninterruptible(release())
+      catch case NonFatal(e) => ended.addSuppressed(e)
+      throw ended
+    made
 
   /** A scope whose releases may use what this one's may, and this one. */
   private[streams] def nested(): Scope.Of[{C, this}]^{C, this} = new Scope.Of[{C, this}]()
 
-  /** Has `close` release what `make` opens. */
-  private[streams] def opened[A, X^](make: => Made[A, X])(close: Release[A, X])(using Async^): A^{this, X} =
-    val made: A = unsafeAssumePure(make) // unchecked: owned by this scope, and still said to be made of `X`
-    val closing: Release[A, X] = close
-    addOr(() => (releasing: Async^) ?=> closing(using releasing)(made))
-    made
-
-  /** Has what `make` makes released when this is, by the one token that releases it. In a scope that has ended it is
-    * released at once, there being nothing else to do it, and the failure thrown.
-    */
-  private[streams] def resource[A <: Resource, X^](make: Opens[A, X])(using Async^): A^{this, X} =
-    val opening = new Opening()
-    val it: A =
-      try unsafeAssumePure(make(using opening)) // unchecked: owned by this scope, and `opening` is soon over
-      catch
-        case e: Throwable =>
-          opening.ends(null)
-          throw e
-    if !opening.ends(it) then throw IllegalStateException("Resource.open was given what it did not make")
-    addOr(() => (releasing: Async^) ?=> it.release()(using new it.Ending(), releasing))
-    it
-
-  /** Has `last` done when this is released. */
-  private[streams] def deferred(last: Deferred): Unit =
-    val doing: Deferred = last
-    add(() => (releasing: Async^) ?=> doing(using releasing))
+  /** As `opened`, of a resource, which `make` makes with the `Opening` it is given, and its own `release` releases. */
+  private[streams] def resource[A <: Resource, X^](make: (o: Opening^) ?=> Made[A, {o, X}])(using Async^): A^{this, X} =
+    opened[A, X] {
+      val opening = new Opening()
+      var made: AnyRef | Null = null
+      val it: A =
+        try unsafeAssumePure(make(using opening)) // unchecked: `opening` is over at once
+        finally made = opening.end()
+      if made ne it then throw IllegalStateException("Resource.open was given what it did not make")
+      it
+    }(it => it.release()(using new it.Ending()))
 
   /** Releases all of it, the last acquired first, each whatever the others did: the first failure is thrown once all
     * have been tried, with the others suppressed in it. Nothing more is taken.
@@ -125,12 +106,11 @@ sealed abstract class Scope private[streams] ():
 
 object Scope:
 
-  // What a scope's `Release`, `Made` and `Deferred` are, of what the scope allows: the scope's capture member is given
+  // What a scope's `Release` and `Made` are, of what the scope allows: the scope's capture member is given
   // as an argument here, and not written in a capture set there, which the compiler (3.10.1) cannot read where a
   // signature that names one of them is checked before the scope's class is.
   type Releasing[A, S1^, S2^] = (a: Async^) ?->{S1, S2} A ->{a, S1, S2} Unit
   type Making[A, S1^, S2^, X^] = A^{S1, S2, X}
-  type Deferring[S1^, S2^] = (a: Async^) ?->{S1, S2} Unit
 
   /** A scope whose releases may use `X`. */
   final class Of[X^] private[streams] () extends Scope:
@@ -178,9 +158,7 @@ object Scope:
   def extend[X^](using Async^)[A](body: (inner: Scope^) ?=> A^{inner, X})(using outer: Scope^): A^{outer, X} =
     val own = outer.nested()
     // Unchecked: `inner` is widened to `outer`, which now owns its releases.
-    val value: A^{X} = own.releasedIfFailing(unsafeAssumePure(body(using own)))
-    outer.addOr(() => own.close())
-    value
+    outer.opened[A, X](own.releasedIfFailing(unsafeAssumePure(body(using own))))(_ => own.close())
 
   /** Acquires a resource with `make` and registers `close` as its release. The only way to register a release: the
     * result is typed `A^{s}`, so the scope cannot be dropped from the type of whatever is built on it. What `close` may
@@ -192,6 +170,7 @@ object Scope:
     * {{{
     * Scope.bracket[{pool}](pool.take())(_.giveBack())
     * }}}
+    * What is only to be done as the scope ends is the release of nothing: `Scope.bracket(())(_ => println("over"))`.
     */
   def bracket[X^](using s: Scope^)[A](make: => s.Made[A, X])(close: s.Release[A, X])(using a: Async^): A^{s, X} =
     s.opened[A, X](make)(close)
@@ -209,9 +188,3 @@ object Scope:
     // Not linked to the caller's group, which may end before the scope does.
     val group = bracket(CompletionGroup())(Async.cancelAndWaitGroup(_))
     Async.spawningIn(group)
-
-  /** Has `last` done when `s` ends, before what was opened earlier in it is released. For what must be done with what a
-    * scope holds and opens nothing itself; it may use what `close` of `bracket` may.
-    */
-  def defer(using s: Scope^)(last: s.Deferred)(using a: Async^): Unit =
-    s.deferred(last)
