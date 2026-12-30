@@ -24,7 +24,7 @@ import language.experimental.captureChecking
 sealed trait StreamServer:
 
   /** The buffers its connections read into and write from. */
-  def buffers: Buffers^{this}
+  private[net] def buffers: Buffers^{this}
 
   /** How many connections it has buffers for, and so how many can be open at once: what a stage that serves them in
     * parallel (`parJoin`, `parEvalMap`) is given, so that neither waits on the other. With less, buffers are made that
@@ -125,7 +125,7 @@ object StreamServer:
     * never taken. `close` is what closes `l` before that, where the server is told to listen no more (`unlisten`): with
     * none, it accepts no more from there and `l` is left as it is.
     */
-  def over(using
+  private def over(using
       io: Io[StreamSockets]
   )(b: Buffers^, l: io.ops.Listener^, close: Async^ => Unit = _ => ())(using
       s: Scope^,
@@ -210,7 +210,7 @@ object StreamServer:
         if ended.get() then uninterruptible(closeWaiting(waiting))
 
     new StreamServer:
-      val buffers: Buffers^{b} = b
+      private[net] val buffers: Buffers^{b} = b
       def address: IpSocketAddress | UnixAddress =
         val was = listened
         if was != null then was else io.ops.localAddress(l)

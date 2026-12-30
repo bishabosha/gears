@@ -219,6 +219,11 @@ class Http1Suite extends munit.FunSuite:
       assertEquals((old.target, host(old)), ("/a", Nil))
   }
 
+  /** Writes a body of `chunks`, to its end. */
+  private def write(sink: Http1.Framed, chunks: String*)(using Async): Unit =
+    chunks.foreach(chunk => sink.write(Bytes.wrap(chunk.getBytes(ISO_8859_1))))
+    sink.end()
+
   test("what is written is read back as it was: a request with its length, and a response in chunks") {
     Async.fromSync:
       val out = whole("")
@@ -226,12 +231,9 @@ class Http1Suite extends munit.FunSuite:
       writing.writeRequestHead(
         RequestHead("PUT", "/item", Seq(Header("Host", "h"), Header("Content-Length", "3")))
       )
-      writing.writeBody(Http1.bytes("abc".getBytes(ISO_8859_1)), 3)
+      write(writing.bodySink(Some(3)), "abc")
       writing.writeResponseHead(ResponseHead(201, Seq(Header("Transfer-Encoding", "chunked"))))
-      val parts = List("in ", "", "chunks").iterator
-      writing.writeChunkedBody(new gears.async.streams.ByteSource:
-        def readOrNull()(using Async): Bytes | Null =
-          if parts.hasNext then Bytes.wrap(parts.next().getBytes(ISO_8859_1)) else null)
+      write(writing.bodySink(None), "in ", "", "chunks")
 
       val reading = new Http1(byByte(out.written))
       val request = reading.readRequestHead().nn
@@ -252,8 +254,8 @@ class Http1Suite extends munit.FunSuite:
       intercept[IllegalArgumentException]:
         http.writeResponseHead(ResponseHead(200, Seq(Header("Bad Name", "v"))))
       intercept[IllegalArgumentException](http.writeRequestHead(RequestHead("GET", "/a b", Nil)))
-      intercept[java.io.IOException](http.writeBody(Http1.bytes("abc".getBytes(ISO_8859_1)), 5))
-      intercept[java.io.IOException](http.writeBody(Http1.bytes("abc".getBytes(ISO_8859_1)), 2))
+      intercept[java.io.IOException](write(http.bodySink(Some(5)), "abc"))
+      intercept[java.io.IOException](write(http.bodySink(Some(2)), "abc"))
   }
 
   test("a connection is kept for the next message unless it says otherwise, and with HTTP/1.0 only if it says so") {

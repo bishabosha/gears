@@ -86,7 +86,7 @@ trait ConnectedDatagramSocket[Address]:
 sealed trait DatagramClient[Address]:
 
   /** The buffers its sockets receive into and send from, each the size of the largest packet. */
-  def buffers: Buffers^{this}
+  private[net] def buffers: Buffers^{this}
 
   /** How many sockets it has buffers for, and so how many can be open at once: one made beyond that waits for another
     * to be released.
@@ -134,7 +134,7 @@ private[net] object DatagramSocket:
     // counted: with a buffer for each of the pool's, none would be left that any of them could send from.
     val open = Semaphore(sockets)
     new DatagramClient[Address]:
-      val buffers: Buffers^{shared} = shared
+      private[net] val buffers: Buffers^{shared} = shared
       def connect(remote: Address, local: Address | Null)(using
           s: Scope^,
           a: Async^

@@ -364,7 +364,7 @@ The body a server gives is one that reads through to the connection's until the 
 after (`IllegalStateException`): code that is not capture checked can still keep a body, and is told so when it reads
 it.
 
-- `HttpServer.serve` has one form: serving one connection is `HttpServer.serveConnection`.
+- `HttpServer.serve` has one form: serving one connection is `HttpServer.serveConnection`, which is not public.
 - `ContentEncoding.handler` passes on an `Incoming` of its own making where the body was compressed. Taking a body
   apart to compress it is trusted, as it was.
 - `WebSocket.accept` is given the request's head, `incoming.head`.

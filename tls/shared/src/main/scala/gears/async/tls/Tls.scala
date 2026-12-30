@@ -180,9 +180,6 @@ object Tls:
     if Platform.BuffersEach == 0 then null
     else Buffers.open(Platform.BufferSize, connections, Platform.BuffersEach)(Platform.allocator(support.buffers()))
 
-  /** The TLS library in use, as it describes itself. */
-  def library: String = Platform.library
-
   /** Protocol names as ALPN writes them: each a byte of length, then the name. */
   private[tls] def wire(protocols: Seq[String]): Array[Byte] =
     protocols.toArray.flatMap { protocol =>

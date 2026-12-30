@@ -363,16 +363,6 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: By
   /** Where the body of the message whose head was just written is written. */
   def bodySink(length: Option[Long], framed: Boolean = true): Framed^{this} = new BodySink(length, framed)
 
-  private def copy(source: ByteSource^, sink: Framed^)(using Async^): Unit =
-    sink.writes(source.reads).foreachDrop
-    sink.end()
-
-  /** Writes a body of the `length` its head said, from `source` to its end: fails if that is not `length` bytes. */
-  def writeBody(source: ByteSource^, length: Long)(using Async^): Unit = copy(source, bodySink(Some(length)))
-
-  /** Writes a body in chunks, from `source` to its end: for a head that said `Transfer-Encoding: chunked`. */
-  def writeChunkedBody(source: ByteSource^)(using Async^): Unit = copy(source, bodySink(None))
-
 object Http1:
 
   /** Where a body is written, and said to be at its end. */

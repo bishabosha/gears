@@ -289,7 +289,7 @@ object HttpServer:
     * connection or one of them says it is the last, and then ends its output. `secure` says whether the connection is a
     * secured one, which a request's scheme is by.
     */
-  def serveConnection[C^](
+  private[http] def serveConnection[C^](
       connection: Connection^,
       secure: Boolean,
       handler: HttpHandlerOf[C]^{C},

@@ -47,7 +47,7 @@ final class HttpClient private (
   /** How many connections it has opened, so far: for its requests, and for what asked for one of its own, as a web
     * socket does where it is not a stream of a connection.
     */
-  def opened: Int = connections.get()
+  private[http] def opened: Int = connections.get()
 
   /** A connection to where `request` is to be sent, secured if its scheme is `https`. */
   private def connect(request: HttpRequest[?])(using s: Scope^, a: Async^): Connection^{s, this} =

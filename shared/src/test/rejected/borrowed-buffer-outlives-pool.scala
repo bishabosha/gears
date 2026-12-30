@@ -1,14 +1,13 @@
 //> using scala 3.10.1
-// A buffer is borrowed until the end of a scope that goes on after the one its pool is of.
+// A set of buffers is held until the end of a scope that goes on after the one its pool is of.
+package gears.async.streams
+
 import language.experimental.captureChecking
 
 import gears.async.*
-import gears.async.io.IpSocketAddress
-import gears.async.streams.Scope
-import gears.async.streams.net.{StreamClient, StreamServer}
 
-def outer(serve: (s: Scope^) => Async^ ?=> StreamServer^{s})(using Async^): Unit =
+def outer(using support: StreamApp.IoSupport, a: Async^): Unit =
   Scope { (outer: Scope^) ?=>
-    val buffer = Scope { (inner: Scope^) ?=> serve(inner).buffers.borrow()(using outer) }
-    buffer.clear(): Unit
+    val held = Scope { (inner: Scope^) ?=> Buffers.open(8192, 2)(support.buffers()).hold()(using outer) }
+    println(held.all.size)
   }

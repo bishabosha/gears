@@ -1,10 +1,10 @@
 //> using scala 3.10.1
-// The control: datagram sockets, a FIFO and a pool, used as they may be. This one compiles.
+// The control: datagram sockets, a FIFO, used as they may be. This one compiles.
 import language.experimental.captureChecking
 
 import gears.async.*
 import gears.async.io.*
-import gears.async.streams.{Buffers, Scope, StreamApp}
+import gears.async.streams.{Scope, StreamApp}
 import gears.async.streams.files.fifo
 import gears.async.streams.net.{ConnectedDatagramSocket, udp}
 
@@ -21,6 +21,5 @@ def exchange(using Io[IpDatagrams & Fifos], StreamApp.IoSupport, Async^): Unit =
       Scope.extend(Pair(clients.connect(server.address), clients.connect(server.address)))
     Scope { val pair = paired(); println(pair.first.peer) }
     println(Scope(fifo.reader("/tmp/fifo").read().fold(0)(_.size)))
-    println(Scope(Buffers.open(8192, 2)(summon[StreamApp.IoSupport].buffers()).count))
 
 class Pair(val first: ConnectedDatagramSocket[IpSocketAddress]^, val second: ConnectedDatagramSocket[IpSocketAddress]^)

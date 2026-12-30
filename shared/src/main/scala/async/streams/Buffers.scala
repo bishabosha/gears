@@ -22,7 +22,9 @@ import scala.language.experimental.captureChecking
   * Whoever needs several buffers together has them in one set: gathered one at a time, two could each have some of what
   * is left and wait for ever for the rest.
   */
-final class Buffers private (val bufferSize: Int, val count: Int, val each: Int)(allocate: Int => ByteBuffer)(using
+private[async] final class Buffers private (val bufferSize: Int, val count: Int, val each: Int)(
+    allocate: Int => ByteBuffer
+)(using
     Opening^
 ) extends Resource:
   require(bufferSize > 0, s"A buffer has room for something: $bufferSize")
@@ -62,19 +64,16 @@ final class Buffers private (val bufferSize: Int, val count: Int, val each: Int)
     loan.giveBack()
     sets.uses.leave()
 
-  /** The first buffer of a set, cleared, for as long as `f` takes: what `borrow` gives, for a borrowing as short as one
-    * read or one write. Waits while all are out. Fails, with a `ClosedChannelException`, once the pool is closed.
+  /** The first buffer of a set, cleared, for as long as `f` takes: for a borrowing as short as one read or one write.
+    * Waits while all are out. Fails, with a `ClosedChannelException`, once the pool is closed.
     */
   private[streams] inline def lend[A](inline f: ByteBuffer^ => A)(using Async^): A =
     val loan = lending()
     try f(loan.value(0).nn)
     finally over(loan)
 
-  /** The first buffer of a set, cleared, until the scope ends. Waits while all of them are out. */
-  def borrow()(using o: Scope^, a: Async^): ByteBuffer^{o, this} = hold().buffers(0)
-
   /** A set, until the scope ends, for whoever says when it is using it: see `Held`. Waits while all of them are out. */
-  private[async] def hold()(using o: Scope^, a: Async^): Held^{o, this} =
+  def hold()(using o: Scope^, a: Async^): Held^{o, this} =
     Resource.open[{this}](new Held(filled(), sets.uses))
 
   /** Lends no more, ends what is held of it, and is done once none of it is in use: the buffers' memory may be freed
@@ -82,7 +81,7 @@ final class Buffers private (val bufferSize: Int, val count: Int, val each: Int)
     */
   def release()(using Ending^, Async^): Unit = sets.close()
 
-object Buffers:
+private[async] object Buffers:
 
   private def empty(each: Int): () -> Array[ByteBuffer | Null] = () => new Array[ByteBuffer | Null](each)
 

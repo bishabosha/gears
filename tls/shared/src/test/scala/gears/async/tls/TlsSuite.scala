@@ -33,7 +33,7 @@ class TlsSuite extends OverBackend with TlsTestSupport:
     out.toByteArray
 
   test("the library says what it is") {
-    assert(Tls.library.nonEmpty)
+    assert(Platform.library.nonEmpty)
   }
 
   /** `under`, whose next write waits where it begins once `hold` is called, until whoever waits is cancelled. */

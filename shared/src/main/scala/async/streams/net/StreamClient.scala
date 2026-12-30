@@ -26,7 +26,7 @@ import language.experimental.captureChecking
 sealed trait StreamClient[-Address]:
 
   /** The buffers its connections read into and write from. */
-  def buffers: Buffers^{this}
+  private[net] def buffers: Buffers^{this}
 
   /** How many connections it has buffers for, and so how many can be open at once: one made beyond that waits for
     * another to be closed.
@@ -159,7 +159,7 @@ object StreamClient:
         }
 
       new StreamClient[Address]:
-        val buffers: Buffers^{pool} = pool
+        private[net] val buffers: Buffers^{pool} = pool
         def connect(address: Address)(using s: Scope^, a: Async^): Connection^{s, this} =
           Connection.opened(buffers)(socket(address))
         def connectFirst(
