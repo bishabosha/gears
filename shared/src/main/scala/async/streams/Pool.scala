@@ -6,6 +6,7 @@ import gears.async.Semaphore
 import gears.async.uninterruptible
 
 import java.util.HashMap
+import java.util.concurrent.CancellationException
 import scala.concurrent.duration.FiniteDuration
 import scala.util.{Failure, Success}
 import scala.util.control.NonFatal
@@ -38,7 +39,6 @@ final class Pool[K, R] private (
     idle: FiniteDuration,
     kept: Int,
     capacity: R -> Int,
-    awaited: K -> Boolean,
     open: K -> (Scope^, Async^) ?-> R,
     spawn: Async.Spawn^ // cancelled, and waited for, as the pool's scope ends
 ):
@@ -58,6 +58,7 @@ final class Pool[K, R] private (
     // Those that may be leased, the most recently returned first: idle, or of capacity > 1.
     @untrackedCaptures var entries = List.empty[Entry]
     val opening = Semaphore(1) // to open one that others wait on
+    @untrackedCaptures @volatile var failure: Throwable | Null = null // of the last of those that failed to open
 
   // Guarded by the pool's lock.
   private val slots = HashMap[K, Slot]()
@@ -152,8 +153,10 @@ final class Pool[K, R] private (
     * A resource with capacity above 1 is shared by concurrent leases up to that capacity, and becomes idle when the
     * last ends. If any of them returns it without `keep`, it takes no further leases and is released by the last.
     *
-    * For an `awaited` key, callers arriving during an open wait for it and share its result if it has capacity: if it
-    * has none left, or the open failed, the next of them opens one. If it has capacity 1 each opens its own.
+    * Whether what a key opens has room for more is known only once one is open. So those who ask as the first is being
+    * opened wait for it. They share it if it has room, and the next of them opens another once it is full. If it has
+    * capacity 1 each opens its own, at once, and so do those who ask later. If it fails to open they fail with it: but
+    * if whoever was opening it is cancelled, the next of them opens one.
     */
   def lease(key: K, fresh: Boolean = false)(using s: Scope^, a: Async^): Lease[R]^{s, this} =
     val slot = enter(key)
@@ -161,10 +164,19 @@ final class Pool[K, R] private (
       try
         var found = if fresh then null else find(slot)
         var made: Entry | Null = null
-        if found == null && !fresh && awaited(key) && !slot.single then
+        if found == null && !fresh && !slot.single then
+          val before = slot.failure
           slot.opening.withPermit:
+            val failure = slot.failure
+            if failure != null && (failure ne before) then throw failure // of one opened while this waited
             found = find(slot)
-            if found == null && !slot.single then made = make(slot)
+            if found == null && !slot.single then
+              try made = make(slot)
+              catch
+                case e: CancellationException => throw e
+                case NonFatal(e) =>
+                  slot.failure = e
+                  throw e
         if found != null then (found, true) else (if made != null then made else make(slot), false)
       catch
         case e: Throwable =>
@@ -202,15 +214,12 @@ object Pool:
     * Pool[Address, Connection](idle = 30.seconds, kept = 4)(address => tcp.connect(address))
     * }}}
     * `capacity` is the number of concurrent leases a resource takes: 1 by default, more for a multiplexed connection.
-    * It is evaluated on each lease, and values below 1 count as 1. `awaited` marks the keys whose resources may have
-    * capacity above 1, which is known only once one is open: concurrent callers wait for an open in flight instead of
-    * each opening their own.
+    * It is evaluated on each lease, and values below 1 count as 1.
     */
   def apply[K, R](
       idle: FiniteDuration,
       kept: Int,
-      capacity: R -> Int = (_: R) => 1,
-      awaited: K -> Boolean = (_: K) => false
+      capacity: R -> Int = (_: R) => 1
   )[C^](
       open: K ->{C} (s: Scope^, a: Async^) ?->{C} R^{s, C}
   )(using
@@ -222,4 +231,4 @@ object Pool:
     val opening = unsafeAssumePure(open).asInstanceOf[K -> (Scope^, Async^) ?-> R]
     // Unchecked: only spawned with, which waits for nothing of the caller's, and ended with `s`.
     val spawn = unsafeAssumePure(Scope.spawning())
-    Scope.bracket(new Pool[K, R](idle, kept, capacity, awaited, opening, spawn))(_.close())
+    Scope.bracket(new Pool[K, R](idle, kept, capacity, opening, spawn))(_.close())

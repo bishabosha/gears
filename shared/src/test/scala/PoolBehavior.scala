@@ -118,13 +118,15 @@ class PoolBehavior extends munit.FunSuite {
   }
 
   test(
-    "those who ask while the first of a key that may be shared is opened wait for it, and share it if it is shared"
+    "those who ask while the first of a key is opened wait for it, and share it if it is shared"
   ) {
     Async.fromSync:
       Scope:
         val opened = java.util.concurrent.atomic.AtomicInteger(0)
         val gate = Future.Promise[Unit]()
-        val pool = Pool[String, String](idle = 1.minute, kept = 8, capacity = many, awaited = _ != "n") { key =>
+        val asked = java.util.concurrent.atomic.AtomicInteger(0)
+        val pool = Pool[String, String](idle = 1.minute, kept = 8, capacity = many) { key =>
+          asked.incrementAndGet()
           gate.asFuture.await
           s"$key${opened.incrementAndGet()}"
         }
@@ -139,40 +141,56 @@ class PoolBehavior extends munit.FunSuite {
         }
         val shared = asking("s")
         val own = asking("a")
-        val never = asking("n")
         summon[AsyncOperations].sleep(100)
-        // One of each key that may be shared is being opened, and each of the key that is not.
+        // One of each key is being opened.
+        assertEquals(asked.get(), 2)
         gate.complete(scala.util.Success(()))
         summon[AsyncOperations].sleep(100)
         done.complete(scala.util.Success(()))
         assertEquals(shared.map(_.await).toSet.size, 1, "of what is shared")
-        assertEquals(own.map(_.await).toSet.size, 4, "of what turned out not to be")
-        assertEquals(never.map(_.await).toSet.size, 4, "of what never is")
-        assertEquals(opened.get(), 9)
+        assertEquals(own.map(_.await).toSet.size, 4, "of what is not")
+        assertEquals(opened.get(), 5)
   }
 
-  test("those who waited for one that failed to open open their own") {
+  test("those who wait for one that fails to open fail with it, and the next who asks opens another") {
     Async.fromSync:
       Scope:
         val opened = java.util.concurrent.atomic.AtomicInteger(0)
-        val pool = Pool[String, String](idle = 1.minute, kept = 8, capacity = _ => Int.MaxValue, awaited = _ => true) {
-          key =>
-            summon[AsyncOperations].sleep(50)
-            if opened.incrementAndGet() == 1 then throw new java.io.IOException("not this time")
-            s"$key${opened.get()}"
+        val pool = Pool[String, String](idle = 1.minute, kept = 8, capacity = many) { key =>
+          val number = opened.incrementAndGet()
+          summon[AsyncOperations].sleep(100)
+          if number % 2 == 1 then throw new java.io.IOException(s"not at $number")
+          s"$key$number"
         }
-        val all = (1 to 3).map { _ =>
-          Future:
-            Scope:
-              val lease = pool.lease("s")
-              lease.keep()
-              summon[AsyncOperations].sleep(100)
-              lease.value
+        def failing() =
+          val all = List.fill(3)(Future(use(pool, "s")))
+          all.map(_.awaitResult).map(_.failed.map(_.getMessage).getOrElse("opened"))
+        assertEquals(failing(), List.fill(3)("not at 1"))
+        assertEquals(use(pool, "s"), ("s2", false))
+        assertEquals(use(pool, "s", keep = false), ("s2", true))
+        // Nor does the failure of an earlier one fail those who ask later.
+        assertEquals(failing(), List.fill(3)("not at 3"))
+        assertEquals(use(pool, "s"), ("s4", false))
+  }
+
+  test("those who wait for one that is not opened, as who was opening it is cancelled, open another") {
+    Async.fromSync:
+      Scope:
+        val asked = Future.Promise[Unit]()
+        val opened = java.util.concurrent.atomic.AtomicInteger(0)
+        val pool = Pool[String, String](idle = 1.minute, kept = 8, capacity = many) { key =>
+          val number = opened.incrementAndGet()
+          if number == 1 then
+            asked.complete(scala.util.Success(()))
+            Future.Promise[Unit]().asFuture.await
+          s"$key$number"
         }
-        val results = all.map(_.awaitResult)
-        assertEquals(results.count(_.isFailure), 1)
-        // The first failed, the next opened one, and the third was lent that.
-        assertEquals(results.collect { case scala.util.Success(value) => value }.toSet, Set("s2"))
+        val first = Future(use(pool, "s"))
+        asked.asFuture.await
+        val waiting = List.fill(3)(Future(use(pool, "s")))
+        summon[AsyncOperations].sleep(50)
+        first.cancel()
+        assertEquals(waiting.map(_.await._1).toSet, Set("s2"))
   }
 
   test("what has room for some is lent to that many at once, and the next who asks has another") {
@@ -201,7 +219,7 @@ class PoolBehavior extends munit.FunSuite {
     Async.fromSync:
       Scope:
         val opened = java.util.concurrent.atomic.AtomicInteger(0)
-        val pool = Pool[String, String](idle = 1.minute, kept = 8, capacity = _ => 2, awaited = _ => true) { key =>
+        val pool = Pool[String, String](idle = 1.minute, kept = 8, capacity = _ => 2) { key =>
           summon[AsyncOperations].sleep(50)
           s"$key${opened.incrementAndGet()}"
         }
@@ -228,7 +246,7 @@ class PoolBehavior extends munit.FunSuite {
         val gate = Future.Promise[Unit]()
         val asked = Future.Promise[Unit]()
         val opened = java.util.concurrent.atomic.AtomicInteger(0)
-        val pool = Pool[String, String](idle = 1.minute, kept = 8, capacity = many, awaited = _ => true) { key =>
+        val pool = Pool[String, String](idle = 1.minute, kept = 8, capacity = many) { key =>
           asked.complete(scala.util.Success(()))
           gate.asFuture.await
           s"$key${opened.incrementAndGet()}"

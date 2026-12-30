@@ -328,13 +328,11 @@ object HttpClient:
     val plain = Tls.client(if settings.http2 then context.protocols("http/1.1") else context)
     val tls = if settings.http2 then Tls.client(context.protocols("h2", "http/1.1")) else plain
     val opened = AtomicInteger(0)
-    // A connection that may come to speak HTTP/2 is waited for by those who ask for its like while it is opened.
     val pool = Pool[Key, Kept](
       settings.idleTimeout,
       settings.kept,
       // Over HTTP/2, as many requests at once as the server takes: beyond that another connection is opened.
-      capacity = kept => if kept.http2 == null then 1 else math.max(2, kept.http2.nn.atOnce),
-      awaited = key => if key(0) then settings.http2 else settings.priorKnowledge
+      capacity = kept => if kept.http2 == null then 1 else math.max(2, kept.http2.nn.atOnce)
     ) { (secure, host, port) =>
       // Trusted, of each: the connection is of a scope of the pool's own, which lasts as long as any lease of it does.
       val (kept: Connection, second) =
