@@ -10,8 +10,6 @@ import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.handle
 
-import java.nio.ByteBuffer
-
 import language.experimental.captureChecking
 
 /** A regular file, read and written at offsets: nothing it does depends on a position kept between calls, so several
@@ -75,15 +73,10 @@ object file:
     new RegularFile:
       def bufferSize: Int = size
 
-      /** Does `body` with a buffer for as long as it takes. */
-      private inline def buffered[A](inline body: ByteBuffer^ => A)(using Async^): A =
-        Scope:
-          val held = pool.hold()
-          held.use(body(held.buffers(0)))
-
       def read(offset: Long, max: Int)(using Async^): Bytes =
         require(offset >= 0 && max >= 0, s"An offset and a length are not negative: $offset, $max")
-        buffered: buf =>
+        pool.lend: set =>
+          val buf = set(0)
           var read: Bytes = Bytes.empty
           var atEnd = false
           while !atEnd && read.size < max do
@@ -97,7 +90,8 @@ object file:
 
       def write(offset: Long, bytes: Bytes)(using Async^): Unit =
         require(offset >= 0, s"An offset is not negative: $offset")
-        buffered: buf =>
+        pool.lend: set =>
+          val buf = set(0)
           var at = offset
           var rest = bytes
           while rest.nonEmpty do

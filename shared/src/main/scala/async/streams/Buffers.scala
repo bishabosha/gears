@@ -71,6 +71,14 @@ private[async] final class Buffers private (val bufferSize: Int, val sets: Int, 
     */
   def hold()(using o: Scope^, a: Async^): Held^{o, this} = Scope.bracket[{this}](take())(_.uses.end())
 
+  /** A set, as `hold` gives it, for as long as `f` takes, without a scope: for one read, or one write. `f` keeps none
+    * of its buffers, which nothing checks.
+    */
+  private[streams] inline def lend[A](inline f: IndexedSeq[ByteBuffer] => A)(using Async^): A =
+    val held = take()
+    try held.use(f(held.buffers))
+    finally held.uses.end()
+
   /** Lends no more, ends what is out, and is done once none of it is in use: the buffers' memory may be freed then. */
   def release()(using Ending^, Async^): Unit =
     val all = synchronized:

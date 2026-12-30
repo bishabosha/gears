@@ -157,13 +157,11 @@ private[net] object DatagramSocket:
     inline def sending(bytes: Bytes)(inline send: ByteBuffer^ => Unit)(using Async^): Unit =
       if bytes.size > buffers.bufferSize then
         throw new IllegalArgumentException(s"A packet of ${bytes.size} bytes is more than ${buffers.bufferSize}")
-      Scope:
-        val held = buffers.hold()
-        held.use:
-          val outgoing = held.buffers(0)
-          bytes.copyToBuffer(outgoing)
-          outgoing.flip()
-          send(outgoing)
+      buffers.lend: set =>
+        val outgoing = set(0)
+        bytes.copyToBuffer(outgoing)
+        outgoing.flip()
+        send(outgoing)
 
     /** What a receive left in `incoming`, copied: the buffer is for the next packet. */
     def received(): Bytes = if incoming.hasRemaining() then Bytes.fromBuffer(incoming) else Bytes.empty

@@ -27,6 +27,21 @@ class HeldBuffersBehavior extends munit.FunSuite {
     })
   }
 
+  test("a set is lent whole for one call, and is the pool's again after it, also when that fails") {
+    Async.fromSync(Scope {
+      var made = 0
+      val pool = Buffers.open(16, sets = 1, perSet = 2) { size => made += 1; ByteBuffer.allocate(size) }
+      val sizes = pool.lend: set =>
+        set(0).position(3)
+        (set.size, set(0) ne set(1))
+      assertEquals(sizes, (2, true))
+      val failed = scala.util.Try(pool.lend(_ => throw new IllegalStateException("its user's")))
+      assertEquals(failed.failed.map(_.getMessage), Success("its user's"))
+      assertEquals(pool.lend(_(0).position()), 0)
+      assertEquals(made, 2)
+    })
+  }
+
   test("a set in use as its scope ends is another's once that is over, and is used no more") {
     Async.fromSync(Scope {
       val pool = Buffers.open(16, sets = 1, perSet = 1)(ByteBuffer.allocate)
