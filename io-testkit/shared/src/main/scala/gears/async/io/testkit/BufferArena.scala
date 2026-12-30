@@ -2,9 +2,8 @@ package gears.async.io
 package testkit
 
 import gears.async.Async
-import gears.async.streams.Resource
-import gears.async.streams.Resource.Opening
 import gears.async.streams.Scope
+import gears.async.streams.Scope.{Opening, Resource}
 
 import java.nio.ByteBuffer
 
@@ -50,7 +49,7 @@ object BufferArena {
   }
 
   /** Opens an arena, whose buffers are freed when `s` ends. */
-  def open()(using s: Scope^, a: Async^): BufferArena^{s} = Resource.open(new InScope)
+  def open()(using s: Scope^, a: Async^): BufferArena^{s} = Scope.open(new InScope)
 
   /** Runs `body` with an arena of its own, whose buffers are freed afterwards. */
   def scoped[A](body: BufferArena^ => A)(using Async^): A = Scope(body(open()))

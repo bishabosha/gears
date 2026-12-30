@@ -7,9 +7,8 @@ import gears.async.io.Io
 import gears.async.streams.BufferBytes
 import gears.async.streams.Buffers
 import gears.async.streams.Bytes
-import gears.async.streams.Resource
-import gears.async.streams.Resource.Opening
 import gears.async.streams.Scope
+import gears.async.streams.Scope.{Opening, Resource}
 import gears.async.streams.acquireWithin
 import gears.async.streams.net.Connection
 
@@ -501,7 +500,7 @@ private object NodeSecured:
       start: js.Dynamic => js.Dynamic
   )(using Io[Interface], Scope, Async): SecureConnection =
     Scope.extend:
-      val secured = Resource.open(new NodeSecured(under, client, verifying, start))
+      val secured = Scope.open(new NodeSecured(under, client, verifying, start))
       secured.handshake()
       secured
 

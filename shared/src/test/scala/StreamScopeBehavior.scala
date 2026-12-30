@@ -2,9 +2,8 @@ import gears.async.Async
 import gears.async.AsyncOperations.sleep
 import gears.async.Future
 import gears.async.default.given
-import gears.async.streams.Resource
-import gears.async.streams.Resource.Opening
 import gears.async.streams.Scope
+import gears.async.streams.Scope.{Opening, Resource}
 import gears.async.streams.Stream
 import gears.async.uninterruptible
 
@@ -85,15 +84,15 @@ class StreamScopeBehavior extends munit.FunSuite {
       Scope: s ?=>
         kept = s
         log.open("a")
-        Resource.open(Own(log, "b"))
+        Scope.open(Own(log, "b"))
         log.open("c")
-        Scope.extend(Resource.open(Own(log, "d")))
+        Scope.extend(Scope.open(Own(log, "d")))
         log.entries :+= "use"
       assertEquals(
         log.entries,
         Vector("open a", "open b", "open c", "open d", "use", "close d", "close c", "close b", "close a")
       )
-      intercept[IllegalStateException](Resource.open(using kept.nn)(Own(log, "late")))
+      intercept[IllegalStateException](Scope.open(using kept.nn)(Own(log, "late")))
       assertEquals(log.entries.drop(9), Vector("open late", "close late"))
   }
 
@@ -101,12 +100,12 @@ class StreamScopeBehavior extends munit.FunSuite {
     Async.fromSync:
       val log = Log()
       Scope:
-        val first = Resource.open(Own(log, "a"))
+        val first = Scope.open(Own(log, "a"))
         // Given what is open already: not to be released twice.
-        intercept[IllegalStateException](Resource.open(first))
+        intercept[IllegalStateException](Scope.open(first))
         var kept: Opening | Null = null
         intercept[IllegalStateException]:
-          Resource.open { o ?=>
+          Scope.open { o ?=>
             kept = o
             Own(log, "b")
             Own(log, "c")
@@ -122,11 +121,11 @@ class StreamScopeBehavior extends munit.FunSuite {
       Scope:
         intercept[IllegalArgumentException]:
           Scope.extend:
-            val a = Resource.open(Own(log, "a"))
+            val a = Scope.open(Own(log, "a"))
             if log.entries.nonEmpty then throw IllegalArgumentException("greeting")
             a
         intercept[IllegalArgumentException]:
-          Resource.open:
+          Scope.open:
             Own(log, "b")
             throw IllegalArgumentException("making")
         log.entries :+= "use"

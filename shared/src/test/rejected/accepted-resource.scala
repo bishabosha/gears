@@ -5,8 +5,8 @@ import language.experimental.separationChecking
 
 import gears.async.*
 import gears.async.default.given
-import gears.async.streams.{Scope, Resource}
-import gears.async.streams.Resource.Opening
+import gears.async.streams.Scope
+import gears.async.streams.Scope.{Opening, Resource}
 
 class Session(using Opening^) extends Resource:
   def read(): Int = 1
@@ -14,7 +14,7 @@ class Session(using Opening^) extends Resource:
 class Framed(val under: Session^):
   def read(): Int = under.read()
 
-def session()(using s: Scope^, a: Async^): Session^{s} = Resource.open(new Session)
+def session()(using s: Scope^, a: Async^): Session^{s} = Scope.open(new Session)
 
 class Over(under: Session^)(using Opening^) extends Resource:
   def read(): Int = under.read()
@@ -32,9 +32,9 @@ def several(using s: Scope^, a: Async^): Session^{s} = Scope.extend:
 def used(using Async^): Int = Scope:
   val a = session()
   val framed = Framed(a)
-  val over = Resource.open(new Over(a))
+  val over = Scope.open(new Over(a))
   val inner = Scope(session().read() + a.read())
-  Resource.open(new Extended).read() + framed.read() + over.read() + inner
+  Scope.open(new Extended).read() + framed.read() + over.read() + inner
 
 def shared(using Async^): Int = Async.group:
   Scope:
@@ -45,9 +45,9 @@ def shared(using Async^): Int = Async.group:
 
 def lent(theirs: Session^)(using Async^): Int =
   Scope {
-    val over = Resource.open[{theirs}](new Over(theirs))
+    val over = Scope.open[{theirs}](new Over(theirs))
     over.read()
   } + theirs.read()
 
 def layered(theirs: Session^)(using s: Scope^, a: Async^): Over^{s, theirs} =
-  Resource.open[{theirs}](new Over(theirs))
+  Scope.open[{theirs}](new Over(theirs))

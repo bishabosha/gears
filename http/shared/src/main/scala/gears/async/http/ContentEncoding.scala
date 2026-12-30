@@ -5,10 +5,9 @@ import gears.async.Semaphore
 import gears.async.Uses
 import gears.async.streams.ByteSource
 import gears.async.streams.Bytes
-import gears.async.streams.Resource.Opening
-import gears.async.streams.Resource
 import gears.async.streams.Scope
 import gears.async.streams.Stream
+import gears.async.streams.Scope.{Opening, Resource}
 
 import scala.util.Try
 
@@ -96,7 +95,7 @@ object ContentEncoding:
     */
   def decode(source: ByteSource^)(using s: Scope^, a: Async^): Decoded^{s, source} =
     Scope.extend:
-      Resource.open[{source}](new Decoded(source, Compressed.reader()))
+      Scope.open[{source}](new Decoded(source, Compressed.reader()))
 
   /** The coding to answer with, of those here, that a request's `Accept-Encoding` likes best, `gzip` where it likes
     * them alike: none where it names none of them, or has no such header.

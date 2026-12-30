@@ -2,9 +2,8 @@ package gears.async.http
 
 import gears.async.Async
 import gears.async.streams.Bytes
-import gears.async.streams.Resource
-import gears.async.streams.Resource.Opening
 import gears.async.streams.Scope
+import gears.async.streams.Scope.{Opening, Resource}
 
 import java.io.IOException
 
@@ -26,7 +25,7 @@ private[http] object Compressed:
   /** Writes gzip, or deflate in zlib's wrapping, which is what HTTP calls `deflate`. Each piece is flushed, so that
     * what was written so far can be read from what was made so far.
     */
-  def writer(gzip: Boolean)(using s: Scope^, a: Async^): Writer^{s} = Resource.open(new Writer(gzip))
+  def writer(gzip: Boolean)(using s: Scope^, a: Async^): Writer^{s} = Scope.open(new Writer(gzip))
 
   final class Writer private[Compressed] (gzip: Boolean)(using Opening^) extends Resource:
     private val coder = Zlib.deflater(wrapped = !gzip, summed = gzip)
@@ -65,7 +64,7 @@ private[http] object Compressed:
     *
     * It holds memory of the platform's until the bytes have ended, or the scope has.
     */
-  def reader()(using s: Scope^, a: Async^): Reader^{s} = Resource.open(new Reader)
+  def reader()(using s: Scope^, a: Async^): Reader^{s} = Scope.open(new Reader)
 
   final class Reader private[Compressed] ()(using Opening^) extends Resource:
     private var state = Detect
@@ -189,7 +188,7 @@ private[http] object Compressed:
     *
     * It holds memory of the platform's from when it is first read with, until it is `reset` or the scope has ended.
     */
-  def windowed()(using s: Scope^, a: Async^): Windowed^{s} = Resource.open(new Windowed)
+  def windowed()(using s: Scope^, a: Async^): Windowed^{s} = Scope.open(new Windowed)
 
   final class Windowed private[Compressed] ()(using Opening^) extends Resource:
     private var coder: Zlib.Coder | Null = null

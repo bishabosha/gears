@@ -57,9 +57,11 @@ sealed abstract class Scope private[Scope] () extends caps.SharedCapability:
       catch case NonFatal(e) => ended.addSuppressed(e)
       throw ended
 
-  /** Has `close` release what `make` opens. */
-  private[Scope] def opened[A, X^](make: => Made[A, X])(close: Release[A, X])(using Async^): A^{this, X} =
-    val made: A = unsafeAssumePure(make) // unchecked: owned by this scope, and still said to be made of `X`
+  /** Has `close` release what `make` opens. That is this scope's from then on, and is typed so: no longer for what it
+    * was lent by as it was made.
+    */
+  private[Scope] def opened[A, X^](make: => Made[A, {X, caps.any}])(close: Release[A, X])(using Async^): A^{this, X} =
+    val made: A = unsafeAssumePure(make) // unchecked: this scope's, and still said to be made of `X`
     val closing: Release[A, X] = close
     add(closing(made))
     made
@@ -143,14 +145,13 @@ object Scope:
     * What the value is made of besides, from outside of `body`, may be said, and is worked out where it is not:
     * {{{
     * Scope.extend[{source}]:
-    *   val reader = Resource.open(new Reader)
-    *   Resource.open[{source}](new Decoded(source, reader)) // released before `reader`
+    *   val reader = Scope.open(new Reader)
+    *   Scope.open[{source}](new Decoded(source, reader)) // released before `reader`
     * }}}
     */
   def extend[X^](using Async^)[A](body: (inner: Scope^) ?=> A^{inner, X})(using outer: Scope^): A^{outer, X} =
     val own = outer.nested()
-    // Unchecked: `inner` is widened to `outer`, which now owns its releases.
-    outer.opened[A, X](own.releasedIfFailing(unsafeAssumePure(body(using own))))(_ => own.close())
+    outer.opened[A, X](own.releasedIfFailing(body(using own)))(_ => own.close())
 
   /** Acquires a resource with `make` and registers `close` as its release. The only way to register a release: the
     * result is typed `A^{s}`, so the scope cannot be dropped from the type of whatever is built on it. What `close` may
@@ -190,3 +191,72 @@ object Scope:
     */
   def defer(using s: Scope^)(last: s.Deferred)(using a: Async^): Unit =
     s.add(last)
+
+  /** A resource that lives as long as the scope it is opened in: for a value with state that is to be released.
+    * {{{
+    * class Session(using Opening^) extends Resource:
+    *   def send(text: String): Unit = ...
+    *   def release()(using Ending^, Async^): Unit = ... // called when the scope ends
+    *
+    * def session()(using s: Scope^, a: Async^): Session^{s} = Scope.open(new Session)
+    * }}}
+    * It is made in `Scope.open` and nowhere else, as that takes an `Opening`, so there is none that is not released.
+    * It is not released before the scope ends, as that takes an `Ending`. Both hold whether captures are checked or
+    * not. Where they are, it does not escape the scope either.
+    */
+  abstract class Resource(using private[Scope] val opening: Opening^):
+    if !opening.spend() then throw IllegalStateException("One resource is made in each Scope.open, and nowhere else")
+
+    /** What a scope calls `release` with, and no one else can: only `Scope.open` has one made, for this resource alone,
+      * once its turn has come. So it releases nothing early, and nothing else. Under capture checking it is lent for as
+      * long as that takes. A `release` that still gets it out, as an `Any` to be cast back or in a future of a group
+      * that outlives the call, could be called again with it: that is for whoever writes the `release` not to do, and
+      * nothing checks it as the program runs.
+      */
+    final class Ending private[Scope] () extends caps.ExclusiveCapability
+
+    /** Releases it. Called once, when the scope ends, after what was opened later has been released. */
+    def release()(using Ending^, Async^): Unit
+
+  /** What a [[Resource]] is made with: had only within `Scope.open`, which has what is made with it released, and
+    * good for one. Under capture checking it does not leave there, and neither does what is made with it but as the
+    * result.
+    */
+  final class Opening private[Scope] () extends caps.ExclusiveCapability:
+    @untrackedCaptures private var spent = false
+
+    /** Takes what it is good for, and whether there was any. */
+    private[Scope] def spend(): Boolean = synchronized {
+      val first = !spent
+      spent = true
+      first
+    }
+
+  /** Opens what `make` makes, which is released when `s` ends. What fails as it is made is not released, as there may
+    * be only half of it. So what can fail once it is made is to come after it is opened, and then it is released at
+    * once:
+    * {{{
+    * Scope.extend:
+    *   val session = Scope.open(new Session)
+    *   session.greet()
+    *   session
+    * }}}
+    *
+    * What it is made of besides, which nothing says lasts as long as `s`, is to be said: the result goes no further
+    * than that does. But it is released when `s` ends, which may be after that has: say it only where its `release` can
+    * do without it, or bears its having ended.
+    * {{{
+    * Scope.open[{connection}](new Framed(connection))
+    * }}}
+    */
+  def open[X^](using s: Scope^)[A <: Resource](make: (o: Opening^) ?->{s, X, caps.any} s.Made[A, {o, X}])(using
+      a: Async^
+  ): A^{s, X} =
+    val opening = new Opening()
+    s.opened[A, X] {
+      val it =
+        try make(using opening)
+        finally opening.spend()
+      if it.opening ne opening then throw IllegalStateException("Scope.open was given what it did not make")
+      it
+    }(it => it.release()(using new it.Ending()))

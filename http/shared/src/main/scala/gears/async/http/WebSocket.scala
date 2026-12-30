@@ -5,11 +5,10 @@ import gears.async.Semaphore
 import gears.async.Uses
 import gears.async.streams.ByteSource
 import gears.async.streams.Bytes
-import gears.async.streams.Resource.Opening
-import gears.async.streams.Resource
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
+import gears.async.streams.Scope.{Opening, Resource}
 
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -634,7 +633,7 @@ object WebSocket:
         headers,
         HttpBody.Upgrade { (connection, async) =>
           def served()(using Async^): Unit = Scope:
-            val socket = Resource.open[{connection}]:
+            val socket = Scope.open[{connection}]:
               new WebSocket(connection, client = false, protocol, maxMessage, Compressed.windowed(), deflate)
             try serve(socket)
             finally
@@ -693,7 +692,7 @@ object WebSocket:
     if protocol.exists(p => !protocols.contains(p)) then
       throw new HttpException(s"A web socket of a protocol that was not asked for: `${protocol.get}`", 502)
     val deflate = answered(head, compress)
-    Resource.open[{upgraded}]:
+    Scope.open[{upgraded}]:
       new WebSocket(connection, client = true, protocol, maxMessage, Compressed.windowed(), deflate)
 
   /** SHA-1 of `bytes`, which the opening of a web socket is checked with. It is here because not every platform has the

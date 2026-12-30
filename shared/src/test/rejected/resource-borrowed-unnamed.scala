@@ -4,8 +4,8 @@ import language.experimental.captureChecking
 
 import gears.async.*
 import gears.async.default.given
-import gears.async.streams.{Scope, Resource}
-import gears.async.streams.Resource.Opening
+import gears.async.streams.Scope
+import gears.async.streams.Scope.{Opening, Resource}
 
 class Session(using Opening^) extends Resource:
   def read(): Int = 1
@@ -13,11 +13,11 @@ class Session(using Opening^) extends Resource:
 class Framed(val under: Session^):
   def read(): Int = under.read()
 
-def session()(using s: Scope^, a: Async^): Session^{s} = Resource.open(new Session)
+def session()(using s: Scope^, a: Async^): Session^{s} = Scope.open(new Session)
 
 class Over(under: Session^)(using Opening^) extends Resource:
   def read(): Int = under.read()
   def release()(using Ending^, Async^): Unit = under.read()
 
 def test(theirs: Session^)(using s: Scope^, a: Async^): Int =
-  Resource.open(new Over(theirs)).read()
+  Scope.open(new Over(theirs)).read()

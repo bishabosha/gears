@@ -6,7 +6,6 @@ import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
 import gears.async.streams.Bytes
-import gears.async.streams.Resource
 import gears.async.streams.Scope
 import gears.async.streams.net.Connection
 import gears.async.streams.net.tcp
@@ -33,7 +32,7 @@ class WebSocketSuite extends IoSuite:
       maxMessage: Int,
       deflate: WebSocket.Deflate | Null = null
   )(using Scope, Async): WebSocket =
-    Resource.open(new WebSocket(connection, client, protocol, maxMessage, Compressed.windowed(), deflate))
+    Scope.open(new WebSocket(connection, client, protocol, maxMessage, Compressed.windowed(), deflate))
 
   private def inScope(body: (Io[backend.Interface], Async.Spawn, Scope) ?=> Unit): Unit =
     Io.run(using backend)(Scope(body))

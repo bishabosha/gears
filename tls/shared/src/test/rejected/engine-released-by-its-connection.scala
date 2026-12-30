@@ -5,8 +5,7 @@ package gears.async.tls
 import language.experimental.captureChecking
 
 import gears.async.*
-import gears.async.streams.Resource
-import gears.async.streams.Resource.Opening
+import gears.async.streams.Scope.{Opening, Resource}
 
 class Driver(engine: Engine^)(using Opening^) extends Resource:
   def release()(using Ending^, Async^): Unit = engine.release()

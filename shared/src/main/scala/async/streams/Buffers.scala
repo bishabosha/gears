@@ -4,7 +4,7 @@ import gears.async.Async
 import gears.async.Semaphore
 import gears.async.Uses
 import gears.async.io.ClosedChannelException
-import gears.async.streams.Resource.Opening
+import gears.async.streams.Scope.{Opening, Resource}
 
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
@@ -100,7 +100,7 @@ private[async] object Buffers:
       s: Scope^,
       a: Async^
   )(allocate: Int ->{s} ByteBuffer): Buffers^{s} =
-    Resource.open(new Buffers(bufferSize, sets, perSet)(allocate))
+    Scope.open(new Buffers(bufferSize, sets, perSet)(allocate))
 
 /** A set of a pool's buffers, until it is ended: by whoever has it, or by the pool, as its own scope ends. What is done
   * with the buffers is done in `use`, by any number at once, and none is begun after the end. They are the pool's again
