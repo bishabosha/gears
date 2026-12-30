@@ -40,33 +40,29 @@ sealed abstract class Scope private[streams] () extends caps.SharedCapability:
   /** Something to do when this scope ends, that opens nothing: it may use what was opened in the scope, and `C`. */
   type Deferred = Scope.Deferring[C, {this}]
 
-  // The releases of what was opened, the last added first. Under its own lock.
-  @untrackedCaptures private var releases: List[() ->{C, this} (a: Async^) ?->{C, this} Unit] = Nil
+  // What is to be done when this ends, the last added first. Under its own lock.
+  @untrackedCaptures private var releases: List[Deferred] = Nil
   @untrackedCaptures private var closed = false
 
-  /** Has `close` release what `make` opens when this is released, before what was opened earlier. All that is released
-    * by a scope is registered here. In a scope that has ended, as one may while `make` is under way, it is released at
-    * once, since nothing else will do it, and then this fails.
+  /** Has `last` done when this is released, before what was added earlier. In a scope that has ended, as one may while
+    * something is being opened in it, it is done at once, since nothing else will do it, and then this fails.
     */
-  private[streams] def opened[A, X^](make: => Made[A, X])(close: Release[A, X])(using Async^): A^{this, X} =
-    val made: A = unsafeAssumePure(make) // unchecked: owned by this scope, and still said to be made of `X`
-    val closing: Release[A, X] = close
-    val release: () ->{C, this} (a: Async^) ?->{C, this} Unit =
-      () => (releasing: Async^) ?=> closing(using releasing)(made)
+  private[streams] def add(last: Deferred)(using Async^): Unit =
     val taken = synchronized:
-      if !closed then releases = release :: releases
+      if !closed then releases = ::[Deferred](last, releases)
       !closed
     if !taken then
       val ended = IllegalStateException("Opened in a scope that has ended")
-      try uninterruptible(release())
+      try uninterruptible(last)
       catch case NonFatal(e) => ended.addSuppressed(e)
       throw ended
-    made
 
-  /** Has `last` done when this is released: the release of nothing. */
-  private[streams] def deferred(last: Deferred)(using Async^): Unit =
-    val doing: Deferred = last
-    opened[Unit, {}](())((releasing: Async^) ?=> _ => doing(using releasing))
+  /** Has `close` release what `make` opens. */
+  private[streams] def opened[A, X^](make: => Made[A, X])(close: Release[A, X])(using Async^): A^{this, X} =
+    val made: A = unsafeAssumePure(make) // unchecked: owned by this scope, and still said to be made of `X`
+    val closing: Release[A, X] = close
+    add(closing(made))
+    made
 
   /** A scope whose releases may use what this one's may, and this one. */
   private[streams] def nested(): Scope.Of[{C, this}]^{C, this} =
@@ -98,7 +94,7 @@ sealed abstract class Scope private[streams] () extends caps.SharedCapability:
     while left.nonEmpty do
       // A release is not cut short: if whoever releases has been cancelled, as a server being stopped is, what the
       // release does that waits, a graceful close, is still done.
-      try uninterruptible(left.head())
+      try uninterruptible(left.head)
       catch case e: Throwable => if failure == null then failure = e else failure.addSuppressed(e)
       left = left.tail
     if failure != null then throw failure
@@ -208,4 +204,4 @@ object Scope:
     * }}}
     */
   def defer(using s: Scope^)(last: s.Deferred)(using a: Async^): Unit =
-    s.deferred(last)
+    s.add(last)
