@@ -2,6 +2,7 @@ package gears.async.streams
 
 import gears.async.Async
 import gears.async.Semaphore
+import gears.async.Uses
 
 import java.util.HashMap
 import scala.concurrent.duration.FiniteDuration
@@ -21,22 +22,24 @@ import caps.unsafe.{unsafeAssumePure, untrackedCaptures}
   *     lease.keep()                    // reusable
   *   // returned here; closed instead if `keep` was not called
   * }}}
-  * Each resource is opened in a scope owned by the pool, and released when it is returned without `keep`, has been idle
-  * longer than `idle`, exceeds `kept` idle per key, or the pool's scope ends. Resources leased at that point are
-  * released on return.
+  * Each resource is opened in a scope within the pool's own, and released when it is returned without `keep`, has been
+  * idle longer than `idle`, exceeds `kept` idle per key, or the pool's scope ends: then all of them are, those on lease
+  * too, and the pool waits for any still being opened, so that none outlasts it. Giving back a lease of it afterwards
+  * does nothing.
   *
   * Idle expiry is checked on `lease` only; there is no background eviction. Liveness is not checked: see
   * `Pool.Lease.reused`.
   *
   * Under capture checking a lease and its value are typed for the borrower's scope and for the pool, and outlive
-  * neither. The pool's per-resource scope is not tracked by the types.
+  * neither.
   */
 final class Pool[K, R] private (
     idle: FiniteDuration,
     kept: Int,
     capacity: R -> Int,
     awaited: K -> Boolean,
-    open: K -> (Scope^, Async^) ?-> R
+    open: K -> (Scope^, Async^) ?-> R,
+    own: Scope^ // what is opened is of scopes within it, and it is within the pool's
 ):
   this: Pool[K, R]^ =>
   import Pool.*
@@ -57,10 +60,13 @@ final class Pool[K, R] private (
 
   // Guarded by the pool's lock.
   private val slots = HashMap[K, Slot]()
-  @untrackedCaptures private var closed = false
+  // Of the pool, to open a resource. Ended, under the pool's lock, as the pool is closed.
+  private val opens = Uses()
+
+  private def refused(): Nothing = throw new IllegalStateException("The pool is closed")
 
   private def enter(key: K): Slot = synchronized {
-    if closed then throw new IllegalStateException("The pool is closed")
+    if opens.isEnded then refused()
     val slot = slots.computeIfAbsent(key, new Slot(_))
     slot.leases += 1
     slot
@@ -72,7 +78,7 @@ final class Pool[K, R] private (
   }
 
   private def close(entry: Entry)(using Async^): Unit =
-    try entry.scope.close()
+    try own.end(entry.scope)
     catch case NonFatal(_) => () // no user left to report it to
 
   /** Leases an entry there is: one leased already that has room, else the most recently returned idle one. Releases
@@ -94,13 +100,23 @@ final class Pool[K, R] private (
 
   /** Leases a new entry, opened in a scope of its own. */
   private def make(slot: Slot)(using Async^): Entry =
-    val scope: Scope^{} = unsafeAssumePure(Scope.alone()) // unchecked: the entry's, which closes it
-    val entry = new Entry(scope.releasedIfFailing(open(slot.key)(using scope)), scope)
-    synchronized {
-      slot.single = capacity(entry.value) <= 1
-      if !slot.single then slot.entries = entry :: slot.entries
-    }
-    entry
+    opens.use {
+      val scope: Scope^{} = unsafeAssumePure(own.begin()) // unchecked: the entry's, which is the pool's
+      val value =
+        try scope.releasedIfFailing(open(slot.key)(using scope))
+        catch
+          case e: Throwable =>
+            own.end(scope)
+            throw e
+      val entry = new Entry(value, scope)
+      synchronized {
+        // It is closed once this is over.
+        if opens.isEnded then refused()
+        slot.single = capacity(entry.value) <= 1
+        if !slot.single then slot.entries = entry :: slot.entries
+      }
+      entry
+    }(refused())
 
   /** Ends one lease of `entry`: it is idle if that was the last, or released, if it is not to be kept. */
   private def giveBack(slot: Slot, entry: Entry, keep: Boolean)(using Async^): Unit =
@@ -110,7 +126,8 @@ final class Pool[K, R] private (
       val last = entry.users == 0
       if last || entry.broken then slot.entries = slot.entries.filter(_ ne entry)
       if !last then Nil
-      else if entry.broken || closed then List(entry)
+      else if opens.isEnded then Nil // closed with the pool
+      else if entry.broken then List(entry)
       else
         entry.since = System.nanoTime()
         slot.entries = entry :: slot.entries
@@ -151,18 +168,15 @@ final class Pool[K, R] private (
       giveBack(slot, entry, keep)(using async)
     Scope.bracket[{this}](new Lease(entry.value, reused))(lease => giving(lease.kept, summon[Async]))
 
-  private def closeAll()(using Async^): Unit =
-    val all = synchronized {
-      closed = true
-      val all = List.newBuilder[Entry]
-      slots
-        .values()
-        .forEach: slot =>
-          all ++= slot.entries.filter(_.users == 0)
-          slot.entries = Nil
-      all.result()
+  /** Closes all it opened, once what is being opened is. */
+  private def close()(using Async^): Unit =
+    synchronized {
+      opens.end()
+      slots.values().forEach(_.entries = Nil)
     }
-    all.foreach(close)
+    opens.close()
+    try own.close()
+    catch case NonFatal(_) => () // no user left to report it to
 
 object Pool:
 
@@ -206,4 +220,5 @@ object Pool:
     require(kept >= 0, "negative pool size")
     // Unchecked: resources are owned by the pool with their scopes, and `open` is held as long as the pool.
     val opening = unsafeAssumePure(open).asInstanceOf[K -> (Scope^, Async^) ?-> R]
-    Scope.bracket(new Pool[K, R](idle, kept, capacity, awaited, opening))(_.closeAll())
+    val own = s.begin()
+    Scope.bracket(new Pool[K, R](idle, kept, capacity, awaited, opening, own))(_.close())
