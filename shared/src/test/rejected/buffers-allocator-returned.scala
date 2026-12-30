@@ -7,5 +7,5 @@ import language.experimental.captureChecking
 import gears.async.*
 
 def pooled(using support: StreamApp.IoSupport, a: Async^): Unit =
-  val pool = Scope(Buffers.open(8192, 2)(support.buffers()))
-  println(pool.count)
+  val pool = Scope(Buffers.open(8192, sets = 2, perSet = 1)(support.buffers()))
+  println(pool.sets)

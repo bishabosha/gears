@@ -15,7 +15,7 @@ class BuffersBehavior extends munit.FunSuite {
   ) {
     Async.fromSync(Scope {
       var made = 0
-      val buffers = Buffers.open(64, 2) { capacity => made += 1; ByteBuffer.allocate(capacity) }
+      val buffers = Buffers.open(64, sets = 2, perSet = 1) { capacity => made += 1; ByteBuffer.allocate(capacity) }
       var first: ByteBuffer | Null = null
       Scope {
         val buf = buffers.hold().buffers(0)
@@ -32,9 +32,9 @@ class BuffersBehavior extends munit.FunSuite {
     })
   }
 
-  test("no more than the pool's count are out at once: the next borrower waits for one to be given back") {
+  test("no more than the pool's sets are out at once: the next borrower waits for one to be given back") {
     Async.fromSync(Scope {
-      val buffers = Buffers.open(16, 2)(ByteBuffer.allocate)
+      val buffers = Buffers.open(16, sets = 2, perSet = 1)(ByteBuffer.allocate)
       val release = Future.Promise[Unit]()
       val held = Future.Promise[Unit]()
       val holder = Future(Scope {
@@ -55,7 +55,7 @@ class BuffersBehavior extends munit.FunSuite {
 
   test("a borrower that is cancelled while it waits leaves the pool as it was") {
     Async.fromSync(Scope {
-      val buffers = Buffers.open(16, 1)(ByteBuffer.allocate)
+      val buffers = Buffers.open(16, sets = 1, perSet = 1)(ByteBuffer.allocate)
       val release = Future.Promise[Unit]()
       val held = Future.Promise[Unit]()
       val holder = Future(Scope { buffers.hold().buffers(0); held.complete(Success(())); release.asFuture.await })
@@ -74,7 +74,7 @@ class BuffersBehavior extends munit.FunSuite {
   test("a buffer that could not be made is not out: the next borrower makes it") {
     Async.fromSync(Scope {
       var failing = true
-      val buffers = Buffers.open(16, 1) { capacity =>
+      val buffers = Buffers.open(16, sets = 1, perSet = 1) { capacity =>
         if failing then throw new IllegalStateException("no memory")
         ByteBuffer.allocate(capacity)
       }

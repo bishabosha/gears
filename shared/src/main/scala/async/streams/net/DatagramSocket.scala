@@ -107,7 +107,7 @@ private[net] object DatagramSocket:
   )(using s: Scope^, a: Async^): Buffers^{s} =
     require(sockets > 0, s"A pool has room for a socket: $sockets")
     require(senders > 0, s"A socket has room for a sender: $senders")
-    Buffers.open(maxPacketSize, sockets * (1 + senders))(support.buffers())
+    Buffers.open(maxPacketSize, sets = sockets * (1 + senders), perSet = 1)(support.buffers())
 
   /** How a client's sockets are made, of its buffers: what differs between one kind of datagram socket and another. */
   trait Connecting[Address]:
@@ -157,11 +157,13 @@ private[net] object DatagramSocket:
     inline def sending(bytes: Bytes)(inline send: ByteBuffer^ => Unit)(using Async^): Unit =
       if bytes.size > buffers.bufferSize then
         throw new IllegalArgumentException(s"A packet of ${bytes.size} bytes is more than ${buffers.bufferSize}")
-      buffers.lend { outgoing =>
-        bytes.copyToBuffer(outgoing)
-        outgoing.flip()
-        send(outgoing)
-      }
+      Scope:
+        val held = buffers.hold()
+        held.use:
+          val outgoing = held.buffers(0)
+          bytes.copyToBuffer(outgoing)
+          outgoing.flip()
+          send(outgoing)
 
     /** What a receive left in `incoming`, copied: the buffer is for the next packet. */
     def received(): Bytes = if incoming.hasRemaining() then Bytes.fromBuffer(incoming) else Bytes.empty

@@ -8,5 +8,5 @@ import gears.async.*
 
 def pooled(using support: StreamApp.IoSupport, a: Async^): Unit =
   Scope:
-    val pool = Buffers.open(8192, 2)(support.buffers())
+    val pool = Buffers.open(8192, sets = 2, perSet = 1)(support.buffers())
     println(Scope(pool.hold().buffers.size))

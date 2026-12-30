@@ -8,6 +8,6 @@ import gears.async.*
 
 def outer(using support: StreamApp.IoSupport, a: Async^): Unit =
   Scope { (outer: Scope^) ?=>
-    val held = Scope { (inner: Scope^) ?=> Buffers.open(8192, 2)(support.buffers()).hold()(using outer) }
+    val held = Scope { (inner: Scope^) ?=> Buffers.open(8192, sets = 2, perSet = 1)(support.buffers()).hold()(using outer) }
     println(held.buffers.size)
   }

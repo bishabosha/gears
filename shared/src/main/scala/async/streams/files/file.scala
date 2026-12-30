@@ -10,6 +10,8 @@ import gears.async.streams.Stream
 import gears.async.streams.StreamApp
 import gears.async.streams.handle
 
+import java.nio.ByteBuffer
+
 import language.experimental.captureChecking
 
 /** A regular file, read and written at offsets: nothing it does depends on a position kept between calls, so several
@@ -66,15 +68,22 @@ object file:
       io: Io[RegularFiles],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): RegularFile^{s} = Scope.extend:
-    val pool = Buffers.open(bufferSize, concurrency)(support.buffers()) // first, so that it is freed last
+    val pool =
+      Buffers.open(bufferSize, sets = concurrency, perSet = 1)(support.buffers()) // first, so that it is freed last
     val opened = handle[io.ops.File](io.ops.open(path, write, _), io.ops.close(_))
     val size = bufferSize
     new RegularFile:
       def bufferSize: Int = size
 
+      /** Does `body` with a buffer for as long as it takes. */
+      private inline def buffered[A](inline body: ByteBuffer^ => A)(using Async^): A =
+        Scope:
+          val held = pool.hold()
+          held.use(body(held.buffers(0)))
+
       def read(offset: Long, max: Int)(using Async^): Bytes =
         require(offset >= 0 && max >= 0, s"An offset and a length are not negative: $offset, $max")
-        pool.lend { buf =>
+        buffered: buf =>
           var read: Bytes = Bytes.empty
           var atEnd = false
           while !atEnd && read.size < max do
@@ -85,11 +94,10 @@ object file:
             if buf.hasRemaining then read ++= Bytes.fromBuffer(buf)
             else atEnd = true // a read that adds nothing is the end of the file
           read
-        }
 
       def write(offset: Long, bytes: Bytes)(using Async^): Unit =
         require(offset >= 0, s"An offset is not negative: $offset")
-        pool.lend { buf =>
+        buffered: buf =>
           var at = offset
           var rest = bytes
           while rest.nonEmpty do
@@ -102,6 +110,5 @@ object file:
               io.perform(io.ops.write(opened, buf, at))
               at += before - buf.remaining()
             rest = later
-        }
 
       def sync()(using Async^): Unit = io.perform(io.ops.sync(opened))

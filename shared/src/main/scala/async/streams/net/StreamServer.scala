@@ -100,7 +100,7 @@ object StreamServer:
   )(listen: Slot[io.ops.Listener] => io.Op)(using s: Scope^, a: Async^): StreamServer^{s} = Scope.extend:
     // First, so freed last: once the listener is closed and no connection holds a buffer of them. A connection holds one
     // for each direction.
-    val pool = Buffers.open(bufferSize, connections, each = 2)(support.buffers())
+    val pool = Buffers.open(bufferSize, sets = connections, perSet = 2)(support.buffers())
     // Closed once: when the server is told to listen no more, or else with the scope.
     val closed = java.util.concurrent.atomic.AtomicBoolean(false)
     def close(listener: io.ops.Listener^)(using Async^): Unit =
@@ -188,7 +188,7 @@ object StreamServer:
     Scope.defer(close(listener))
     new StreamServer:
       private val buffers: Buffers^{pool} = pool
-      def connections: Int = buffers.count
+      def connections: Int = buffers.sets
       def address: IpSocketAddress | UnixAddress =
         val was = listened
         if was != null then was else io.ops.localAddress(listener)

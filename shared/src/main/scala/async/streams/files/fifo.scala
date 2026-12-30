@@ -24,7 +24,7 @@ object fifo:
       io: Io[Fifos],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): ByteSource^{s} = Scope.extend:
-    val pool = Buffers.open(bufferSize, 1)(support.buffers()) // first, so that it is freed last
+    val pool = Buffers.open(bufferSize, sets = 1, perSet = 1)(support.buffers()) // first, so that it is freed last
     val end = handle[io.ops.Readable](io.ops.openFifoForReading(path, _), io.ops.close(_))
     val held = pool.hold()
     ByteSource.reading(end, held.buffers(0), held, Semaphore(1), endsOnce = false)
@@ -36,7 +36,7 @@ object fifo:
       io: Io[Fifos],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): ByteSink^{s} = Scope.extend:
-    val pool = Buffers.open(bufferSize, 1)(support.buffers())
+    val pool = Buffers.open(bufferSize, sets = 1, perSet = 1)(support.buffers())
     val end = handle[io.ops.Writable](io.ops.openFifoForWriting(path, _), io.ops.close(_))
     val held = pool.hold()
     ByteSink.writing(end, held.buffers(0), held)

@@ -178,7 +178,10 @@ object Tls:
   )(using support: StreamApp.IoSupport, s: Scope^, a: Async^): (Buffers | Null)^{s} =
     require(connections > 0, s"A client or a server secures connections: $connections")
     if Platform.BuffersEach == 0 then null
-    else Buffers.open(Platform.BufferSize, connections, Platform.BuffersEach)(Platform.allocator(support.buffers()))
+    else
+      Buffers.open(Platform.BufferSize, sets = connections, perSet = Platform.BuffersEach)(
+        Platform.allocator(support.buffers())
+      )
 
   /** Protocol names as ALPN writes them: each a byte of length, then the name. */
   private[tls] def wire(protocols: Seq[String]): Array[Byte] =
