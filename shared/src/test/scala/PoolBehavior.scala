@@ -242,4 +242,63 @@ class PoolBehavior extends munit.FunSuite {
         assertEquals(use(pool, "s"), ("s1", true))
         assertEquals(use(pool, "s"), ("s1", true))
   }
+
+  test("what is lent as the pool's scope ends is closed by then, and giving it back afterwards does nothing") {
+    Async.fromSync:
+      val log = Log()
+      Scope:
+        val outer = summon[Scope]
+        Scope:
+          val pool = Pool[String, String](idle = 1.minute, kept = 2)(log.open)
+          pool.lease("a")(using outer).keep()
+          pool.lease("b")(using outer)
+        log.entries :+= "the pool's scope has ended"
+      assertEquals(log.entries, Vector("open a1", "open b2", "close b2", "close a1", "the pool's scope has ended"))
+  }
+
+  test("what is being opened as the pool's scope ends is waited for, and closed by then") {
+    Async.fromSync:
+      val log = Log()
+      val asked = Future.Promise[Unit]()
+      val gate = Future.Promise[Unit]()
+      Async.group:
+        // Of the group, which outlasts the pool's scope.
+        def apart[A](body: Async ?=> A): Future[A] = Future(body)
+        val asking = Scope:
+          val pool = Pool[String, String](idle = 1.minute, kept = 2) { key =>
+            val made = log.open(key)
+            asked.complete(scala.util.Success(()))
+            gate.asFuture.await
+            made
+          }
+          val asking = apart(use(pool, "a"))
+          asked.asFuture.await
+          apart { summon[AsyncOperations].sleep(100); gate.complete(scala.util.Success(())) }
+          asking
+        log.entries :+= "the pool's scope has ended"
+        val refused = asking.awaitResult.isFailure
+        assert(refused)
+      assertEquals(log.entries, Vector("open a1", "close a1", "the pool's scope has ended"))
+  }
+
+  test("what is being closed by whoever gave it back, as the pool's scope ends, is closed by then") {
+    Async.fromSync:
+      val log = Log()
+      val closing = Future.Promise[Unit]()
+      Async.group:
+        // Of the group, which outlasts the pool's scope.
+        def apart[A](body: Async ?=> A): Future[A] = Future(body)
+        Scope:
+          val pool = Pool[String, String](idle = 1.minute, kept = 2) { key =>
+            Scope.bracket(key) { _ =>
+              closing.complete(scala.util.Success(()))
+              summon[AsyncOperations].sleep(100)
+              log.entries :+= s"close $key"
+            }
+          }
+          apart(use(pool, "a", keep = false))
+          closing.asFuture.await
+        log.entries :+= "the pool's scope has ended"
+      assertEquals(log.entries, Vector("close a", "the pool's scope has ended"))
+  }
 }
