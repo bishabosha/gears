@@ -218,4 +218,28 @@ class PoolBehavior extends munit.FunSuite {
         assertEquals(values.groupBy(identity).values.map(_.size).toList.sorted, List(2, 2, 2))
         assertEquals(opened.get(), 3)
   }
+
+  test("one that waits while another opens, and is cancelled, leaves the pool as it was") {
+    Async.fromSync:
+      Scope:
+        val gate = Future.Promise[Unit]()
+        val asked = Future.Promise[Unit]()
+        val opened = java.util.concurrent.atomic.AtomicInteger(0)
+        val pool = Pool[String, String](idle = 1.minute, kept = 8, capacity = many, awaited = _ => true) { key =>
+          asked.complete(scala.util.Success(()))
+          gate.asFuture.await
+          s"$key${opened.incrementAndGet()}"
+        }
+        val opening = Future(use(pool, "s"))
+        asked.asFuture.await
+        val waiting = Future(use(pool, "s"))
+        summon[AsyncOperations].sleep(50)
+        waiting.cancel()
+        val cancelled = waiting.awaitResult.isFailure
+        assert(cancelled)
+        gate.complete(scala.util.Success(()))
+        assertEquals(opening.await, ("s1", false))
+        assertEquals(use(pool, "s"), ("s1", true))
+        assertEquals(use(pool, "s"), ("s1", true))
+  }
 }

@@ -6,11 +6,9 @@ import scala.util.Success
 
 class UsesBehavior extends munit.FunSuite {
 
-  test("the last use to be over after the end does what was asked for, once") {
-    val uses = Uses()
+  test("the last use to be over after the end does what is to be done last, once") {
     var done = 0
-    val doing: () => Unit = () => done += 1
-    uses.whenUnused(doing)
+    val uses = Uses(() => done += 1)
     assert(uses.enter() && uses.enter())
     uses.leave()
     uses.leave() // none is under way, and it has not ended
@@ -19,18 +17,16 @@ class UsesBehavior extends munit.FunSuite {
     uses.end()
     uses.end()
     assert(!uses.enter())
-    assertEquals((done, uses.isOver), (0, false))
+    assertEquals((done, uses.isEnded, uses.isOver), (0, true, false))
     uses.leave()
     assertEquals((done, uses.isOver), (1, true))
     uses.end()
-    uses.whenUnused(doing) // asked for late: at once
-    assertEquals(done, 2)
+    assertEquals(done, 1)
   }
 
-  test("the end of what nobody uses does what was asked for") {
-    val uses = Uses()
+  test("the end of what nobody uses does what is to be done last") {
     var done = 0
-    uses.whenUnused(() => done += 1)
+    val uses = Uses(() => done += 1)
     uses.end()
     assertEquals((done, uses.isOver, uses.enter()), (1, true, false))
   }
@@ -70,10 +66,9 @@ class UsesBehavior extends munit.FunSuite {
   test("uses that begin as it is ended are over before what waits for them is done") {
     Async.fromSync:
       for _ <- 1 to 200 do
-        val uses = Uses()
         val inside = java.util.concurrent.atomic.AtomicInteger(0)
         val done = Future.Promise[Int]()
-        uses.whenUnused(() => done.complete(Success(inside.get())))
+        val uses = Uses(() => done.complete(Success(inside.get())))
         val users = List.fill(4):
           Future:
             var begun = 0

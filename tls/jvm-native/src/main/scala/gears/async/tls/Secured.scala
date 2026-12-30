@@ -258,7 +258,7 @@ private[tls] object Secured:
     // Trusted: the engine's for as long as the connection is, which is opened after them in the same scope.
     val held = pool.hold()
     // In use, for what the engine is made of is there for as long as the pool is not closed, which waits for that.
-    val engine = held.use(Resource.open(make(held.all)))
+    val engine = held.use(Resource.open(make(held.buffers)))
     // Made of `under`, which may end before the scope: `release` bears that, a peer it cannot tell is not told. And of
     // the buffers of `pool`, which may be closed before it: no call is made to the engine then (`locked`).
     val secured = Resource.open[{under, pool}](new Secured(engine, under, held))
