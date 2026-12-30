@@ -8,12 +8,10 @@ import gears.async.streams.Scope.{Opening, Resource}
 
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
-import java.util.ArrayList
-import java.util.IdentityHashMap
 import scala.language.experimental.captureChecking
 import scala.language.experimental.separationChecking
 
-import caps.unsafe.{unsafeAssumePure, untrackedCaptures}
+import caps.unsafe.unsafeAssumePure
 
 /** A pool of buffers to read into and write from, lent in sets: at most `sets` of them, of `perSet` buffers of
   * `bufferSize` bytes, made by `allocate` when first wanted and then used again and again, so that whoever borrows one
@@ -39,18 +37,17 @@ private[async] final class Buffers private (val bufferSize: Int, val sets: Int, 
   require(sets > 0, s"A pool has sets of buffers: $sets")
   require(perSet > 0, s"A set has buffers: $perSet")
 
-  private val permits = Semaphore(sets)
+  // One for each set, and one the pool has itself, until it closes: then whoever waits for a set has that one in turn,
+  // finds the pool closed, and passes it on.
+  private val permits = Semaphore(sets + 1)
+  private val own = permits.poll().get
 
-  private val lending = Uses() // what is lent for one call, all of it together
+  private val uses = Uses() // of any set, held or lent, and of `allocate`: none begins once this is closed
 
-  // Under this one's lock, as is `allocate`, which so is not called once this is closed.
-  private val free = ArrayDeque[Held.Set]()
-  private val out = IdentityHashMap[Held.Set, Uses]() // what is held, each until its own scope ends
-  @untrackedCaptures private var closed = false
+  private val free = ArrayDeque[Held.Set]() // under this one's lock, as is `allocate`
 
-  // With a permit: a set, its buffers cleared, until it is given back.
+  // With a permit, and in a use: a set, its buffers cleared, until it is given back.
   private def take(): Held.Set = synchronized:
-    if closed then throw new ClosedChannelException()
     val set = if free.isEmpty then new Held.Set(IndexedSeq.fill(perSet)(allocate(bufferSize))) else free.pop()
     set.clear()
     set
@@ -63,17 +60,13 @@ private[async] final class Buffers private (val bufferSize: Int, val sets: Int, 
   def hold()(using o: Scope^, a: Async^): Held^{o, this} = Scope.open[{this}]:
     val permit = permits.acquire()
     try
-      synchronized:
-        val set = take()
-        // Unchecked: giving a set back uses nothing of the scope's, and may be done after it.
-        val uses = Uses(unsafeAssumePure { () =>
-          synchronized:
-            out.remove(set)
-            back(set)
-          permit.release()
-        })
-        out.put(set, uses)
-        new Held(set, uses)
+      val set = uses.use(take())(throw new ClosedChannelException())
+      // Unchecked: giving a set back uses nothing of the scope's, and may be done after it.
+      val ofSet = Uses(unsafeAssumePure { () =>
+        back(set)
+        permit.release()
+      })
+      new Held(set, ofSet, uses)
     catch
       case e: Throwable =>
         permit.release()
@@ -84,20 +77,19 @@ private[async] final class Buffers private (val bufferSize: Int, val sets: Int, 
     */
   private[streams] def lend[A](f: (set: Held.Set^) => A)(using Async^): A =
     permits.withPermit:
-      lending.use {
+      uses.use {
         val set = take()
         try f(set)
         finally back(set)
       }(throw new ClosedChannelException())
 
-  /** Lends no more, ends what is out, and is done once none of it is in use: the buffers' memory may be freed then. */
+  /** Lends no more, tells those who wait for a set, and is done once none is in use, held or lent: the buffers' memory
+    * may be freed then.
+    */
   def release()(using Ending^, Async^): Unit =
-    val all = synchronized:
-      closed = true
-      ArrayList(out.values)
-    all.add(lending)
-    all.forEach(_.end())
-    all.forEach(_.close())
+    uses.end()
+    own.release()
+    uses.close()
 
 private[async] object Buffers:
 
@@ -111,21 +103,22 @@ private[async] object Buffers:
   )(allocate: Int ->{s} ByteBuffer): Buffers^{s} =
     Scope.open(new Buffers(bufferSize, sets, perSet)(allocate))
 
-/** A set of a pool's buffers, until it is ended: by whoever has it, or by the pool, as its own scope ends. What is done
-  * with the buffers is done in `use`, by any number at once, and none is begun after the end. They are the pool's again
-  * once this has ended and nothing is using them, and not before: a read that is under way as its connection's scope
-  * ends, begun by one who does not end with it, goes on with a buffer that is nobody else's.
+/** A set of a pool's buffers, until its scope ends, or the pool's does. What is done with the buffers is done in `use`,
+  * by any number at once, and none is begun after the end. They are the pool's again once this has ended and nothing is
+  * using them, and not before: a read that is under way as its connection's scope ends, begun by one who does not end
+  * with it, goes on with a buffer that is nobody else's.
   *
   * Whose turn it is with one of them is for whoever uses it to say, as with a `Semaphore`.
   */
-private[async] final class Held private[streams] (set: Held.Set, private[async] val uses: Uses)(using
+private[async] final class Held private[streams] (set: Held.Set, uses: Uses, ofPool: Uses)(using
     Opening^
 ) extends Resource:
 
   /** Does `f`, which uses the buffers, and under capture checking keeps none of them. Fails, with a
     * `ClosedChannelException`, once this has ended: they may be another's then.
     */
-  def use[A](f: (set: Held.Set^) => A): A = uses.use(f(set))(throw new ClosedChannelException())
+  def use[A](f: (set: Held.Set^) => A): A =
+    ofPool.use(uses.use(f(set))(throw new ClosedChannelException()))(throw new ClosedChannelException())
 
   def release()(using Ending^, Async^): Unit = uses.end()
 

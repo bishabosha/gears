@@ -43,22 +43,34 @@ class HeldBuffersBehavior extends munit.FunSuite {
     })
   }
 
+  /** A use of `held`, under way once this is made and until `done` is complete, by one who does not end with its scope.
+    * `buffer` is the set's first.
+    */
+  private final class InUse(held: Held)(using Async.Spawn):
+    private val begun = Future.Promise[ByteBuffer]()
+    val done = Future.Promise[Unit]()
+    val over = Future(held.use { set =>
+      begun.complete(Success(set(0)))
+      done.asFuture.await
+    })
+    val buffer = begun.asFuture.await
+
   test("a set in use as its scope ends is another's once that is over, and is used no more") {
     Async.fromSync(Scope {
+      val outside = summon[Async.Spawn]
       val pool = Buffers.open(16, sets = 1, perSet = 1)(ByteBuffer.allocate)
-      val (held, used) = Scope:
+      val (held, use) = Scope:
         val held = pool.hold()
-        held.uses.enter()
-        (held, held.use(_(0)))
+        (held, InUse(held)(using outside))
       intercept[ClosedChannelException](held.use(_ => ()))
       val next = Future(Scope(pool.hold().use(_(0))))
       gears.async.AsyncOperations.sleep(50)
       val early = next.poll()
       assert(early.isEmpty, "lent while it was in use")
-      used.position(3)
-      held.uses.leave()
+      use.buffer.position(3)
+      use.done.complete(Success(()))
       val lent = next.await
-      assert(lent eq used)
+      assert(lent eq use.buffer)
       assertEquals(lent.position(), 0)
     })
   }
@@ -79,8 +91,7 @@ class HeldBuffersBehavior extends munit.FunSuite {
       val pool = own.pool
       Scope:
         val (one, other) = (pool.hold(), pool.hold())
-        one.uses.enter()
-        other.uses.enter()
+        val (ofOne, ofOther) = (InUse(one), InUse(other))
         val waiter = Future(Scope(pool.hold().use(_(0).capacity())))
         gears.async.AsyncOperations.sleep(50)
         own.end.complete(Success(()))
@@ -88,11 +99,11 @@ class HeldBuffersBehavior extends munit.FunSuite {
         // Both have ended at once, whichever is waited for.
         intercept[ClosedChannelException](one.use(_ => ()))
         intercept[ClosedChannelException](other.use(_ => ()))
-        one.uses.leave()
+        ofOne.done.complete(Success(()))
         gears.async.AsyncOperations.sleep(50)
         val early = own.ended.poll()
         assert(early.isEmpty, "closed with a set in use")
-        other.uses.leave()
+        ofOther.done.complete(Success(()))
         own.ended.await
         val told = waiter.awaitResult
         assert(told.failed.toOption.exists(_.isInstanceOf[ClosedChannelException]), told.toString)
