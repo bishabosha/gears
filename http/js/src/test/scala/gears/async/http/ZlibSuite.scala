@@ -5,7 +5,8 @@ import gears.async.Future
 import gears.async.io.Io
 import gears.async.streams.Bytes
 
-/** Node's `zlib`, whose streams are done with a piece some time after they were given it. */
+import java.nio.ByteBuffer
+
 class ZlibSuite extends IoSuite:
 
   test("a piece is whole, also after one whose writer was cancelled before the stream was done with it") {
@@ -18,14 +19,14 @@ class ZlibSuite extends IoSuite:
         var made: Bytes = Bytes.empty
         val writing = Future:
           begun.complete(scala.util.Success(()))
-          made = coder(first)
+          made = coder(ByteBuffer.wrap(first))
         begun.asFuture.await
         writing.cancel()
         writing.awaitResult: Unit
-        val both = made ++ coder(second)
+        val both = made ++ coder(ByteBuffer.wrap(second))
         val reader = Zlib.inflater()
         val read =
-          try reader(both.toArray).toArray
+          try both.lend(reader(_)).toArray
           finally reader.close()
         assertEquals(read.length, first.length + second.length)
         assert(java.util.Arrays.equals(read, first ++ second))

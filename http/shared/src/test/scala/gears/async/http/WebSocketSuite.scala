@@ -86,6 +86,46 @@ class WebSocketSuite extends IoSuite:
       assertEquals(closing, "880703e9676f696e67")
   }
 
+  test("a long frame is whole however it was cut, with what follows it, and after a reader that was cancelled") {
+    inScope:
+      val long = Array.tabulate[Byte](40_000)(i => (i * 31 % 251).toByte)
+      val mask = hex("37fa213d")
+      val masked = Array.tabulate[Byte](long.length)(i => (long(i) ^ mask(i % 4)).toByte)
+      val frame = hex("82 fe 9c40") ++ mask ++ masked
+      val sent = frame ++ hex("81 82 00000000 6869") ++ frame ++ hex("81 82 00000000 6f6b")
+      // In pieces that end within a head, at its end, within the bytes, and in the frame after.
+      for size <- List(3, 8, 5_007, 5_008, 39_999, 40_009, sent.length) do
+        val (ours, theirs) = pair()
+        val socket = opened(ours, client = false, None, 1 << 20)
+        val writing = Future(sent.grouped(size).foreach(piece => theirs.write(Bytes.wrap(piece))))
+        for after <- List("hi", "ok") do
+          val bytes = socket.receive()
+          assert(java.util.Arrays.equals(bytes.asInstanceOf[Binary].bytes, long), s"cut at every $size")
+          val next = socket.receive()
+          assertEquals(next, Text(after))
+        writing.await
+      // One that ends part of the way.
+      for size <- List(100, 10_000) do
+        val (ours, theirs) = pair()
+        val socket = opened(ours, client = false, None, 1 << 20)
+        theirs.write(Bytes.wrap(frame.take(size)))
+        theirs.endOfOutput()
+        val failure = intercept[WebSocketException](socket.frames.runToList)
+        assertEquals(failure.code, 1006)
+      // A reader that is cancelled part of the way leaves what has come to the next.
+      val (ours, theirs) = pair()
+      val socket = opened(ours, client = false, None, 1 << 20)
+      theirs.write(Bytes.wrap(frame.take(20_000)))
+      val first = Future(socket.receive())
+      gears.async.AsyncOperations.sleep(50)
+      first.cancel()
+      val cancelled = first.awaitResult
+      assert(cancelled.isFailure)
+      theirs.write(Bytes.wrap(frame.drop(20_000)))
+      val bytes = socket.receive()
+      assert(java.util.Arrays.equals(bytes.asInstanceOf[Binary].bytes, long))
+  }
+
   test("the frames of a socket are a stream of them as they came, and its messages are made of that stream") {
     inScope:
       // A message in two pieces with a ping between them, a whole one, cut anywhere, and then the connection's end.

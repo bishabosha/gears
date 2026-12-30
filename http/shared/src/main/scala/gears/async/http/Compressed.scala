@@ -6,6 +6,7 @@ import gears.async.streams.Scope
 import gears.async.streams.Scope.{Opening, Resource}
 
 import java.io.IOException
+import java.nio.ByteBuffer
 
 import language.experimental.captureChecking
 
@@ -41,7 +42,7 @@ private[http] object Compressed:
       if bytes.isEmpty then Bytes.empty
       else
         size += bytes.size
-        led(coder(bytes.toArray))
+        led(bytes.lend(coder(_)))
 
     /** There is no more: what was still held back, and gzip's check and length. */
     def end()(using Async^): Bytes =
@@ -160,7 +161,7 @@ private[http] object Compressed:
     // What is held, read as deflate: what of it follows deflate's end, where that was in it, is held still.
     private def inflate()(using Async^): Bytes =
       val in = coder.nn
-      val made = in(held.toArray)
+      val made = held.lend(in(_))
       held = if in.ended then held.drop(held.size - in.left) else Bytes.empty
       made
 
@@ -193,24 +194,27 @@ private[http] object Compressed:
   final class Windowed private[Compressed] ()(using Opening^) extends Resource:
     private var coder: Zlib.Coder | Null = null
 
-    def read(bytes: Array[Byte])(using Async^): Bytes =
+    /** What `bytes` come to: those between the position and the limit of a buffer over an array, which is left at its
+      * limit.
+      */
+    def read(bytes: ByteBuffer^)(using Async^): Bytes =
       var out = Bytes.empty
-      var rest = bytes
-      while rest.nonEmpty do
+      while bytes.hasRemaining do
+        val count = bytes.remaining
         var in = coder
         val fresh = in == null
         if in == null then
           in = Zlib.inflater(wrapped = false)
           coder = in
-        out = out ++ in(rest)
-        if !in.ended then rest = Array.emptyByteArray
+        out = out ++ in(bytes.duplicate())
+        if !in.ended then bytes.position(bytes.limit())
         else
           // A final block: what is left of the piece, and what comes after, is a stream of its own.
           val left = in.left
           reset()
           // One that had ended with the piece before may have known of it only now, having read none of this one.
-          if left >= rest.length && fresh then fail("it ends where it begins")
-          rest = java.util.Arrays.copyOfRange(rest, rest.length - left, rest.length)
+          if left >= count && fresh then fail("it ends where it begins")
+          bytes.position(bytes.limit() - left)
       out
 
     /** Frees the window: what is read next begins anew. */

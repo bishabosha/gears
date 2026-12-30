@@ -11,5 +11,8 @@ private[async] object BufferBytes:
     source.get(values)
     values
 
+  /** Copies `count` bytes of `source`, from its position, which is moved past them, into `into` at `at`. */
+  def get(source: ByteBuffer, into: Array[Byte], at: Int, count: Int): Unit = source.get(into, at, count): Unit
+
   /** Puts `size` bytes of `values`, from `offset`, into `dest` at its position, which has room for them. */
   def put(values: Array[Byte], offset: Int, size: Int, dest: ByteBuffer): Unit = dest.put(values, offset, size): Unit

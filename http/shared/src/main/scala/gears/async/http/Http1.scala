@@ -8,6 +8,7 @@ import gears.async.streams.Bytes
 import gears.async.streams.net.Connection
 
 import java.io.IOException
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 
 import language.experimental.captureChecking
@@ -283,6 +284,7 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: By
     */
   private[http] def upgraded(): Connection^{this} = new Connection:
     def readOrNull()(using Async^): Bytes | Null = reader.readOrNull()
+    override private[async] def readBuffer(f: ByteBuffer^ => Unit)(using Async^): Boolean = reader.readBuffer(f)
     def write(bytes: Bytes)(using Async^): Unit = connection.write(bytes)
     def endOfOutput()(using Async^): Unit = connection.endOfOutput()
     def abandon(): Unit = connection.abandon()

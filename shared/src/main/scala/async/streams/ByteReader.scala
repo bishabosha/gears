@@ -2,6 +2,8 @@ package gears.async.streams
 
 import gears.async.Async
 
+import java.nio.ByteBuffer
+
 import language.experimental.captureChecking
 
 /** What a source gives, held until it is asked for: by the count, as a frame's bytes are, or up to a byte that is
@@ -76,3 +78,14 @@ final class ByteReader(source: ByteSource^, already: Bytes = Bytes.empty) extend
     else take(most.toInt)
 
   def readOrNull()(using Async^): Bytes | Null = readOrNull(Long.MaxValue)
+
+  /** Where nothing is held, what is next is lent as the source lends it. */
+  override private[async] def readBuffer(f: ByteBuffer^ => Unit)(using Async^): Boolean =
+    if held.nonEmpty then super.readBuffer(f)
+    else if ended then false
+    else
+      val more = source.readBuffer: bytes =>
+        total += bytes.remaining
+        f(bytes)
+      if !more then ended = true
+      more

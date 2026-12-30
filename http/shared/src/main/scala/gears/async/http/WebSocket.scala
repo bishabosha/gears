@@ -4,6 +4,7 @@ import gears.async.Async
 import gears.async.Semaphore
 import gears.async.Uses
 import gears.async.streams.ByteSource
+import gears.async.streams.BufferBytes
 import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
@@ -70,6 +71,10 @@ final class WebSocket private[http] (
 
   // What has come of the connection and is not yet a whole frame: the reader's.
   private var held = Bytes.empty
+  // The frame whose payload is coming, once enough of that has, and how much of it is there: nothing is held meanwhile.
+  private var coming: Frame | Null = null
+  private var came = 0
+  private var mask = Bytes.empty // that frame's, if it is masked
 
   private val writing = Semaphore(1) // one frame at a time, whoever writes it
   private val masks = new java.util.Random()
@@ -129,7 +134,14 @@ final class WebSocket private[http] (
     * a frame the other end may send ends the socket, as soon as enough of it has come to tell.
     */
   private def parsed()(using Async^): Frame | Null =
-    if held.size < 2 then null
+    val begun = coming
+    if begun != null then
+      if came < begun.payload.length then null
+      else
+        coming = null
+        if mask.nonEmpty then unmask(begun.payload, mask, 0)
+        begun
+    else if held.size < 2 then null
     else
       val first = held(0) & 0xff
       val second = held(1) & 0xff
@@ -157,36 +169,52 @@ final class WebSocket private[http] (
             i += 1
         if kind >= 8 && (length > 125 || !last) then refuse(1002, "A control frame that is long, or in pieces")
         if length > maxMessage then refuse(1009, s"A frame of $length bytes, where $maxMessage is the most")
-        if held.size < head + length then null
+        if held.size < head + length then
+          // The rest is put where it is to be as it comes (`more`). Not before some has: a length alone is no reason to
+          // set as much aside.
+          if (held.size - head) * AheadOfWhole >= length then
+            val payload = new Array[Byte](length.toInt)
+            held.drop(head).copyToArray(payload)
+            came = held.size - head
+            mask = if masked then held.splitAt(head)._1.drop(head - 4) else Bytes.empty
+            held = Bytes.empty
+            coming = new Frame(last, kind, payload, marked)
+          null
         else
           val (frame, rest) = held.splitAt(head + length.toInt)
           val payload = frame.drop(head).toArray
-          if masked then
-            xor(
-              payload,
-              0,
-              payload,
-              0,
-              payload.length,
-              frame(head - 4),
-              frame(head - 3),
-              frame(head - 2),
-              frame(head - 1)
-            )
+          if masked then unmask(payload, frame, head - 4)
           held = rest
           new Frame(last, kind, payload, marked)
+
+  // In place, by the four bytes of `from` that are at `at`.
+  private def unmask(payload: Array[Byte], from: Bytes, at: Int): Unit =
+    xor(payload, 0, payload, 0, payload.length, from(at), from(at + 1), from(at + 2), from(at + 3))
+
+  /** Reads once more, for `parsed`: whether there was more. */
+  private def more()(using Async^): Boolean =
+    val begun = coming
+    if begun == null then
+      val chunk = connection.readOrNull()
+      if chunk != null then held = held ++ chunk
+      chunk != null
+    else
+      connection.readBuffer: bytes =>
+        val count = math.min(bytes.remaining, begun.payload.length - came)
+        BufferBytes.get(bytes, begun.payload, came, count)
+        came += count
+        if bytes.hasRemaining then held = Bytes.fromBuffer(bytes)
+
+  // What has come ends where a frame does, or the connection was cut short.
+  private def between(): Unit =
+    if held.nonEmpty || coming != null then
+      throw new WebSocketException("The connection ended within a frame", 1006)
 
   /** The next frame, read from the connection: `null` if the connection ended where a frame would begin. */
   private def frame()(using Async^): Frame | Null =
     var next = parsed()
-    var ended = false
-    while next == null && !ended do
-      val chunk = connection.readOrNull()
-      if chunk == null then ended = true
-      else
-        held = held ++ chunk
-        next = parsed()
-    if next == null && held.nonEmpty then throw new WebSocketException("The connection ended within a frame", 1006)
+    while next == null && more() do next = parsed()
+    if next == null then between()
     next
 
   /** The frames received, as they come: what the connection reads, cut into frames, each unmasked and as it was sent
@@ -201,10 +229,8 @@ final class WebSocket private[http] (
         emit(next)
         next = parsed()
     whole()
-    for chunk <- connection.reads do
-      held = held ++ chunk
-      whole()
-    if held.nonEmpty then throw new WebSocketException("The connection ended within a frame", 1006)
+    while more() do whole()
+    between()
   }
 
   /** `payload` compressed, as a message's is: flushed, and without the four bytes every flush ends with. The writer's,
@@ -218,7 +244,7 @@ final class WebSocket private[http] (
     if coder == null then
       coder = Zlib.deflater(deflate.nn.bits)
       deflater = coder
-    val made = coder(payload)
+    val made = coder(ByteBuffer.wrap(payload))
     made.take(math.max(0, made.size - 4)).toArray
 
   /** A message's `payload` as it was before it was compressed, which is `maxMessage` bytes at most. */
@@ -226,22 +252,22 @@ final class WebSocket private[http] (
     coding(inflating):
       if !deflate.nn.keepsReceiving then inflater.reset()
     var out = Bytes.empty
-    // A slice at a time, so that what a little comes to is seen before much is made of it.
-    val whole = java.util.Arrays.copyOf(payload, payload.length + 4)
-    whole(payload.length + 2) = 0xff.toByte
-    whole(payload.length + 3) = 0xff.toByte
-    var at = 0
-    while at < whole.length do
-      val until = math.min(whole.length, at + Slice)
+    def slice(bytes: Array[Byte], from: Int, count: Int): Unit =
       val made =
-        try coding(inflating)(inflater.read(java.util.Arrays.copyOfRange(whole, at, until)))
+        try coding(inflating)(inflater.read(ByteBuffer.wrap(bytes, from, count)))
         catch
           case e: IOException =>
             if coders.isEnded then throw e
             refuse(1007, "A message that is not compressed as it says")
       if out.size.toLong + made.size > maxMessage then refuse(1009, s"A message of more than $maxMessage bytes")
       out = out ++ made
-      at = until
+    // A slice at a time, so that what a little comes to is seen before much is made of it.
+    var at = 0
+    while at < payload.length do
+      val count = math.min(Slice, payload.length - at)
+      slice(payload, at, count)
+      at += count
+    slice(Flushed, 0, Flushed.length)
     out.toArray
 
   // Under `writing`: why a frame was not written whole, if one was not.
@@ -479,6 +505,12 @@ object WebSocket:
 
   /** How much of a compressed message is read at a time. */
   private inline val Slice = 4096
+
+  /** How many times as much as has come of a frame may be set aside for it. */
+  private inline val AheadOfWhole = 8L
+
+  /** What every flush ends with, which a compressed message is sent without. */
+  private val Flushed = Array[Byte](0, 0, 0xff.toByte, 0xff.toByte)
 
   // How long a peer has to take in that the socket is closed, as it is released, where writes have no time.
   private val Notice = 2.seconds

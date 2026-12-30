@@ -2,10 +2,12 @@ package gears.async.http
 
 import gears.async.Async
 import gears.async.Future
+import gears.async.streams.BufferBytes
 import gears.async.streams.Bytes
 import gears.async.uninterruptible
 
 import java.io.IOException
+import java.nio.ByteBuffer
 import scala.scalajs.js
 import scala.scalajs.js.typedarray.*
 import scala.util.Failure
@@ -22,9 +24,10 @@ private[http] object Zlib:
   /** Bytes in, and the bytes they come to out, a piece at a time. */
   trait Coder:
     /** What `bytes` come to, with all that came before: everything that can be told of them so far. One that reads
-      * reads no further than the end of what was compressed.
+      * reads no further than the end of what was compressed. They are between the position and the limit of a buffer,
+      * which is read, and not kept.
       */
-    def apply(bytes: Array[Byte])(using Async): Bytes
+    def apply(bytes: ByteBuffer)(using Async): Bytes
 
     /** There is no more. Of one that writes, this is what was still held back; one that reads fails, with an
       * `IOException`, if it has not read the end of what was compressed.
@@ -44,10 +47,6 @@ private[http] object Zlib:
 
     /** Frees what it holds, whether or not it was ended. It may be called more than once. */
     def close(): Unit
-
-  private def buffer(bytes: Array[Byte]): js.Any =
-    val array = bytes.toTypedArray
-    js.Dynamic.global.Buffer.from(array.buffer, array.byteOffset, array.length)
 
   /** One of Node's streams, written and flushed a piece at a time. */
   private final class Streamed(make: () => js.Dynamic, sumIn: Boolean = false, sumOut: Boolean = false) extends Coder:
@@ -75,7 +74,7 @@ private[http] object Zlib:
         val made = make()
         val onData: js.Function1[Uint8Array, Unit] = data =>
           if sumOut then crc = zlib.crc32(data, crc)
-          out = out ++ Bytes.wrap(new Int8Array(data.buffer, data.byteOffset, data.length).toArray)
+          out = out ++ Bytes.wrap(BufferBytes.take(data))
         val onError: js.Function1[js.Dynamic, Unit] = error =>
           if failure == null then failure = new IOException(s"What was compressed cannot be read: ${error.message}")
           settle()
@@ -100,18 +99,19 @@ private[http] object Zlib:
       out = Bytes.empty
       made
 
-    def apply(bytes: Array[Byte])(using Async): Bytes =
-      if bytes.isEmpty then Bytes.empty
+    def apply(bytes: ByteBuffer)(using Async): Bytes =
+      val count = bytes.remaining()
+      if count == 0 then Bytes.empty
       else
-        val piece = buffer(bytes)
+        val piece = BufferBytes.chunkOf(bytes)
         if sumIn then crc = zlib.crc32(piece, crc)
         val made = step { (stream, done) =>
           stream.write(piece)
           stream.flush(SyncFlush, done)
         }
         // How much of this piece it read before its end, where it read that: Node's passes over the rest.
-        if ended then rest = bytes.length - (taken - fed).toInt
-        else fed += bytes.length
+        if ended then rest = count - (taken - fed).toInt
+        else fed += count
         made
 
     def end()(using Async): Bytes =

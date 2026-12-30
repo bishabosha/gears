@@ -5,6 +5,7 @@ import gears.async.streams.Bytes
 
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.nio.ByteBuffer
 import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
@@ -72,12 +73,12 @@ private[http] object RawDeflate:
         throw new IOException(s"zlib would not write deflate over a window of $bits bits: $made")
       open = true
 
-    def apply(bytes: Array[Byte])(using Async): Bytes =
+    def apply(bytes: ByteBuffer)(using Async): Bytes =
       if !open then throw new IOException("The compressor has been closed")
       val result = new ByteArrayOutputStream
       // Read from where the array is: nothing waits, and nothing moves it, between here and the end of the call.
-      stream._1 = if bytes.isEmpty then out else bytes.at(0)
-      stream._2 = bytes.length.toUInt
+      stream._1 = if !bytes.hasRemaining() then out else bytes.array().at(bytes.arrayOffset() + bytes.position())
+      stream._2 = bytes.remaining().toUInt
       var more = true
       while more do
         stream._4 = out
