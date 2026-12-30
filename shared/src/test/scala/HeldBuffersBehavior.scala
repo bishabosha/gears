@@ -31,13 +31,13 @@ class HeldBuffersBehavior extends munit.FunSuite {
     Async.fromSync(Scope {
       var made = 0
       val pool = Buffers.open(16, sets = 1, perSet = 2) { size => made += 1; ByteBuffer.allocate(size) }
-      val sizes = pool.lend: set =>
-        set(0).position(3)
-        (set.size, set(0) ne set(1))
+      val sizes = pool.lend: held =>
+        held.buffers(0).position(3)
+        (held.buffers.size, held.buffers(0) ne held.buffers(1))
       assertEquals(sizes, (2, true))
       val failed = scala.util.Try(pool.lend(_ => throw new IllegalStateException("its user's")))
       assertEquals(failed.failed.map(_.getMessage), Success("its user's"))
-      assertEquals(pool.lend(_(0).position()), 0)
+      assertEquals(pool.lend(_.buffers(0).position()), 0)
       assertEquals(made, 2)
     })
   }

@@ -143,7 +143,7 @@ private[net] object DatagramSocket:
     */
   private final class Parts[H](val socket: H^, held: Held^, buffers: Buffers^):
     private val receivers = Semaphore(1)
-    val incoming: ByteBuffer = held.buffers(0)
+    val incoming: ByteBuffer^{held} = held.buffers(0)
 
     /** Does `receive`, which leaves a packet in `incoming`, and gives what `made` makes of it: one receiver at a time.
       */
@@ -154,11 +154,11 @@ private[net] object DatagramSocket:
           made
 
     /** Sends `bytes` as `send` sends a buffer: one of the pool's, holding them, for as long as that takes. */
-    inline def sending(bytes: Bytes)(inline send: ByteBuffer^ => Unit)(using Async^): Unit =
+    def sending(bytes: Bytes)(send: ByteBuffer^ => Unit)(using Async^): Unit =
       if bytes.size > buffers.bufferSize then
         throw new IllegalArgumentException(s"A packet of ${bytes.size} bytes is more than ${buffers.bufferSize}")
-      buffers.lend: set =>
-        val outgoing = set(0)
+      buffers.lend: held =>
+        val outgoing = held.buffers(0)
         bytes.copyToBuffer(outgoing)
         outgoing.flip()
         send(outgoing)

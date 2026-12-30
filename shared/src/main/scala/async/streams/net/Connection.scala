@@ -114,8 +114,8 @@ object Connection:
       // Two buffers for as long as the connection is open, one for each direction: an op is of one buffer, and each
       // direction has one op.
       val held = buffers.hold()
-      val reader = ByteSource.reading(sock, held.buffers(0), held, reads, endsOnce = true)
-      val writer = ByteSink.writing(sock, held.buffers(1), held)
+      val reader = ByteSource.reading(sock, held, held.buffers(0), reads, endsOnce = true)
+      val writer = ByteSink.writing(sock, held, held.buffers(1))
 
       /** Does `write`: one that is out of time leaves the output cut short. */
       inline def cutting(inline write: Unit): Unit =

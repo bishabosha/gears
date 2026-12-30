@@ -79,7 +79,7 @@ private[tls] abstract class EngineContext(using Opening^) extends Context:
   /** A connection's engine, over `buffers` that are its own for as long as it is used: a client's to the server
     * `serverName`, a server's with none.
     */
-  def engine(serverName: String | Null, buffers: IndexedSeq[ByteBuffer])(using Opening^): Engine
+  def engine(serverName: String | Null, buffers: IndexedSeq[ByteBuffer^])(using Opening^): Engine
 
   final def secure(under: Connection^, serverName: String | Null, pool: (Buffers | Null)^)(using
       io: Io[Interface],

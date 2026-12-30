@@ -252,7 +252,7 @@ private[tls] object Secured:
     * is the connection's own, released after it when the scope ends, or at once if the handshake fails.
     */
   def opened(under: Connection^, pool: Buffers^)(
-      make: IndexedSeq[ByteBuffer] => (Opening^) ?=> Engine
+      make: IndexedSeq[ByteBuffer^] => (Opening^) ?=> Engine
   )(using io: Io[Interface])(using s: Scope^, a: Async^): SecureConnection^{s, under, pool} = Scope.extend:
     // Trusted: the engine's for as long as the connection is, which is opened after them in the same scope.
     val held = pool.hold()

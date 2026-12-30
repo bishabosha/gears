@@ -66,7 +66,7 @@ private[async] final class Buffers private (val bufferSize: Int, val sets: Int, 
   private def back(held: Held, permit: Semaphore.Guard): Unit =
     synchronized:
       out.remove(held)
-      free.push(held.buffers)
+      free.push(held.set)
     permit.release()
 
   /** A set, its buffers cleared, until the scope ends. Waits while all are out. Fails, with a `ClosedChannelException`,
@@ -74,12 +74,12 @@ private[async] final class Buffers private (val bufferSize: Int, val sets: Int, 
     */
   def hold()(using o: Scope^, a: Async^): Held^{o, this} = Scope.bracket[{this}](take())(_.uses.end())
 
-  /** A set, as `hold` gives it, for as long as `f` takes, without a scope: for one read, or one write. `f` keeps none
-    * of its buffers, which nothing checks.
+  /** A set, as `hold` gives it, for as long as `f` takes, without a scope: for one read, or one write. Under
+    * capture checking `f` keeps neither the set nor its buffers.
     */
-  private[streams] inline def lend[A](inline f: IndexedSeq[ByteBuffer] => A)(using Async^): A =
+  private[streams] def lend[A](f: (held: Held^) => A)(using Async^): A =
     val held = take()
-    try held.use(f(held.buffers))
+    try held.use(f(held))
     finally held.uses.end()
 
   /** Lends no more, ends what is out, and is done once none of it is in use: the buffers' memory may be freed then. */
@@ -109,8 +109,13 @@ private[async] object Buffers:
   *
   * Whose turn it is with one of them is for whoever uses it to say, as with a `Semaphore`.
   */
-private[async] final class Held private[streams] (val buffers: IndexedSeq[ByteBuffer], back: Held -> Unit):
+private[async] final class Held private[streams] (private[streams] val set: IndexedSeq[ByteBuffer], back: Held -> Unit):
   private[async] val uses = Uses(() => back(this))
 
   /** Does `body`, which uses the buffers. Fails, with a `ClosedChannelException`, once this has ended. */
   inline def use[A](inline body: A): A = uses.use(body)(throw new ClosedChannelException())
+
+private[async] object Held:
+
+  /** The buffers of `held`, which under capture checking go no further than it does. */
+  extension (held: Held^) def buffers: IndexedSeq[ByteBuffer^{held}] = held.set
