@@ -2,11 +2,11 @@ package gears.async.streams
 
 import gears.async.Async
 import gears.async.Future
-import gears.async.Semaphore
 import gears.async.uninterruptible
 
 import java.util.HashMap
 import java.util.concurrent.CancellationException
+import scala.annotation.tailrec
 import scala.concurrent.duration.FiniteDuration
 import scala.util.{Failure, Success}
 import scala.util.control.NonFatal
@@ -54,11 +54,11 @@ final class Pool[K, R] private (
   /** Per-key state, there while the key has leases or entries. Guarded by the pool's lock. */
   private final class Slot(val key: K):
     @untrackedCaptures var leases = 0 // current, and being made
-    @untrackedCaptures @volatile var single = false // the last resource opened had capacity 1: do not wait on opens
+    @untrackedCaptures var single = false // the last resource opened had capacity 1: do not wait on opens
     // Those that may be leased, the most recently returned first: idle, or of capacity > 1.
     @untrackedCaptures var entries = List.empty[Entry]
-    val opening = Semaphore(1) // to open one that others wait on
-    @untrackedCaptures @volatile var failure: Throwable | Null = null // of the last of those that failed to open
+    // Of one being opened that others wait for: completed as it is open, or with what it failed with.
+    @untrackedCaptures var opening: Future.Promise[Unit] | Null = null
 
   // Guarded by the pool's lock.
   private val slots = HashMap[K, Slot]()
@@ -84,22 +84,42 @@ final class Pool[K, R] private (
     try uninterruptible(living.foreach(_.awaitResult))
     catch case NonFatal(_) => () // no user left to report it to
 
-  /** Leases an entry there is: one leased already that has room, else the most recently returned idle one. Releases
+  /** Leases an entry there is, one leased already that has room, else the most recently returned idle one: or waits for
+    * the one being opened, and looks again. If there is neither it leases a new one, for others to wait for. Releases
     * those idle for too long.
+    *
+    * @return
+    *   the entry, and whether it was there
     */
-  private def find(slot: Slot)(using Async^): Entry | Null =
-    val (found, stale) = synchronized {
+  @tailrec
+  private def find(slot: Slot)(using Async^): (Entry, Boolean) =
+    val (found, ahead, mine, stale) = synchronized {
       val now = System.nanoTime()
       val (stale, fine) = slot.entries.partition(entry => entry.users == 0 && now - entry.since > idle.toNanos)
       val found = fine
         .find(entry => entry.users > 0 && entry.users < capacity(entry.value))
         .orElse(fine.find(_.users == 0))
-      found.foreach(_.users += 1)
+        .orNull
+      if found != null then found.users += 1
       slot.entries = fine.filter(entry => entry.users == 0 || capacity(entry.value) > 1)
-      (found, stale)
+      val ahead = if slot.single then null else slot.opening
+      val mine = if found == null && ahead == null then Future.Promise[Unit]() else null
+      if mine != null && !slot.single then slot.opening = mine
+      (found, ahead, mine, stale)
     }
     close(stale.map(_.living))
-    found.orNull
+    if found != null then (found, true)
+    else if mine != null then
+      val made =
+        try Success(make(slot))
+        catch case e: Throwable => Failure(e)
+      synchronized { if slot.opening eq mine then slot.opening = null }
+      mine.complete(made.map(_ => ()))
+      (made.get, false)
+    else
+      ahead.nn.awaitResult match
+        case Failure(NonFatal(e)) if !e.isInstanceOf[CancellationException] => throw e
+        case _                                                              => find(slot)
 
   /** Leases a new entry. */
   private def make(slot: Slot)(using Async^): Entry =
@@ -162,22 +182,7 @@ final class Pool[K, R] private (
     val slot = enter(key)
     val (entry, reused) =
       try
-        var found = if fresh then null else find(slot)
-        var made: Entry | Null = null
-        if found == null && !fresh && !slot.single then
-          val before = slot.failure
-          slot.opening.withPermit:
-            val failure = slot.failure
-            if failure != null && (failure ne before) then throw failure // of one opened while this waited
-            found = find(slot)
-            if found == null && !slot.single then
-              try made = make(slot)
-              catch
-                case e: CancellationException => throw e
-                case NonFatal(e) =>
-                  slot.failure = e
-                  throw e
-        if found != null then (found, true) else (if made != null then made else make(slot), false)
+        if fresh then (make(slot), false) else find(slot)
       catch
         case e: Throwable =>
           leave(slot)
