@@ -4,6 +4,7 @@ import gears.async.Async
 import gears.async.io.Interface
 import gears.async.io.Io
 import gears.async.streams.Buffers
+import gears.async.streams.Held
 import gears.async.streams.Scope
 import gears.async.streams.Scope.{Opening, Resource}
 import gears.async.streams.net.Connection
@@ -79,11 +80,11 @@ private[tls] abstract class EngineContext(using Opening^) extends Context:
   /** A connection's engine, over `buffers` that are its own for as long as it is used: a client's to the server
     * `serverName`, a server's with none.
     */
-  def engine(serverName: String | Null, buffers: IndexedSeq[ByteBuffer^])(using Opening^): Engine
+  def engine(serverName: String | Null, buffers: Held.Set^)(using Opening^): Engine
 
   final def secure(under: Connection^, serverName: String | Null, pool: (Buffers | Null)^)(using
       io: Io[Interface],
       s: Scope^,
       a: Async^
   ): SecureConnection^{s, under, pool, this} =
-    Secured.opened(under, pool.nn)(engine(serverName, _))
+    Secured.opened(under, pool.nn)(engine(serverName, _)(using _))

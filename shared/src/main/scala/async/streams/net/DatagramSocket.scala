@@ -143,28 +143,31 @@ private[net] object DatagramSocket:
     */
   private final class Parts[H](val socket: H^, held: Held^, buffers: Buffers^):
     private val receivers = Semaphore(1)
-    val incoming: ByteBuffer^{held} = held.buffers(0)
 
-    /** Does `receive`, which leaves a packet in `incoming`, and gives what `made` makes of it: one receiver at a time.
+    /** The op that receives a packet, made of the buffer it is to be left in. */
+    def receiver[A](make: ByteBuffer^ => A): A = held.use(set => make(set(0)))
+
+    /** Does `receive`, as `receiver` made it, and gives what `made` makes of the packet: one receiver at a time.
       */
-    inline def receiving[A](inline receive: Unit)(inline made: A)(using Async^): A =
+    inline def receiving[A](inline receive: Unit)(inline made: Bytes => A)(using Async^): A =
       receivers.withPermit:
-        held.use:
+        held.use: set =>
           receive
-          made
+          made(received(set(0)))
 
     /** Sends `bytes` as `send` sends a buffer: one of the pool's, holding them, for as long as that takes. */
     def sending(bytes: Bytes)(send: ByteBuffer^ => Unit)(using Async^): Unit =
       if bytes.size > buffers.bufferSize then
         throw new IllegalArgumentException(s"A packet of ${bytes.size} bytes is more than ${buffers.bufferSize}")
-      buffers.lend: held =>
-        val outgoing = held.buffers(0)
+      buffers.lend: set =>
+        val outgoing = set(0)
         bytes.copyToBuffer(outgoing)
         outgoing.flip()
         send(outgoing)
 
-    /** What a receive left in `incoming`, copied: the buffer is for the next packet. */
-    def received(): Bytes = if incoming.hasRemaining() then Bytes.fromBuffer(incoming) else Bytes.empty
+    // Copied: the buffer is for the next packet.
+    private def received(incoming: ByteBuffer^): Bytes =
+      if incoming.hasRemaining() then Bytes.fromBuffer(incoming) else Bytes.empty
 
   private def parts[H <: AnyRef](using
       io: Io[Handles]
@@ -188,12 +191,12 @@ private[net] object DatagramSocket:
   )(using s: Scope^, a: Async^): DatagramSocket[Address]^{s, buffers} = Scope.extend:
     val its = parts(buffers)(open, close)
     val sender = Slot[Address]() // each packet's, written alongside the packet
-    val receiveNext = receiveOp(its.socket, its.incoming, sender)
+    val receiveNext = its.receiver(receiveOp(its.socket, _, sender))
     new DatagramSocket[Address]:
       val address: Address = local(its.socket)
       def maxPacketSize: Int = buffers.bufferSize
       def receive()(using Async^): Datagram[Address] =
-        its.receiving(io.perform(receiveNext))(Datagram(sender.clear(), its.received()))
+        its.receiving(io.perform(receiveNext))(Datagram(sender.clear(), _))
       def send(datagram: Datagram[Address])(using Async^): Unit =
         its.sending(datagram.bytes)(buf => io.perform(sendOp(its.socket, buf, datagram.remote))) // an op each
 
@@ -209,12 +212,12 @@ private[net] object DatagramSocket:
       sendOp: (H^, ByteBuffer^) -> io.Op
   )(using s: Scope^, a: Async^): ConnectedDatagramSocket[Address]^{s, buffers} = Scope.extend:
     val its = parts(buffers)(open, close)
-    val receiveNext = receiveOp(its.socket, its.incoming)
+    val receiveNext = its.receiver(receiveOp(its.socket, _))
     new ConnectedDatagramSocket[Address]:
       val address: Address = local(its.socket)
       val peer: Address = remote(its.socket)
       def maxPacketSize: Int = buffers.bufferSize
       def receive()(using Async^): Bytes =
-        its.receiving(io.perform(receiveNext))(its.received())
+        its.receiving(io.perform(receiveNext))(identity)
       def send(bytes: Bytes)(using Async^): Unit =
         its.sending(bytes)(buf => io.perform(sendOp(its.socket, buf))) // an op for each packet

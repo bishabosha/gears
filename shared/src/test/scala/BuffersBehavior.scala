@@ -18,13 +18,13 @@ class BuffersBehavior extends munit.FunSuite {
       val buffers = Buffers.open(64, sets = 2, perSet = 1) { capacity => made += 1; ByteBuffer.allocate(capacity) }
       var first: ByteBuffer | Null = null
       Scope {
-        val buf = buffers.hold().buffers(0)
+        val buf = buffers.hold().use(_(0))
         assertEquals((buf.position(), buf.limit(), buf.capacity()), (0, 64, 64))
         buf.put(1.toByte).flip() // left as a read or a write leaves it
         first = buf
       }
       Scope {
-        val buf = buffers.hold().buffers(0)
+        val buf = buffers.hold().use(_(0))
         assert(buf eq first)
         assertEquals((buf.position(), buf.limit()), (0, 64))
       }
@@ -38,13 +38,13 @@ class BuffersBehavior extends munit.FunSuite {
       val release = Future.Promise[Unit]()
       val held = Future.Promise[Unit]()
       val holder = Future(Scope {
-        val (a, b) = (buffers.hold().buffers(0), buffers.hold().buffers(0))
+        val (a, b) = (buffers.hold().use(_(0)), buffers.hold().use(_(0)))
         assert(a ne b)
         held.complete(Success(()))
         release.asFuture.await
       })
       held.asFuture.await
-      val waiter = Future(Scope { buffers.hold().buffers(0); "borrowed" })
+      val waiter = Future(Scope { buffers.hold().use(_(0)); "borrowed" })
       sleep(50)
       assert(waiter.poll().isEmpty, "borrowed a third of two")
       release.complete(Success(()))
@@ -58,16 +58,16 @@ class BuffersBehavior extends munit.FunSuite {
       val buffers = Buffers.open(16, sets = 1, perSet = 1)(ByteBuffer.allocate)
       val release = Future.Promise[Unit]()
       val held = Future.Promise[Unit]()
-      val holder = Future(Scope { buffers.hold().buffers(0); held.complete(Success(())); release.asFuture.await })
+      val holder = Future(Scope { buffers.hold().use(_(0)); held.complete(Success(())); release.asFuture.await })
       held.asFuture.await
-      val waiter = Future(Scope { buffers.hold().buffers(0); () })
+      val waiter = Future(Scope { buffers.hold().use(_(0)); () })
       sleep(50)
       waiter.cancel()
       val held1 = waiter.awaitResult.isFailure
       assert(held1)
       release.complete(Success(()))
       holder.await
-      assertEquals(Scope(buffers.hold().buffers(0).capacity()), 16)
+      assertEquals(Scope(buffers.hold().use(_(0).capacity())), 16)
     })
   }
 
@@ -78,10 +78,10 @@ class BuffersBehavior extends munit.FunSuite {
         if failing then throw new IllegalStateException("no memory")
         ByteBuffer.allocate(capacity)
       }
-      val failed = scala.util.Try(Scope(buffers.hold().buffers(0).capacity()))
+      val failed = scala.util.Try(Scope(buffers.hold().use(_(0).capacity())))
       assertEquals(failed.failed.map(_.getMessage), Success("no memory"))
       failing = false
-      val next = Future(Scope(buffers.hold().buffers(0).capacity()))
+      val next = Future(Scope(buffers.hold().use(_(0).capacity())))
       for _ <- 1 to 100 if next.poll().isEmpty do sleep(10)
       val made = next.poll()
       next.cancel()

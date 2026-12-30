@@ -76,8 +76,8 @@ object file:
 
       def read(offset: Long, max: Int)(using Async^): Bytes =
         require(offset >= 0 && max >= 0, s"An offset and a length are not negative: $offset, $max")
-        pool.lend: held =>
-          val buf = held.buffers(0)
+        pool.lend: set =>
+          val buf = set(0)
           var read: Bytes = Bytes.empty
           var atEnd = false
           while !atEnd && read.size < max do
@@ -91,8 +91,8 @@ object file:
 
       def write(offset: Long, bytes: Bytes)(using Async^): Unit =
         require(offset >= 0, s"An offset is not negative: $offset")
-        pool.lend: held =>
-          val buf = held.buffers(0)
+        pool.lend: set =>
+          val buf = set(0)
           var at = offset
           var rest = bytes
           while rest.nonEmpty do

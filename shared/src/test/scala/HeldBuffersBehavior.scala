@@ -16,13 +16,14 @@ class HeldBuffersBehavior extends munit.FunSuite {
       val pool = Buffers.open(16, sets = 1, perSet = 2) { size => made += 1; ByteBuffer.allocate(size) }
       Scope:
         val held = pool.hold()
-        assert(held.buffers(0) ne held.buffers(1))
-        val another = Future(Scope(pool.hold().buffers(0).capacity()))
+        val apart = held.use(set => set(0) ne set(1))
+        assert(apart)
+        val another = Future(Scope(pool.hold().use(_(0).capacity())))
         gears.async.AsyncOperations.sleep(50)
         val early = another.poll()
         assert(early.isEmpty, "lent a second of one")
         another.cancel()
-      assertEquals(Scope(pool.hold().buffers(0).capacity()), 16)
+      assertEquals(Scope(pool.hold().use(_(0).capacity())), 16)
       assertEquals(made, 2)
     })
   }
@@ -31,13 +32,13 @@ class HeldBuffersBehavior extends munit.FunSuite {
     Async.fromSync(Scope {
       var made = 0
       val pool = Buffers.open(16, sets = 1, perSet = 2) { size => made += 1; ByteBuffer.allocate(size) }
-      val sizes = pool.lend: held =>
-        held.buffers(0).position(3)
-        (held.buffers.size, held.buffers(0) ne held.buffers(1))
-      assertEquals(sizes, (2, true))
+      val apart = pool.lend: set =>
+        set(0).position(3)
+        set(0) ne set(1)
+      assert(apart)
       val failed = scala.util.Try(pool.lend(_ => throw new IllegalStateException("its user's")))
       assertEquals(failed.failed.map(_.getMessage), Success("its user's"))
-      assertEquals(pool.lend(_.buffers(0).position()), 0)
+      assertEquals(pool.lend(_(0).position()), 0)
       assertEquals(made, 2)
     })
   }
@@ -45,19 +46,19 @@ class HeldBuffersBehavior extends munit.FunSuite {
   test("a set in use as its scope ends is another's once that is over, and is used no more") {
     Async.fromSync(Scope {
       val pool = Buffers.open(16, sets = 1, perSet = 1)(ByteBuffer.allocate)
-      val held = Scope:
+      val (held, used) = Scope:
         val held = pool.hold()
         held.uses.enter()
-        held
-      intercept[ClosedChannelException](held.use(()))
-      val next = Future(Scope(pool.hold().buffers(0)))
+        (held, held.use(_(0)))
+      intercept[ClosedChannelException](held.use(_ => ()))
+      val next = Future(Scope(pool.hold().use(_(0))))
       gears.async.AsyncOperations.sleep(50)
       val early = next.poll()
       assert(early.isEmpty, "lent while it was in use")
-      held.buffers(0).position(3)
+      used.position(3)
       held.uses.leave()
       val lent = next.await
-      assert(lent eq held.buffers(0))
+      assert(lent eq used)
       assertEquals(lent.position(), 0)
     })
   }
@@ -80,13 +81,13 @@ class HeldBuffersBehavior extends munit.FunSuite {
         val (one, other) = (pool.hold(), pool.hold())
         one.uses.enter()
         other.uses.enter()
-        val waiter = Future(Scope(pool.hold().buffers(0).capacity()))
+        val waiter = Future(Scope(pool.hold().use(_(0).capacity())))
         gears.async.AsyncOperations.sleep(50)
         own.end.complete(Success(()))
         gears.async.AsyncOperations.sleep(50)
         // Both have ended at once, whichever is waited for.
-        intercept[ClosedChannelException](one.use(()))
-        intercept[ClosedChannelException](other.use(()))
+        intercept[ClosedChannelException](one.use(_ => ()))
+        intercept[ClosedChannelException](other.use(_ => ()))
         one.uses.leave()
         gears.async.AsyncOperations.sleep(50)
         val early = own.ended.poll()
@@ -95,7 +96,7 @@ class HeldBuffersBehavior extends munit.FunSuite {
         own.ended.await
         val told = waiter.awaitResult
         assert(told.failed.toOption.exists(_.isInstanceOf[ClosedChannelException]), told.toString)
-      intercept[ClosedChannelException](Scope(pool.hold().buffers(0).capacity()))
+      intercept[ClosedChannelException](Scope(pool.hold().use(_(0).capacity())))
   }
 
   test("a pool whose scope ends does not wait for what is only held") {
@@ -105,6 +106,6 @@ class HeldBuffersBehavior extends munit.FunSuite {
         val held = own.pool.hold()
         own.end.complete(Success(()))
         own.ended.await
-        intercept[ClosedChannelException](held.use(()))
+        intercept[ClosedChannelException](held.use(_ => ()))
   }
 }
