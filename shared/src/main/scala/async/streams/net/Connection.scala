@@ -16,7 +16,10 @@ import gears.async.streams.acquireWithin
 
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.TimeoutException
+import scala.concurrent.duration.*
 
 import language.experimental.captureChecking
 
@@ -59,7 +62,7 @@ trait Connection extends ByteSource with ByteSink:
     * the connection is as it was. For a peer that is waited on only so long: a server for its answer, by a client. It
     * is the read's own time, of the backend's, and costs nothing while reads have something.
     */
-  def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit
+  def readWithin(limit: FiniteDuration | Null): Unit
 
   /** Gives the reads of the connection from here on until `nanoTime`, on `System.nanoTime`'s clock, between them: for
     * an exchange of several reads that has a time for the whole of it, as a handshake has, which a peer that sends a
@@ -77,12 +80,12 @@ trait Connection extends ByteSource with ByteSink:
     * it may have gone: the connection is no longer one to write to, and is reset when it is closed, so that the peer
     * does not read what it has as the whole.
     */
-  def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit
+  def writeWithin(limit: FiniteDuration | Null): Unit
 
   /** What `writeWithin` gave it last, or `null`, also where that is not known: for who would give it a time only where
     * it has none.
     */
-  private[async] def writeLimit: scala.concurrent.duration.FiniteDuration | Null = null
+  private[async] def writeLimit: FiniteDuration | Null = null
 
 object Connection:
 
@@ -95,7 +98,7 @@ object Connection:
     Scope.extend:
       // The socket first, so that it is closed whatever becomes of the rest, and after the buffers are given back.
       // How it is to be closed: 0 as one whose peer is told its end and heard to its own, 1 at once, 2 with a reset.
-      val leaving = java.util.concurrent.atomic.AtomicInteger(0)
+      val leaving = AtomicInteger(0)
       val reads = Semaphore(1) // whose turn it is to read: closing it takes one too
       val sock = Scope.bracket(open) { sock =>
         leaving.get() match
@@ -106,69 +109,53 @@ object Connection:
             catch case _: IOException => () // gone already: closed all the same
             io.perform(io.ops.close(sock))
       }
-      over(buffers, sock, reads, how => leaving.accumulateAndGet(how, math.max(_, _)): Unit)
+      def leave(how: Int): Unit = leaving.accumulateAndGet(how, math.max(_, _)): Unit
+      // Two buffers for as long as the connection is open, one for each direction: an op is of one buffer, and each
+      // direction has one op.
+      val held = buffers.hold()
+      val reader = ByteSource.reading(sock, held.buffers(0), held, reads, endsOnce = true)
+      val writer = ByteSink.writing(sock, held.buffers(1), held)
 
-  /** A connection over `sock`, which is the caller's to close, after this scope's buffers are given back. */
-  private def over(using
-      io: Io[StreamSockets]
-  )(buffers: Buffers^, sock: io.ops.Connection^, reads: Semaphore, leaving: Int -> Unit)(using
-      o: Scope^,
-      a: Async^
-  ): Connection^{o, sock, buffers} =
-    // Two buffers for as long as the connection is open, one for each direction: an op is of one buffer, and each
-    // direction has one op.
-    val held = buffers.hold()
-    val reader = ByteSource.reading(sock, held.buffers(0), held, reads, endsOnce = true)
-    val writer = ByteSink.writing(sock, held.buffers(1), held)
-    new Connection {
-      def readOrNull()(using Async^): Bytes | Null = reader.readOrNull()
-      def write(bytes: Bytes)(using Async^): Unit =
-        try writer.write(bytes)
+      /** Does `write`: one that is out of time leaves the output cut short. */
+      inline def cutting(inline write: Unit): Unit =
+        try write
         catch
-          case e: java.util.concurrent.TimeoutException =>
-            leaving(2)
+          case e: TimeoutException =>
+            leave(2)
             throw e
-      override private[async] def readBuffer(f: ByteBuffer^ => Unit)(using Async^): Boolean = reader.readBuffer(f)
-      override private[async] def writeBuffer(src: ByteBuffer^)(using Async^): Unit =
-        try writer.writeBuffer(src)
-        catch
-          case e: java.util.concurrent.TimeoutException =>
-            leaving(2)
-            throw e
-      @volatile private var writesHave: scala.concurrent.duration.FiniteDuration | Null = null
-      def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit =
-        writesHave = limit
-        writer.within(limit)
-      override private[async] def writeLimit: scala.concurrent.duration.FiniteDuration | Null = writesHave
-      def endOfOutput()(using Async^): Unit = writer.once(io.perform(io.ops.shutdownOutput(sock)))
-      def abandon(): Unit = leaving(1)
-      def reset(): Unit = leaving(2)
-      def localAddress: IpSocketAddress | UnixAddress = io.ops.localAddress(sock)
-      def peerAddress: IpSocketAddress | UnixAddress = io.ops.peerAddress(sock)
-      def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = reader.within(limit)
-      def readUntil(nanoTime: Long): Unit = reader.until(nanoTime)
-    }
 
-  /** How long a graceful close waits for the peer's end, by default. */
-  private val Linger: scala.concurrent.duration.FiniteDuration = scala.concurrent.duration.FiniteDuration(2, "s")
+      new Connection:
+        def readOrNull()(using Async^): Bytes | Null = reader.readOrNull()
+        def write(bytes: Bytes)(using Async^): Unit = cutting(writer.write(bytes))
+        override private[async] def readBuffer(f: ByteBuffer^ => Unit)(using Async^): Boolean = reader.readBuffer(f)
+        override private[async] def writeBuffer(src: ByteBuffer^)(using Async^): Unit = cutting(writer.writeBuffer(src))
+        def writeWithin(limit: FiniteDuration | Null): Unit = writer.within(limit)
+        override private[async] def writeLimit: FiniteDuration | Null = writer.limit
+        def endOfOutput()(using Async^): Unit = writer.once(io.perform(io.ops.shutdownOutput(sock)))
+        def abandon(): Unit = leave(1)
+        def reset(): Unit = leave(2)
+        def localAddress: IpSocketAddress | UnixAddress = io.ops.localAddress(sock)
+        def peerAddress: IpSocketAddress | UnixAddress = io.ops.peerAddress(sock)
+        def readWithin(limit: FiniteDuration | Null): Unit = reader.within(limit)
+        def readUntil(nanoTime: Long): Unit = reader.until(nanoTime)
 
-  private def shutdownOutput(using io: Io[StreamSockets])(handle: io.ops.Connection^)(using Async^): Unit =
-    io.perform(io.ops.shutdownOutput(handle))
+  /** How long a graceful close waits for the peer's end. */
+  private val Linger: FiniteDuration = 2.seconds
 
-  private[net] def closeGracefully(using
+  private def closeGracefully(using
       io: Io[StreamSockets]
-  )(handle: io.ops.Connection^, reads: Semaphore, timeout: scala.concurrent.duration.FiniteDuration = Linger)(using
+  )(handle: io.ops.Connection^, reads: Semaphore)(using
       Async^
   ): Unit =
     try {
       // The connection's own `endOfOutput` may have done this already, which some backends report as a failure: the
       // peer's end is waited for all the same.
-      try shutdownOutput(handle)
+      try io.perform(io.ops.shutdownOutput(handle))
       catch case _: IOException => ()
-      val deadline = System.nanoTime() + timeout.toNanos
+      val deadline = System.nanoTime() + Linger.toNanos
       // A read that is under way still, begun by one who does not end with the scope, is waited for: it has what the
       // peer sends next, or its end, and none begins after it.
-      val mine = reads.acquireWithin(timeout)
+      val mine = reads.acquireWithin(Linger)
       if mine != null then
         try
           // What the peer still sends is read and dropped. Allocated only now, and on the heap: most peers have ended.
@@ -182,7 +169,7 @@ object Connection:
               scratch.clear()
               io.perform(
                 read,
-                scala.concurrent.duration.FiniteDuration(left, java.util.concurrent.TimeUnit.NANOSECONDS)
+                FiniteDuration(left, TimeUnit.NANOSECONDS)
               )
               open = scratch.position() > 0 // a read that adds nothing is the peer's end
             }

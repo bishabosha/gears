@@ -395,7 +395,6 @@ trait StreamServerContract extends ContractSuite {
         }
         Scope {
           val client = tcp.client(connections = 2)(using io)
-          assertEquals(client.connections, 2)
           val release = Future.Promise[Unit]()
           val first = Future(Scope {
             val server = client.connect(address)

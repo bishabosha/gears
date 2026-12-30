@@ -118,39 +118,34 @@ object ByteSource:
       else
         val within = limit
         if within == null then io.perform(readOp) else io.perform(readOp, within)
+
+    /** Reads once, in a turn of its own: `some`, with what came in `buf`, or `none` at the end. */
+    inline def next[A](inline none: A)(inline some: A)(using Async^): A =
+      reading.withPermit:
+        if atEnd then none
+        else
+          held.use:
+            buf.clear()
+            readSome()
+            buf.flip()
+            if buf.hasRemaining then some
+            else // a read that adds nothing is the end
+              atEnd = endsOnce
+              none
+
     new Timed:
       def within(limit0: FiniteDuration | Null): Unit =
         limit = limit0
         by = 0L
       def until(nanoTime: Long): Unit = by = if nanoTime == 0L then 1L else nanoTime
 
-      def readOrNull()(using Async^): Bytes | Null =
-        reading.withPermit:
-          if atEnd then null
-          else
-            held.use:
-              buf.clear()
-              readSome()
-              buf.flip()
-              if buf.hasRemaining then Bytes.fromBuffer(buf) // copied: the buffer is for the next read
-              else // a read that adds nothing is the end
-                atEnd = endsOnce
-                null
+      // Copied: the buffer is for the next read.
+      def readOrNull()(using Async^): Bytes | Null = next[Bytes | Null](null)(Bytes.fromBuffer(buf))
 
       override private[async] def readBuffer(f: ByteBuffer^ => Unit)(using Async^): Boolean =
-        reading.withPermit:
-          if atEnd then false
-          else
-            held.use:
-              buf.clear()
-              readSome()
-              buf.flip()
-              if buf.hasRemaining then
-                f(buf)
-                true
-              else
-                atEnd = endsOnce
-                false
+        next(false):
+          f(buf)
+          true
 
 object ByteSink:
 
@@ -167,6 +162,9 @@ object ByteSink:
       */
     def within(limit: FiniteDuration | Null): Unit
 
+    /** What `within` gave it last, or `null`. */
+    def limit: FiniteDuration | Null
+
   /** What is written to `handle` from `buf`, one of those `held`: one write op, performed by one writer at a time, a
     * buffer's worth at a time. A write once `held` has ended fails, with a `ClosedChannelException`.
     */
@@ -181,51 +179,52 @@ object ByteSink:
     // that writes from a buffer of its own does: with the turn.
     var lentFrom: ByteBuffer | Null = null
     var lentOp: (io.ops.Op & gears.async.io.Repeatable) | Null = null
-    @volatile var limit: FiniteDuration | Null = null
+    @volatile var allowed: FiniteDuration | Null = null
     def some(op: io.ops.Op)(using Async^): Unit =
-      val within = limit
-      if within == null then io.perform(op) else io.perform(op, within)
+      val limit = allowed
+      if limit == null then io.perform(op) else io.perform(op, limit)
+
+    /** Does `body` in a turn of its own, using what is held, where nothing was cut short before it. */
+    inline def turn(inline body: Unit)(using Async^): Unit =
+      writing.withPermit:
+        val failed = broken
+        if failed != null then throw failed
+        held.use(body)
+
+    /** Does `body`, which writes a chunk: if it fails, some of that may have gone and some not. */
+    inline def whole(inline body: Unit): Unit =
+      try body
+      catch
+        case e: Throwable =>
+          broken = e match
+            case io: IOException => io
+            case other           => new IOException("An earlier write did not finish", other)
+          throw e
+
     new Timed:
-      def within(limit0: FiniteDuration | Null): Unit = limit = limit0
+      def within(limit: FiniteDuration | Null): Unit = allowed = limit
+      def limit: FiniteDuration | Null = allowed
 
       def write(bytes: Bytes)(using Async^): Unit =
-        writing.withPermit:
-          val failed = broken
-          if failed != null then throw failed
-          held.use:
+        turn:
+          whole:
             var rest = bytes
-            try
-              while rest.nonEmpty do // a chunk of any size, a buffer's worth at a time
-                val (now, later) = rest.splitAt(buf.capacity())
-                buf.clear()
-                now.copyToBuffer(buf)
-                buf.flip()
-                while buf.hasRemaining() do some(writeOp) // a write may take only part of what remains
-                rest = later
-            catch
-              case e: Throwable =>
-                // Some of the chunk may have gone and some not.
-                broken = e match
-                  case io: IOException => io
-                  case other           => new IOException("An earlier write did not finish", other)
-                throw e
+            while rest.nonEmpty do // a chunk of any size, a buffer's worth at a time
+              val (now, later) = rest.splitAt(buf.capacity())
+              buf.clear()
+              now.copyToBuffer(buf)
+              buf.flip()
+              while buf.hasRemaining() do some(writeOp) // a write may take only part of what remains
+              rest = later
 
       override private[async] def writeBuffer(src: ByteBuffer^)(using Async^): Unit =
-        writing.withPermit:
-          val failed = broken
-          if failed != null then throw failed
-          held.use:
-            if lentFrom ne src then
-              lentOp = io.ops.write(handle, src)
-              lentFrom = unsafeAssumePure(src) // kept to tell whether the next write is from the same one
-            val op = lentOp.nn
-            try while src.hasRemaining() do some(op)
-            catch
-              case e: Throwable =>
-                broken = e match
-                  case io: IOException => io
-                  case other           => new IOException("An earlier write did not finish", other)
-                throw e
+        turn:
+          if lentFrom ne src then
+            lentOp = io.ops.write(handle, src)
+            lentFrom = unsafeAssumePure(src) // kept to tell whether the next write is from the same one
+          val op = lentOp.nn
+          whole:
+            while src.hasRemaining() do some(op)
 
       def once(body: Async^ ?=> Unit)(using Async^): Unit =
         writing.withPermit:

@@ -100,7 +100,7 @@ class HeldBuffersBehavior extends munit.FunSuite {
       intercept[ClosedChannelException](pool.lend(_.capacity()))
   }
 
-  test("a pool is not closed while a buffer of it is being made, and lends none that was") {
+  test("a pool that ends as a buffer of it is being made waits for whoever that is for, and lends no more") {
     Async.fromSync(Scope {
       // Ended from within the making of a buffer, which is when there is none yet that is in use.
       var ending: () => Boolean = () => false
@@ -112,9 +112,10 @@ class HeldBuffersBehavior extends munit.FunSuite {
       ending = () =>
         pool.sets.uses.end()
         pool.sets.uses.isOver
-      intercept[ClosedChannelException](pool.lend(_ => ()))
-      assertEquals(over, false)
+      val overInUse = pool.lend(_ => pool.sets.uses.isOver)
+      assertEquals((over, overInUse), (false, false))
       assertEquals(pool.sets.uses.isOver, true)
+      intercept[ClosedChannelException](pool.lend(_ => ()))
     })
   }
 

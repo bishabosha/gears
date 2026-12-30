@@ -33,32 +33,24 @@ private[async] final class Buffers private (val bufferSize: Int, val count: Int,
 
   private[streams] val sets = Lending[Array[ByteBuffer | Null]](count)(Buffers.empty(each))
 
-  /** A set, with all its buffers, cleared: the caller's to give back. The pool is in use while any is made. */
-  private def filled()(using Async^): sets.Loan =
+  /** A set, with all its buffers, cleared, and in use, until `over`. */
+  private[streams] def taken()(using Async^): sets.Loan =
     val loan = sets.take()
     if loan == null then throw new ClosedChannelException()
-    try
-      val set = loan.value
-      if !sets.uses.enter() then throw new ClosedChannelException()
-      try
-        for i <- set.indices do
-          val made = set(i)
-          // One that cannot be made is made by the next who has the set.
-          if made == null then set(i) = allocate(bufferSize) else made.clear(): Unit
-      finally sets.uses.leave()
-      loan
-    catch
-      case e: Throwable =>
-        loan.giveBack()
-        throw e
-
-  /** As `filled`, and in use, until `over`. */
-  private[streams] def lending()(using Async^): sets.Loan =
-    val loan = filled()
     if !sets.uses.enter() then
       loan.giveBack()
       throw new ClosedChannelException()
-    loan
+    try
+      val set = loan.value
+      for i <- set.indices do
+        val made = set(i)
+        // One that cannot be made is made by the next who has the set.
+        if made == null then set(i) = allocate(bufferSize) else made.clear(): Unit
+      loan
+    catch
+      case e: Throwable =>
+        over(loan)
+        throw e
 
   private[streams] def over(loan: sets.Loan): Unit =
     loan.giveBack()
@@ -68,13 +60,16 @@ private[async] final class Buffers private (val bufferSize: Int, val count: Int,
     * Waits while all are out. Fails, with a `ClosedChannelException`, once the pool is closed.
     */
   private[streams] inline def lend[A](inline f: ByteBuffer^ => A)(using Async^): A =
-    val loan = lending()
+    val loan = taken()
     try f(loan.value(0).nn)
     finally over(loan)
 
   /** A set, until the scope ends, for whoever says when it is using it: see `Held`. Waits while all of them are out. */
   def hold()(using o: Scope^, a: Async^): Held^{o, this} =
-    Resource.open[{this}](new Held(filled(), sets.uses))
+    Resource.open[{this}]:
+      val loan = taken()
+      sets.uses.leave() // held, and not in use
+      new Held(loan, sets.uses)
 
   /** Lends no more, ends what is held of it, and is done once none of it is in use: the buffers' memory may be freed
     * then.

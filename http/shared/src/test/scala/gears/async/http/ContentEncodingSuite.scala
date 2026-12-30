@@ -16,6 +16,10 @@ import gears.async.tls.TlsFixtures
 import java.io.IOException
 import scala.concurrent.duration.*
 
+/** `bytes` compressed as `coding`, in one piece. */
+def encoded(coding: String, bytes: Array[Byte])(using Async): Array[Byte] =
+  ContentEncoding.encode(coding)(Stream(Bytes.wrap(bytes))).runToList.reduce(_ ++ _).toArray
+
 /** Bodies compressed on their way: as bytes, and between a server and a client over TCP on the loopback. They run over
   * the backend, since on Node what compresses is waited for.
   */
@@ -44,7 +48,7 @@ class ContentEncodingSuite extends IoSuite:
   test("what is compressed is read back as it was, in each way, wherever the bytes are cut") {
     Io.run(using backend):
       for coding <- List(ContentEncoding.Gzip, ContentEncoding.Deflate) do
-        val whole = ContentEncoding.encode(coding, text)
+        val whole = encoded(coding, text)
         assert(whole.length < text.length / 3, s"$coding made ${whole.length} of ${text.length}")
         val back = decoded(Seq(whole))
         assert(java.util.Arrays.equals(back, text), coding)
@@ -56,7 +60,7 @@ class ContentEncodingSuite extends IoSuite:
         assert(first != null && java.util.Arrays.equals(first.toArray, text.take(10_000)), s"$coding, the first piece")
         val rejoined = decoded(streamed)
         assert(java.util.Arrays.equals(rejoined, text), s"$coding, streamed")
-        val small = ContentEncoding.encode(coding, "cut anywhere".getBytes("UTF-8"))
+        val small = encoded(coding, "cut anywhere".getBytes("UTF-8"))
         val byByte = decoded(small.toSeq.map(Array(_)))
         assertEquals(new String(byByte, "UTF-8"), "cut anywhere", coding)
       val nothing = decoded(Nil)
@@ -83,7 +87,7 @@ class ContentEncodingSuite extends IoSuite:
 
   test("what is cut short, or is not what it says, fails the read that finds it") {
     Io.run(using backend):
-      val whole = ContentEncoding.encode(ContentEncoding.Gzip, text)
+      val whole = encoded(ContentEncoding.Gzip, text)
       def failure(pieces: Seq[Array[Byte]]): String =
         try
           decoded(pieces)
@@ -103,7 +107,7 @@ class ContentEncodingSuite extends IoSuite:
 
   test("what is released before its end has been read fails a read, and does not seem to have ended") {
     Io.run(using backend):
-      val whole = ContentEncoding.encode(ContentEncoding.Gzip, text)
+      val whole = encoded(ContentEncoding.Gzip, text)
       val half = Scope:
         val half = ContentEncoding.decode(source(whole.grouped(whole.length / 2).toSeq))
         val first = half.readOrNull()
@@ -124,7 +128,7 @@ class ContentEncodingSuite extends IoSuite:
     // On the threads of gears' own, and not a backend's: the reader and what releases it are to run at once.
     import gears.async.default.given
     Async.fromSync:
-      val whole = ContentEncoding.encode(ContentEncoding.Gzip, text)
+      val whole = encoded(ContentEncoding.Gzip, text)
       for round <- 1 to 100 do
         val begun = Future.Promise[Unit]()
         val pieces = LazyList.continually(whole).flatMap(_.grouped(500)) // one gzip after another, for ever
@@ -221,7 +225,7 @@ class ContentEncodingSuite extends IoSuite:
         assertEquals(echoVary, Some("Origin, Accept-Encoding"))
         assert(java.util.Arrays.equals(echoed, text))
         val told = Scope:
-          val body = HttpBody.Bytes(ContentEncoding.encode("gzip", text))
+          val body = HttpBody.Bytes(encoded("gzip", text))
           new String(Http1.all(client.send(request("/sent", body, Seq(Header("Content-Encoding", "gzip")))).body))
         assertEquals(told, s"${text.length} None")
         val refused =

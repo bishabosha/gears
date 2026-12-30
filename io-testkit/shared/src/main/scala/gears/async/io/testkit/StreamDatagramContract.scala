@@ -128,7 +128,6 @@ trait StreamDatagramContract extends ContractSuite {
           }(using io)
         Scope {
           val client = udp.client(sockets = 1, maxPacketSize = 512)(using io)
-          assertEquals(client.sockets, 1)
           val release = Future.Promise[Unit]()
           val first = Future(Scope {
             val socket = client.connect(address)

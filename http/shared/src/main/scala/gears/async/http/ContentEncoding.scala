@@ -56,14 +56,6 @@ object ContentEncoding:
         emit(writer.end())
     }
 
-  /** `bytes` compressed as `coding`, in one piece. */
-  def encode(coding: String, bytes: Array[Byte])(using Async^): Array[Byte] =
-    val name = named(coding)
-    if name == null then unknown(coding)
-    Scope:
-      val writer = Compressed.writer(gzip = name == Gzip)
-      (writer.write(Bytes.wrap(bytes)) ++ writer.end()).toArray
-
   /** What a source of compressed bytes is of, read as it is read. It holds memory of the platform's until it has been
     * read to its end, or the scope it was opened in ends. After that a read fails, unless it had been read to its end:
     * what is left of it is not taken for nothing.

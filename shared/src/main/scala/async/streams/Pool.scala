@@ -168,14 +168,11 @@ final class Pool[K, R] private (
   /** Opens a resource for `key` in a scope of its own. */
   private def make(key: K, told: Future.Promise[Unit] | Null)(using Async^): Entry =
     val scope = Scope.alone()
-    val entry =
+    val entry = scope.releasedIfFailing:
       try new Entry(open(key)(using scope), scope)
       catch
         case e: Throwable =>
           opened(key, null, told)
-          if Scope.released(e) then
-            try scope.close()
-            catch case NonFatal(released) => if released ne e then e.addSuppressed(released)
           throw e
     opened(key, entry, told)
     entry

@@ -4,12 +4,12 @@ import gears.async.Async
 import gears.async.Semaphore
 import gears.async.io.Fifos
 import gears.async.io.Io
-import gears.async.io.Slot
 import gears.async.streams.Buffers
 import gears.async.streams.ByteSink
 import gears.async.streams.ByteSource
 import gears.async.streams.Scope
 import gears.async.streams.StreamApp
+import gears.async.streams.handle
 
 import language.experimental.captureChecking
 
@@ -25,11 +25,7 @@ object fifo:
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): ByteSource^{s} = Scope.extend:
     val pool = Buffers.open(bufferSize, 1)(support.buffers()) // first, so that it is freed last
-    val end = Scope.bracket {
-      val slot = Slot[io.ops.Readable]()
-      io.perform(io.ops.openFifoForReading(path, slot))
-      slot.clear()
-    }(end => io.perform(io.ops.close(end)))
+    val end = handle[io.ops.Readable](io.ops.openFifoForReading(path, _), io.ops.close(_))
     val held = pool.hold()
     ByteSource.reading(end, held.buffers(0), held, Semaphore(1), endsOnce = false)
 
@@ -41,10 +37,6 @@ object fifo:
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): ByteSink^{s} = Scope.extend:
     val pool = Buffers.open(bufferSize, 1)(support.buffers())
-    val end = Scope.bracket {
-      val slot = Slot[io.ops.Writable]()
-      io.perform(io.ops.openFifoForWriting(path, slot))
-      slot.clear()
-    }(end => io.perform(io.ops.close(end)))
+    val end = handle[io.ops.Writable](io.ops.openFifoForWriting(path, _), io.ops.close(_))
     val held = pool.hold()
     ByteSink.writing(end, held.buffers(0), held)

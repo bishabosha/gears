@@ -3,7 +3,6 @@ package gears.async.http.tapirserver
 import gears.async.Async
 import gears.async.AsyncOperations
 import gears.async.Future
-import gears.async.http.ContentEncoding
 import gears.async.http.Header
 import gears.async.http.Http1
 import gears.async.http.HttpBody
@@ -22,6 +21,7 @@ import gears.async.http.WebSocket
 import gears.async.http.WebSocketMessage.Text
 import gears.async.http.direct.Direct
 import gears.async.http.direct.GearsStreams
+import gears.async.http.encoded
 import gears.async.io.Io
 import gears.async.io.IpAddress
 import gears.async.io.IpSocketAddress
@@ -645,7 +645,7 @@ class GearsServerSuite extends IoSuite:
         val sent = ("y" * 500).getBytes(UTF_8)
         val echoed = Scope:
           val headers = Seq(Header("Content-Encoding", "gzip"), Header("Content-Type", "text/plain"))
-          val body = HttpBody.Bytes(ContentEncoding.encode("gzip", sent))
+          val body = HttpBody.Bytes(encoded("gzip", sent))
           text(client.send(HttpRequest("POST", "http", s"localhost:${pressed.port}", "/echo", headers, body)).body)
         assertEquals(echoed, "y" * 500)
         // A stream is read as it was made, and a web socket is one.

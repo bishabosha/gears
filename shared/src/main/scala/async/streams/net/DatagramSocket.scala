@@ -11,6 +11,7 @@ import gears.async.streams.Held
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
+import gears.async.streams.handle
 
 import java.nio.ByteBuffer
 
@@ -85,14 +86,6 @@ trait ConnectedDatagramSocket[Address]:
   */
 sealed trait DatagramClient[Address]:
 
-  /** The buffers its sockets receive into and send from, each the size of the largest packet. */
-  private[net] def buffers: Buffers^{this}
-
-  /** How many sockets it has buffers for, and so how many can be open at once: one made beyond that waits for another
-    * to be released.
-    */
-  final def sockets: Int = buffers.count / 2 // one to receive into, and one to send from
-
   /** A socket connected to `remote`, bound to `local` if given, else as the system chooses. It is closed when the scope
     * ends, and its buffers are another's to use.
     */
@@ -134,7 +127,7 @@ private[net] object DatagramSocket:
     // counted: with a buffer for each of the pool's, none would be left that any of them could send from.
     val open = Semaphore(sockets)
     new DatagramClient[Address]:
-      private[net] val buffers: Buffers^{shared} = shared
+      private val buffers: Buffers^{shared} = shared
       def connect(remote: Address, local: Address | Null)(using
           s: Scope^,
           a: Async^
@@ -180,11 +173,7 @@ private[net] object DatagramSocket:
       close: H^ -> io.Op
   )(using s: Scope^, a: Async^): Parts[H]^{s, buffers} =
     // The socket first, so that it is closed after the buffer is given back, whatever becomes of the rest.
-    val socket: H^{s} = Scope.bracket {
-      val slot = Slot[H]()
-      io.perform(open(slot))
-      slot.clear()
-    }(h => io.perform(close(h)))
+    val socket = handle(open, close)
     Parts(socket, buffers.hold(), buffers)
 
   /** A bound socket, of the ops that differ between one kind of datagram socket and another. */

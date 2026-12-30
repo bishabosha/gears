@@ -14,6 +14,7 @@ import gears.async.streams.Buffers
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
+import gears.async.streams.made
 import gears.async.uninterruptible
 
 import java.io.IOException
@@ -23,14 +24,11 @@ import language.experimental.captureChecking
 
 sealed trait StreamServer:
 
-  /** The buffers its connections read into and write from. */
-  private[net] def buffers: Buffers^{this}
-
   /** How many connections it has buffers for, and so how many can be open at once: what a stage that serves them in
     * parallel (`parJoin`, `parEvalMap`) is given, so that neither waits on the other. With less, buffers are made that
     * are never used; with more, the stage's futures beyond this many have nothing to serve.
     */
-  final def connections: Int = buffers.count // each has a set: a buffer for each direction
+  def connections: Int
 
   /** Where the server listens: with the port it got, if it asked for port 0. */
   def address: IpSocketAddress | UnixAddress
@@ -100,44 +98,21 @@ object StreamServer:
       connections: Int,
       bufferSize: Int
   )(listen: Slot[io.ops.Listener] => io.Op)(using s: Scope^, a: Async^): StreamServer^{s} = Scope.extend:
-    // First, so freed last: once the listener is closed and no connection holds a buffer of them.
-    val buffers =
-      Buffers.open(bufferSize, connections, each = 2)(support.buffers()) // a connection holds one for each direction
+    // First, so freed last: once the listener is closed and no connection holds a buffer of them. A connection holds one
+    // for each direction.
+    val pool = Buffers.open(bufferSize, connections, each = 2)(support.buffers())
     // Closed once: when the server is told to listen no more, or else with the scope.
     val closed = java.util.concurrent.atomic.AtomicBoolean(false)
-    val listener = Scope.bracket {
-      val slot = Slot[io.ops.Listener]
-      io.perform(listen(slot))
-      slot.clear()
-    }(listener => if closed.compareAndSet(false, true) then io.perform(io.ops.close(listener)))
-    val server = over(
-      buffers,
-      listener,
-      // Whoever is cancelled as they ask for it has it closed all the same: the scope takes it to be, from here on.
-      async =>
-        if closed.compareAndSet(false, true) then uninterruptible(io.perform(io.ops.close(listener)))(using async)
-    )
-    // Before what it accepted is closed: whoever waits for a connection is told, and accepts no more meanwhile.
-    Scope.defer(if closed.compareAndSet(false, true) then io.perform(io.ops.close(listener)))
-    server
-
-  /** A server on `l`, which is the caller's to close, as `b` is to free: after this, which closes what was accepted and
-    * never taken. `close` is what closes `l` before that, where the server is told to listen no more (`unlisten`): with
-    * none, it accepts no more from there and `l` is left as it is.
-    */
-  private def over(using
-      io: Io[StreamSockets]
-  )(b: Buffers^, l: io.ops.Listener^, close: Async^ => Unit = _ => ())(using
-      s: Scope^,
-      a: Async^
-  ): StreamServer^{s, l, b, close} =
+    def close(listener: io.ops.Listener^)(using Async^): Unit =
+      if closed.compareAndSet(false, true) then io.perform(io.ops.close(listener))
+    val listener = Scope.bracket(made(listen))(close(_))
     // The listener's connections are taken a batch at a time, in one op each time it is ready, which keeps its queue
     // from filling under a burst. Those acquiring take turns at it: whose turn it is takes one that is waiting here,
     // or accepts a batch, takes its first and leaves the rest here for the turns after. So `waiting`, the slot and the
     // op are only ever used by whoever has the turn.
     val turn = Semaphore(1)
     val accepted = Slot[Array[io.ops.Connection]]()
-    val acceptAll = io.ops.acceptAll(l, accepted, max = 64)
+    val acceptAll = io.ops.acceptAll(listener, accepted, max = 64)
     // What was accepted and never taken waits here, and is closed with the server, before its listener is: the queue
     // is the scope's, and so the server made of it is.
     // Closed by whoever has the turn, which may be a future that goes on after the scope: by that one, once it is done.
@@ -209,19 +184,23 @@ object StreamServer:
         mine.release()
         if ended.get() then uninterruptible(closeWaiting(waiting))
 
+    // Before what it accepted is closed: whoever waits for a connection is told, and accepts no more meanwhile.
+    Scope.defer(close(listener))
     new StreamServer:
-      private[net] val buffers: Buffers^{b} = b
+      private val buffers: Buffers^{pool} = pool
+      def connections: Int = buffers.count
       def address: IpSocketAddress | UnixAddress =
         val was = listened
-        if was != null then was else io.ops.localAddress(l)
+        if was != null then was else io.ops.localAddress(listener)
       // With the turn, so that no accept is under way on what is closed: one that waits for a client is stopped.
-      def unlisten()(using async: Async^): Unit =
+      def unlisten()(using Async^): Unit =
         unlistened.cancel()
         turn.withPermit:
           if listening then
-            listened = io.ops.localAddress(l)
+            listened = io.ops.localAddress(listener)
             listening = false
-            close(async)
+            // Whoever is cancelled as they ask for it has it closed all the same: it is the only one who will.
+            uninterruptible(close(listener))
       // The socket first, so that it is closed whatever becomes of the rest, and after its buffers are given back.
       def accept()(using s: Scope^, a: Async^): Connection^{s, this} = Connection.opened(buffers)(next())
 

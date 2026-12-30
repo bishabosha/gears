@@ -112,6 +112,17 @@ sealed abstract class Scope private[streams] ():
       left = left.tail
     if failure != null then throw failure
 
+  /** Does `body`, which opens things in this: if it fails they are released, and what that fails with is suppressed in
+    * the failure.
+    */
+  private[streams] inline def releasedIfFailing[A](inline body: A)(using Async^): A =
+    try body
+    catch
+      case e: Throwable if Scope.released(e) =>
+        try close()
+        catch case NonFatal(released) => if released ne e then e.addSuppressed(released)
+        throw e
+
 object Scope:
 
   // What a scope's `Release`, `Made` and `Deferred` are, of what the scope allows: the scope's capture member is given
@@ -139,13 +150,7 @@ object Scope:
     */
   def apply[X^](using a: Async^)[R](body: Of[X]^ ?->{X} R): R =
     val scope: Of[X]^{X} = new Of[X]()
-    val result =
-      try body(using scope)
-      catch
-        case e: Throwable if Scope.released(e) =>
-          try scope.close()
-          catch case NonFatal(released) => if released ne e then e.addSuppressed(released)
-          throw e
+    val result = scope.releasedIfFailing(body(using scope))
     scope.close()
     result
 
@@ -173,13 +178,7 @@ object Scope:
   def extend[X^](using Async^)[A](body: (inner: Scope^) ?=> A^{inner, X})(using outer: Scope^): A^{outer, X} =
     val own = outer.nested()
     // Unchecked: `inner` is widened to `outer`, which now owns its releases.
-    val value: A^{X} =
-      try unsafeAssumePure(body(using own))
-      catch
-        case e: Throwable if Scope.released(e) =>
-          try own.close()
-          catch case NonFatal(released) => if released ne e then e.addSuppressed(released)
-          throw e
+    val value: A^{X} = own.releasedIfFailing(unsafeAssumePure(body(using own)))
     outer.addOr(() => own.close())
     value
 

@@ -3,12 +3,12 @@ package gears.async.streams.files
 import gears.async.Async
 import gears.async.io.Io
 import gears.async.io.RegularFiles
-import gears.async.io.Slot
 import gears.async.streams.Buffers
 import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
+import gears.async.streams.handle
 
 import language.experimental.captureChecking
 
@@ -67,11 +67,7 @@ object file:
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): RegularFile^{s} = Scope.extend:
     val pool = Buffers.open(bufferSize, concurrency)(support.buffers()) // first, so that it is freed last
-    val handle = Scope.bracket {
-      val slot = Slot[io.ops.File]()
-      io.perform(io.ops.open(path, write, slot))
-      slot.clear()
-    }(file => io.perform(io.ops.close(file)))
+    val opened = handle[io.ops.File](io.ops.open(path, write, _), io.ops.close(_))
     val size = bufferSize
     new RegularFile:
       def bufferSize: Int = size
@@ -84,7 +80,7 @@ object file:
           while !atEnd && read.size < max do
             buf.clear()
             buf.limit(math.min(buf.capacity(), max - read.size))
-            io.perform(io.ops.read(handle, buf, offset + read.size)) // an op for each offset
+            io.perform(io.ops.read(opened, buf, offset + read.size)) // an op for each offset
             buf.flip()
             if buf.hasRemaining then read ++= Bytes.fromBuffer(buf)
             else atEnd = true // a read that adds nothing is the end of the file
@@ -103,9 +99,9 @@ object file:
             buf.flip()
             while buf.hasRemaining() do // a write may take only part of what remains
               val before = buf.remaining()
-              io.perform(io.ops.write(handle, buf, at))
+              io.perform(io.ops.write(opened, buf, at))
               at += before - buf.remaining()
             rest = later
         }
 
-      def sync()(using Async^): Unit = io.perform(io.ops.sync(handle))
+      def sync()(using Async^): Unit = io.perform(io.ops.sync(opened))

@@ -10,6 +10,7 @@ import gears.async.streams.Buffers
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
+import gears.async.streams.made
 import gears.async.uninterruptible
 
 import java.io.IOException
@@ -24,14 +25,6 @@ import language.experimental.captureChecking
   * client of: they share its buffers, as a server's connections share the server's.
   */
 sealed trait StreamClient[-Address]:
-
-  /** The buffers its connections read into and write from. */
-  private[net] def buffers: Buffers^{this}
-
-  /** How many connections it has buffers for, and so how many can be open at once: one made beyond that waits for
-    * another to be closed.
-    */
-  final def connections: Int = buffers.count // each has a set: a buffer for each direction
 
   /** A connection to `address`. It is closed gracefully when the scope ends: its output is ended, and what the peer
     * still sends is read to its end, so that the peer reads all that was written.
@@ -91,9 +84,7 @@ object StreamClient:
       // A connection holds one buffer for each direction.
       val pool = Buffers.open(bufferSize, connections, each = 2)(support.buffers())
       def socket(address: Address)(using Async^): io.ops.Connection =
-        val slot = Slot[io.ops.Connection]
-        io.perform(open(address, slot))
-        slot.clear()
+        made[io.ops.Connection](open(address, _))
 
       /** The socket of the first of `addresses` to connect: the attempts are a stream of streams, each one socket or
         * nothing, begun at the pace the rule gives, and raced.
@@ -159,7 +150,7 @@ object StreamClient:
         }
 
       new StreamClient[Address]:
-        private[net] val buffers: Buffers^{pool} = pool
+        private val buffers: Buffers^{pool} = pool
         def connect(address: Address)(using s: Scope^, a: Async^): Connection^{s, this} =
           Connection.opened(buffers)(socket(address))
         def connectFirst(
