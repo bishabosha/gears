@@ -99,6 +99,31 @@ class HeldBuffersBehavior extends munit.FunSuite {
       intercept[ClosedChannelException](Scope(pool.hold().use(_(0).capacity())))
   }
 
+  test("a pool whose scope ends waits for what is lent for a call, and lends no more: who waited is told") {
+    Async.fromSync:
+      val own = PoolOfItsOwn(1)
+      val pool = own.pool
+      val (lent, done) = (Future.Promise[Unit](), Future.Promise[Unit]())
+      val call = Future(pool.lend { set =>
+        lent.complete(Success(()))
+        done.asFuture.await
+        set(0).capacity()
+      })
+      lent.asFuture.await
+      val waiter = Future(pool.lend(_(0).capacity()))
+      gears.async.AsyncOperations.sleep(50)
+      own.end.complete(Success(()))
+      gears.async.AsyncOperations.sleep(50)
+      val early = own.ended.poll()
+      assert(early.isEmpty, "closed with a set lent")
+      done.complete(Success(()))
+      own.ended.await
+      assertEquals(call.await, 16)
+      val told = waiter.awaitResult
+      assert(told.failed.toOption.exists(_.isInstanceOf[ClosedChannelException]), told.toString)
+      intercept[ClosedChannelException](pool.lend(_(0).capacity()))
+  }
+
   test("a pool whose scope ends does not wait for what is only held") {
     Async.fromSync:
       val own = PoolOfItsOwn(1)
