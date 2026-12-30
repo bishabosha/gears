@@ -293,8 +293,8 @@ class Http2Suite extends IoSuite:
     */
   private final class Scripted(wrote: Int => Unit = _ => (), says: () => Bytes | Null = () => null)
       extends gears.async.streams.net.Connection:
-    private var written = Array.emptyByteArray
-    private var writes = 0
+    @volatile private var written = Array.emptyByteArray
+    @volatile private var writes = 0
     private val never = Future.Promise[Unit]()
     var room: Future[Unit] | Null = null
     @volatile var waitsForRoom = false
@@ -331,6 +331,12 @@ class Http2Suite extends IoSuite:
     def readWithin(limit: FiniteDuration | Null): Unit = readLimit = limit
     def readUntil(nanoTime: Long): Unit = ()
     def writeWithin(limit: FiniteDuration | Null): Unit = this.limit = limit
+
+    /** How many writes it has taken. */
+    def count: Int = writes
+
+    /** Whether what was written begins as HTTP/2 does. */
+    def begins: Boolean = written.take(Http2.Preface.length).sameElements(Http2.Preface)
 
     /** The kinds of the frames that were sent of `stream`, after the preface. */
     def sent(stream: Int): Seq[Int] = frames(stream).map(_(0))
@@ -375,6 +381,42 @@ class Http2Suite extends IoSuite:
         // Nothing interrupts the reset, and so the peer has a time to take it, and what it had again after.
         assert(connection.limits.last != null, clue)
         assertEquals(connection.limit, limit, clue)
+  }
+
+  test("a connection whose first request is cancelled as it begins is begun by the next") {
+    Io.run(using backend):
+      val connection = new Scripted()
+      val http2 = new Http2(connection, client = true, Bytes.empty, 64 * 1024)
+      def asking()(using Async) =
+        http2.exchange(HttpRequest("GET", "http", "localhost", "/", Nil, HttpBody.Empty)).status
+      val waits = Future.Promise[Unit]()
+      val first = Future:
+        try waits.asFuture.await
+        catch case _: java.util.concurrent.CancellationException => ()
+        asking() // cancelled before it has written anything
+      first.cancel()
+      val outcome = first.awaitResult
+      assert(outcome.isFailure)
+      val second = Future(asking())
+      while connection.count == 0 do summon[AsyncOperations].sleep(5)
+      assert(connection.begins, "a request was sent over a connection that was not begun")
+      second.cancel()
+  }
+
+  test("a connection is begun before any of the requests that are first made of it at once") {
+    Io.run(using backend):
+      for round <- 1 to 300 do
+        val connection = new Scripted()
+        val http2 = new Http2(connection, client = true, Bytes.empty, 64 * 1024)
+        val go = Future.Promise[Unit]()
+        val all = List.fill(4):
+          Future:
+            go.asFuture.await
+            http2.exchange(HttpRequest("GET", "http", "localhost", "/", Nil, HttpBody.Empty)).status
+        go.complete(scala.util.Success(()))
+        while connection.count < 5 do summon[AsyncOperations].`yield`()
+        assert(connection.begins, s"a request was sent first, in round $round")
+        all.foreach(_.cancel())
   }
 
   test("a request that is cancelled does not wait for another's write, after which the server is told of it") {
