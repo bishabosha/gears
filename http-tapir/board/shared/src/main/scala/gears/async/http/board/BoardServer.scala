@@ -311,7 +311,7 @@ object BoardServer:
       support: StreamApp.IoSupport,
       spawn: Async.Spawn
   ): Unit = Scope:
-    Scope.bracket(())(_ => support.console.printLine("stopped"))
+    Scope.defer(support.console.printLine("stopped"))
     val context = options.tls.fold(null): (certificate, key) =>
       TlsContext.identity(Files.text(certificate), Files.text(key))
     described(options, platform, context).startAndWait: binding =>

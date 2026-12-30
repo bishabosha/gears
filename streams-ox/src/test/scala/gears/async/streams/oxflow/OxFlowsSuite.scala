@@ -96,7 +96,7 @@ class OxFlowsSuite extends munit.FunSuite:
   test("one that is interrupted or cancelled stops the other, which is gone before it goes on") {
     val released = AtomicInteger()
     val held = Stream.scoped {
-      gears.async.streams.Scope.bracket(())(_ => released.incrementAndGet())
+      gears.async.streams.Scope.defer(released.incrementAndGet())
       Stream(1).repeat.map { x => AsyncOperations.sleep(1.millis); x }
     }
     val timed = ox.timeoutOption(100.millis)(held.toFlow(16).runDrain())
@@ -207,7 +207,7 @@ class OxFlowsSuite extends munit.FunSuite:
   test("a stream is gone before its flow goes on, though the flow's thread is interrupted as it stops") {
     val released = AtomicInteger()
     val slow = Stream.scoped {
-      gears.async.streams.Scope.bracket(()) { _ =>
+      gears.async.streams.Scope.defer {
         AsyncOperations.sleep(300.millis)
         released.incrementAndGet()
       }

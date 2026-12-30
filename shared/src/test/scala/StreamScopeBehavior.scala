@@ -26,7 +26,7 @@ class StreamScopeBehavior extends munit.FunSuite {
       val log = Log()
       def both(using Scope, Async): String =
         val a = log.open("a")
-        Scope.bracket(())(_ => log.entries :+= "between")
+        Scope.defer(log.entries :+= "between")
         val b = log.open(s"b of $a")
         s"$a and $b"
       assertEquals(Scope { val v = both; log.entries :+= s"use $v"; v.length }, 12)

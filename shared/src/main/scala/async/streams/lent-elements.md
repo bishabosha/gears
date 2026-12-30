@@ -31,7 +31,7 @@ something done when a scope ends, and it gives the value back as the scope's (`A
 leave the scope out of its result by forgetting to: what it returns is made of what `bracket` gave it. A server's
 queue of connections accepted and not yet taken is such a value, and the server made of it is the scope's because of
 it. What is not stopped is done on purpose: a cleanup attached to a value that is not the thing
-(`Scope.bracket(())(_ => c.close())`).
+(`Scope.defer(c.close())`).
 
 **What checking the rest found.**
 

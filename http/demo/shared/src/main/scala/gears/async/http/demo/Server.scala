@@ -66,7 +66,7 @@ object Server:
           else HttpResponse(404, Nil, HttpBody.text("nothing here\n"))
     Scope:
       // Said as the scope ends, which it does when the program is cancelled: after the listener has been closed.
-      Scope.bracket(())(_ => support.console.printLine("stopped"))
+      Scope.defer(support.console.printLine("stopped"))
       val tls =
         if secured.isEmpty then null
         else Tls.server(TlsContext.identity(text(secured(0)), text(secured(1))).protocols("h2", "http/1.1"))

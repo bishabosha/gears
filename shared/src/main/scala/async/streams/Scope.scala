@@ -37,6 +37,9 @@ sealed abstract class Scope private[streams] () extends caps.SharedCapability:
   /** What releases such an `A`: it may use the `A`, what else was opened in the scope, and `C`. */
   type Release[A, X^] = Scope.Releasing[A^{this, X}, C, {this}]
 
+  /** Something to do when this scope ends, that opens nothing: it may use what was opened in the scope, and `C`. */
+  type Deferred = Scope.Deferring[C, {this}]
+
   // The releases of what was opened, the last added first. Under its own lock.
   @untrackedCaptures private var releases: List[() ->{C, this} (a: Async^) ?->{C, this} Unit] = Nil
   @untrackedCaptures private var closed = false
@@ -59,6 +62,11 @@ sealed abstract class Scope private[streams] () extends caps.SharedCapability:
       catch case NonFatal(e) => ended.addSuppressed(e)
       throw ended
     made
+
+  /** Has `last` done when this is released: the release of nothing. */
+  private[streams] def deferred(last: Deferred)(using Async^): Unit =
+    val doing: Deferred = last
+    opened[Unit, {}](())((releasing: Async^) ?=> _ => doing(using releasing))
 
   /** A scope whose releases may use what this one's may, and this one. */
   private[streams] def nested(): Scope.Of[{C, this}]^{C, this} =
@@ -108,11 +116,12 @@ sealed abstract class Scope private[streams] () extends caps.SharedCapability:
 
 object Scope:
 
-  // What a scope's `Release` and `Made` are, of what the scope allows: the scope's capture member is given
+  // What a scope's `Release`, `Made` and `Deferred` are, of what the scope allows: the scope's capture member is given
   // as an argument here, and not written in a capture set there, which the compiler (3.10.1) cannot read where a
   // signature that names one of them is checked before the scope's class is.
   type Releasing[A, S1^, S2^] = (a: Async^) ?->{S1, S2} A ->{a, S1, S2} Unit
   type Making[A, S1^, S2^, X^] = A^{S1, S2, X}
+  type Deferring[S1^, S2^] = (a: Async^) ?->{S1, S2} Unit
 
   /** A scope whose releases may use `X`. */
   final class Of[X^] private[streams] () extends Scope:
@@ -172,7 +181,6 @@ object Scope:
     * {{{
     * Scope.bracket[{pool}](pool.take())(_.giveBack())
     * }}}
-    * What is only to be done as the scope ends is the release of nothing: `Scope.bracket(())(_ => println("over"))`.
     */
   def bracket[X^](using s: Scope^)[A](make: ->{s, X, caps.any} s.Made[A, X])(close: s.Release[A, X])(using
       a: Async^
@@ -192,3 +200,12 @@ object Scope:
     // Not linked to the caller's group, which may end before the scope does.
     val group = bracket(CompletionGroup())(Async.cancelAndWaitGroup(_))
     Async.spawningIn(group)
+
+  /** Has `last` done when `s` ends, before what was opened earlier in it is released. For what must be done with what a
+    * scope holds and opens nothing itself; it may use what `close` of `bracket` may.
+    * {{{
+    * Scope.defer(println("over"))
+    * }}}
+    */
+  def defer(using s: Scope^)(last: s.Deferred)(using a: Async^): Unit =
+    s.deferred(last)
