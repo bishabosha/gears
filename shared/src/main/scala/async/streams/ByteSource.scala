@@ -91,21 +91,20 @@ object ByteSource:
       */
     def until(nanoTime: Long): Unit
 
-  /** What is read from `handle` into the buffer of `held` that is at `at`: one read op, performed by one reader at a
-    * time. A read once `held` has ended fails, with a `ClosedChannelException`, unless the end had been read. With
-    * `endsOnce` the end, once read, is the end from then on; without, each read asks again, for what may have an end
-    * and then more, as a FIFO has between its writers.
+  /** What is read from `handle` into the buffer of `set` that is at `at`: one read op, performed by one reader at a
+    * time. With `endsOnce` the end, once read, is the end from then on; without, each read asks again, for what may
+    * have an end and then more, as a FIFO has between its writers.
     */
   private[streams] def reading(using
       io: Io[ByteStreams]
   )(
       handle: io.ops.Readable^,
-      held: Held^,
+      set: Buffers.Set^,
       at: Int,
       reading: Semaphore, // to read: the op and its buffer are one reader's at a time
       endsOnce: Boolean
-  ): Timed^{handle, held} =
-    val readOp = held.use(set => io.ops.read(handle, set(at)))
+  ): Timed^{handle, set} =
+    val readOp = io.ops.read(handle, set(at))
     var atEnd = false // with the turn
     @volatile var limit: FiniteDuration | Null = null
     @volatile var by = 0L // when the reads are to be done by, or 0 where each has its own time, or none
@@ -124,15 +123,14 @@ object ByteSource:
       reading.withPermit:
         if atEnd then none
         else
-          held.use: set =>
-            val buf = set(at)
-            buf.clear()
-            readSome()
-            buf.flip()
-            if buf.hasRemaining then some(buf)
-            else // a read that adds nothing is the end
-              atEnd = endsOnce
-              none
+          val buf = set(at)
+          buf.clear()
+          readSome()
+          buf.flip()
+          if buf.hasRemaining then some(buf)
+          else // a read that adds nothing is the end
+            atEnd = endsOnce
+            none
 
     new Timed:
       def within(limit0: FiniteDuration | Null): Unit =
@@ -166,14 +164,14 @@ object ByteSink:
     /** What `within` gave it last, or `null`. */
     def limit: FiniteDuration | Null
 
-  /** What is written to `handle` from the buffer of `held` that is at `at`: one write op, performed by one writer at a
-    * time, a buffer's worth at a time. A write once `held` has ended fails, with a `ClosedChannelException`.
+  /** What is written to `handle` from the buffer of `set` that is at `at`: one write op, performed by one writer at a
+    * time, a buffer's worth at a time.
     */
   private[streams] def writing(using
       io: Io[ByteStreams]
-  )(handle: io.ops.Writable^, held: Held^, at: Int): Timed^{handle, held} =
+  )(handle: io.ops.Writable^, set: Buffers.Set^, at: Int): Timed^{handle, set} =
     val writing = Semaphore(1) // to write: the op and its buffer are one writer's at a time
-    val writeOp = held.use(set => io.ops.write(handle, set(at)))
+    val writeOp = io.ops.write(handle, set(at))
     var broken: IOException | Null = null // with the turn: a write did not finish, so nothing can follow it
     var done = false // with the turn
     // The op that writes from a buffer of a caller's, kept for as long as the caller writes from the same one, as one
@@ -185,12 +183,12 @@ object ByteSink:
       val limit = allowed
       if limit == null then io.perform(op) else io.perform(op, limit)
 
-    /** Does `body` in a turn of its own, using what is held, where nothing was cut short before it. */
-    inline def turn(inline body: Held.Set^ => Unit)(using Async^): Unit =
+    /** Does `body` in a turn of its own, where nothing was cut short before it. */
+    inline def turn(inline body: Unit)(using Async^): Unit =
       writing.withPermit:
         val failed = broken
         if failed != null then throw failed
-        held.use(body)
+        body
 
     /** Does `body`, which writes a chunk: if it fails, some of that may have gone and some not. */
     inline def whole(inline body: Unit): Unit =
@@ -207,7 +205,7 @@ object ByteSink:
       def limit: FiniteDuration | Null = allowed
 
       def write(bytes: Bytes)(using Async^): Unit =
-        turn: set =>
+        turn:
           val buf = set(at)
           whole:
             var rest = bytes
@@ -220,7 +218,7 @@ object ByteSink:
               rest = later
 
       override private[async] def writeBuffer(src: ByteBuffer^)(using Async^): Unit =
-        turn: _ =>
+        turn:
           if lentFrom ne src then
             lentOp = io.ops.write(handle, src)
             lentFrom = unsafeAssumePure(src) // kept to tell whether the next write is from the same one

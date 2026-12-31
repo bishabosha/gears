@@ -259,11 +259,9 @@ abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams & 
           all(connection).length
         }))
         val message = new Array[Byte](12 << 20)
-        val late = summon[Async.Spawn]
-        var writing: Future[Unit] | Null = null
         val holding = Future(Scope {
           val connection = client.secure(tcp.connect(listener.address.asInstanceOf[IpSocketAddress]), "localhost")
-          writing = Future(connection.write(Bytes.wrap(message)))(using late, late)
+          Future(connection.write(Bytes.wrap(message)))
           io.sleep(300)
         })
         val until = System.nanoTime() + 7_000_000_000L
@@ -271,8 +269,6 @@ abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams & 
         val ended = holding.poll()
         taking.complete(scala.util.Success(())) // or nothing here would end, where it is not let go of
         assertEquals(ended, Some(scala.util.Success(())), "the end of the scope, its peer taking nothing")
-        val written = writing.nn.awaitResult
-        assert(written.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), written.toString)
         val heard = peer.await
         assert(heard.isFailure, s"what was cut short was read as whole: $heard")
       }

@@ -1,7 +1,7 @@
 package gears.async.tls
 
 import gears.async.Async
-import gears.async.streams.Held
+import gears.async.streams.Buffers
 import gears.async.streams.Scope.Opening
 
 import java.nio.ByteBuffer
@@ -121,7 +121,7 @@ private[tls] object Platform:
         gears_tls_context_free(context)
         throw e
     new EngineContext:
-      def engine(serverName: String | Null, buffers: Held.Set)(using Opening): Engine =
+      def engine(serverName: String | Null, buffers: Buffers.Set)(using Opening): Engine =
         val tls = Zone {
           gears_tls_new(context, if serverName == null then null else toCString(serverName))
         }

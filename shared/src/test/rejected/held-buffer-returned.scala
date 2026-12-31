@@ -1,13 +1,11 @@
 //> using scala 3.10.1
-// A buffer of a held set is what a use of it gives, to be used when the set may have ended.
+// A buffer of a held set is what the scope it was held in ends with.
 package gears.async.streams
 
 import language.experimental.captureChecking
 
 import gears.async.*
 
-import java.nio.ByteBuffer
-
-def test(held: Held^): Int =
-  val buffer = held.use(_(0))
+def test(using support: StreamApp.IoSupport, a: Async^): Int =
+  val buffer = Scope(Buffers.open(8192, sets = 2, perSet = 1)(support.buffers()).hold()(0))
   buffer.position()

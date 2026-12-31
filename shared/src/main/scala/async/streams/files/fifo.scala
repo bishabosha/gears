@@ -27,8 +27,8 @@ object fifo:
   )(using s: Scope^, a: Async^): ByteSource^{s} = Scope.extend:
     val pool = Buffers.open(bufferSize, sets = 1, perSet = 1)(support.buffers()) // first, so that it is freed last
     val end = handle[io.ops.Readable](io.ops.openFifoForReading(path, _), io.ops.close(_))
-    val held = pool.hold()
-    ByteSource.reading(end, held, at = 0, Semaphore(1), endsOnce = false)
+    val set = pool.hold()
+    ByteSource.reading(end, set, at = 0, Semaphore(1), endsOnce = false)
 
   /** The write end of the FIFO at `path`, closed when the scope ends, which is the end its reader then reads. Opening
     * it fails while the FIFO has no reader. It writes up to `bufferSize` bytes at a time.
@@ -39,5 +39,5 @@ object fifo:
   )(using s: Scope^, a: Async^): ByteSink^{s} = Scope.extend:
     val pool = Buffers.open(bufferSize, sets = 1, perSet = 1)(support.buffers())
     val end = handle[io.ops.Writable](io.ops.openFifoForWriting(path, _), io.ops.close(_))
-    val held = pool.hold()
-    ByteSink.writing(end, held, at = 0)
+    val set = pool.hold()
+    ByteSink.writing(end, set, at = 0)

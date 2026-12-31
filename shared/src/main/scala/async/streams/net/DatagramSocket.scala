@@ -7,7 +7,6 @@ import gears.async.io.Io
 import gears.async.io.Slot
 import gears.async.streams.Buffers
 import gears.async.streams.Bytes
-import gears.async.streams.Held
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -141,19 +140,18 @@ private[net] object DatagramSocket:
     * pool's, borrowed for that send alone: sends from several futures then take their turns in the backend, which
     * queues a datagram socket's callers, and need none of the socket's own before that.
     */
-  private final class Parts[H](val socket: H^, held: Held^, buffers: Buffers^):
+  private final class Parts[H](val socket: H^, set: Buffers.Set^, buffers: Buffers^):
     private val receivers = Semaphore(1)
 
     /** The op that receives a packet, made of the buffer it is to be left in. */
-    def receiver[A](make: ByteBuffer^ => A): A = held.use(set => make(set(0)))
+    def receiver[A](make: ByteBuffer^ => A): A = make(set(0))
 
     /** Does `receive`, as `receiver` made it, and gives what `made` makes of the packet: one receiver at a time.
       */
     inline def receiving[A](inline receive: Unit)(inline made: Bytes => A)(using Async^): A =
       receivers.withPermit:
-        held.use: set =>
-          receive
-          made(received(set(0)))
+        receive
+        made(received(set(0)))
 
     /** Sends `bytes` as `send` sends a buffer: one of the pool's, holding them, for as long as that takes. */
     def sending(bytes: Bytes)(send: ByteBuffer^ => Unit)(using Async^): Unit =

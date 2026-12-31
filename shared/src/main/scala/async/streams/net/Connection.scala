@@ -113,9 +113,9 @@ object Connection:
       def leave(how: Int): Unit = leaving.accumulateAndGet(how, math.max(_, _)): Unit
       // Two buffers for as long as the connection is open, one for each direction: an op is of one buffer, and each
       // direction has one op.
-      val held = buffers.hold()
-      val reader = ByteSource.reading(sock, held, at = 0, reads, endsOnce = true)
-      val writer = ByteSink.writing(sock, held, at = 1)
+      val set = buffers.hold()
+      val reader = ByteSource.reading(sock, set, at = 0, reads, endsOnce = true)
+      val writer = ByteSink.writing(sock, set, at = 1)
 
       /** Does `write`: one that is out of time leaves the output cut short. */
       inline def cutting(inline write: Unit): Unit =

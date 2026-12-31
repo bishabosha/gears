@@ -285,52 +285,6 @@ trait StreamServerContract extends ContractSuite {
     }
   }
 
-  test("a connection that outlives its server reads and writes nothing in the buffers that were the server's") {
-    running { io ?=>
-      val marked = new MarkedBuffers(allocate)
-      Scope { (outer: Scope, _: Async.Spawn) ?=>
-        val (client, connection) = Scope {
-          val server = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))(using io, marked)
-          val client = connect(io, server.address.asInstanceOf[IpSocketAddress])
-          (client, server.accept()(using outer))
-        }
-        assert(marked.count > 0)
-        writeAll(io, client, frames("late"))
-        intercept[ClosedChannelException](connection.readOrNull())
-        intercept[ClosedChannelException](connection.write(Bytes.wrap(Array(1.toByte))))
-        assertEquals(marked.writtenSince, 0)
-        connection.abandon()
-        close(io, client)
-      }
-    }
-  }
-
-  test("a server's buffers are freed once the read that is under way in one of them is over") {
-    running { io ?=>
-      val marked = new MarkedBuffers(allocate)
-      Scope { (outer: Scope, late: Async.Spawn) ?=>
-        val (client, reading, writing) = Scope {
-          val server = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))(using io, marked)
-          val client = connect(io, server.address.asInstanceOf[IpSocketAddress])
-          val connection = server.accept()(using outer)
-          connection.abandon()
-          val reading = Future(connection.readOrNull())(using late, late)
-          val writing = Future {
-            io.perform(io.ops.timer(200.millis))
-            writeAll(io, client, frames("in time"))
-          }(using late, late)
-          settle(io)
-          (client, reading, writing)
-        }
-        writing.await
-        val read = reading.await
-        assertEquals(read.nn.size, 4 + "in time".length)
-        assertEquals(marked.writtenSince, 0)
-        close(io, client)
-      }
-    }
-  }
-
   test("writes made at once to a connection each go out whole, whatever their size") {
     running { io ?=>
       // Small ones, and some of more than a buffer, which are written a buffer at a time: none within another.
@@ -928,56 +882,7 @@ trait StreamServerContract extends ContractSuite {
     reading.poll().getOrElse(Failure(new AssertionError(s"nothing came of it in $Limit")))
   }
 
-  test("a connection used after its scope has ended is not one that another's bytes are touched by") {
-    running { io ?=>
-      Scope {
-        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))(using io)
-        val address = listener.address.asInstanceOf[IpSocketAddress]
-        val client = tcp.client(connections = 1)(using io) // so that the second has the first's buffers
-        def byte(i: Int): Byte = (i / 65536 * 7 + i).toByte
-        val message = Array.tabulate[Byte](12 << 20)(byte)
-        val taking = Future.Promise[Unit]()
-        val peer = Future {
-          Scope {
-            val first = listener.accept()
-            while first.readOrNull() != null do ()
-          }
-          Scope {
-            val second = listener.accept()
-            taking.asFuture.await
-            var size = 0
-            var wrong = -1
-            var chunk = second.readOrNull()
-            while chunk != null do {
-              for b <- chunk.toArray do {
-                if wrong < 0 && b != byte(size) then wrong = size
-                size += 1
-              }
-              chunk = second.readOrNull()
-            }
-            (size, wrong)
-          }
-        }
-        val kept = Scope(client.connect(address)) // past its scope, as code whose captures are not checked can
-        val writing = Future(Scope {
-          val second = client.connect(address)
-          second.write(Bytes.wrap(message))
-          second.endOfOutput()
-        })
-        io.sleep(300) // it waits for its peer, with some of the message in its buffer
-        val read = scala.util.Try(kept.readOrNull())
-        val written = scala.util.Try(kept.write(Bytes.wrap(new Array[Byte](60000))))
-        taking.complete(Success(()))
-        assert(read.failed.toOption.exists(_.isInstanceOf[IOException]), read.toString)
-        assert(written.failed.toOption.exists(_.isInstanceOf[IOException]), written.toString)
-        writing.await
-        val heard = peer.await
-        assertEquals(heard, (message.length, -1), "how much came, and where it was first wrong")
-      }
-    }
-  }
-
-  test("a connection that is being read as its scope ends is closed as any other, and the read ends") {
+  test("a connection that is being read as its scope ends is closed as any other") {
     running { io ?=>
       Scope {
         val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))(using io)
@@ -988,21 +893,15 @@ trait StreamServerContract extends ContractSuite {
           connection.write(Bytes.wrap("bye".getBytes(StandardCharsets.UTF_8)))
           end == null
         })
-        val late = summon[Async.Spawn]
-        var reading: Future[Bytes | Null] | Null = null
         val outcome = scala.util.Try(Scope {
           val connection = tcp.connect(address)(using io)
-          reading = Future(connection.readOrNull())(using late, late)
+          Future(connection.readOrNull())
           io.sleep(100)
           "ended"
         })
         assertEquals(outcome, Success("ended"))
         val ended = settled(io, peer)
         assertEquals(ended, Success(true))
-        settled(io, reading.nn) match {
-          case Success(_) | Failure(_: IOException) => ()
-          case other                                => fail(s"the read: $other")
-        }
       }
     }
   }

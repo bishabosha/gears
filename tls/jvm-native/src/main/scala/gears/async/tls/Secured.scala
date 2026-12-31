@@ -6,7 +6,6 @@ import gears.async.io.Interface
 import gears.async.io.Io
 import gears.async.streams.Buffers
 import gears.async.streams.Bytes
-import gears.async.streams.Held
 import gears.async.streams.Scope
 import gears.async.streams.acquireWithin
 import gears.async.streams.net.Connection
@@ -29,7 +28,7 @@ import language.experimental.captureChecking
   * Bytes pass in buffers: what the connection underneath read is fed to the engine from the buffer it was read into,
   * and what the engine has for the peer is written from the engine's own.
   */
-private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held^)(using io: Io[Interface])(using
+private[tls] final class Secured(engine: Engine^, under: Connection^)(using io: Io[Interface])(using
     Opening^
 ) extends Resource
     with SecureConnection:
@@ -40,22 +39,13 @@ private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held
   private val sending = Semaphore(1)
 
   // Each guarded by the engine's monitor.
-  private var released = false
   private var outputEnded = false
   private var inputEnded = false
   private var endedWithPeer = false // the output was ended by the peer's end, as TLS before 1.3 has it
   private var underOutputEnded = false // under `writing`
 
-  /** A call to the engine, which uses the buffers, and its context: neither is freed before it returns, and once their
-    * pool is closed it fails.
-    */
-  private inline def locked[A](inline body: A): A = held.use(_ => lockedInUse(body))
-
-  /** As `locked`, for whoever is using the buffers already. */
-  private inline def lockedInUse[A](inline body: A): A = engine.synchronized {
-    if released then throw new IOException("The connection has been released")
-    body
-  }
+  /** A call to the engine, which is one thread's at a time. */
+  private inline def locked[A](inline body: A): A = engine.synchronized(body)
 
   private def feeding(arrived: ByteBuffer^): Unit = locked(engine.feed(arrived))
 
@@ -67,20 +57,20 @@ private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held
     * What the engine gave is sent whole or kept: if the write is cancelled or fails, the rest is sent first by the next
     * flush. A record that is dropped leaves every later one unreadable to the peer.
     */
-  private def flush()(using Async^): Unit = sending.withPermit(held.use(_ => flushing()))
+  private def flush()(using Async^): Unit = sending.withPermit(flushing())
 
-  /** As `flush`, for whoever has the turn to send, and is using the buffers. */
+  /** As `flush`, for whoever has the turn to send. */
   private def flushing()(using Async^): Unit =
     val kept = unsent
     if kept != null then
       if kept.hasRemaining then under.writeBuffer(kept)
       unsent = null
-    var output = lockedInUse(engine.output())
+    var output = locked(engine.output())
     while output.hasRemaining do
       unsent = output
       under.writeBuffer(output)
       unsent = null
-      output = lockedInUse(engine.output())
+      output = locked(engine.output())
 
   /** As `flush`, for after a failure: what is sent is the notice of it, and that it could not be sent is no news. */
   private def flushQuietly()(using Async^): Unit =
@@ -196,36 +186,29 @@ private[tls] final class Secured(engine: Engine^, under: Connection^, held: Held
         underOutputEnded = true
         under.endOfOutput()
 
-  /** Ends the output, if that was not done, and lets go of the engine: no call to it is under way after, and none is
-    * made, so that the scope can release it next. The peer is waited for only to take the notice of the end, and what
+  /** Ends the output, if that was not done. The peer is waited for only to take the notice of the end, and what
     * is being written before it, as long as writes have been given (`writeWithin`), and not for long where they have
     * not: one that takes nothing meanwhile is told by a reset that it was cut.
     */
   def release()(using Ending^, Async^): Unit =
-    try
-      val unended =
-        try locked(!outputEnded)
-        catch case _: IOException => false // as where the pool of its buffers has been closed
-      // Its notice only: the connection underneath is its opener's to end.
-      if unended then
-        val had = under.writeLimit
-        val limit = if had == null then Secured.Notice else had
-        under.writeWithin(limit)
-        val mine = sending.acquireWithin(limit)
-        if mine == null then under.reset()
-        else
-          try
-            held.use: _ =>
-              lockedInUse {
-                outputEnded = true
-                engine.end()
-              }
-              flushing()
-          catch
-            case _: IOException      => () // a peer that has gone is not told
-            case _: TimeoutException => under.reset()
-          finally mine.release()
-    finally engine.synchronized { released = true }
+    // Its notice only: the connection underneath is its opener's to end.
+    if locked(!outputEnded) then
+      val had = under.writeLimit
+      val limit = if had == null then Secured.Notice else had
+      under.writeWithin(limit)
+      val mine = sending.acquireWithin(limit)
+      if mine == null then under.reset()
+      else
+        try
+          locked {
+            outputEnded = true
+            engine.end()
+          }
+          flushing()
+        catch
+          case _: IOException      => () // a peer that has gone is not told
+          case _: TimeoutException => under.reset()
+        finally mine.release()
 
   /** For the tests: has the engine do `what`, which nothing of a connection's asks of it, and sends what comes of it.
     */
@@ -252,14 +235,11 @@ private[tls] object Secured:
     * engine is the connection's own, released after it when the scope ends, or at once if the handshake fails.
     */
   def opened(under: Connection^, pool: Buffers^)(
-      make: (Held.Set^, Opening^) => Engine
+      make: (Buffers.Set^, Opening^) => Engine
   )(using io: Io[Interface])(using s: Scope^, a: Async^): SecureConnection^{s, under, pool} = Scope.extend:
-    // Trusted: the engine's for as long as the connection is, which is opened after them in the same scope.
-    val held = pool.hold()
-    // In use, for what the engine is made of is there for as long as the pool is not closed, which waits for that.
-    val engine = held.use(set => Scope.open(make(set, summon)))
-    // Made of `under`, which may end before the scope: `release` bears that, a peer it cannot tell is not told. And of
-    // the buffers of `pool`, which may be closed before it: no call is made to the engine then (`locked`).
-    val secured = Scope.open[{under, pool}](new Secured(engine, under, held))
+    val set = pool.hold()
+    val engine = Scope.open[{pool}](make(set, summon))
+    // Made of `under`, which may end before the scope: `release` bears that, a peer it cannot tell is not told.
+    val secured = Scope.open[{under, pool}](new Secured(engine, under))
     secured.handshake()
     secured
