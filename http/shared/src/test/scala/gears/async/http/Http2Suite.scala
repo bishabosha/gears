@@ -168,13 +168,14 @@ class Http2Suite extends IoSuite:
     Io.run(using backend):
       def atOnce(context: TlsContext | Null, settings: HttpClient.Settings): Int =
         serving(context) { (authority, _) =>
-          val client = HttpClient(TlsFixtures.trusting, settings = settings)
-          val scheme = if context == null then "http" else "https"
-          val slow = (1 to 4).map(_ =>
-            Future(text(client, HttpRequest("GET", scheme, authority, "/slower", Nil, HttpBody.Empty)))
-          )
-          assertEquals(slow.map(_.await), Seq.fill(4)("at last"))
-          client.opened
+          Scope: // the client's, which is over before the server is
+            val client = HttpClient(TlsFixtures.trusting, settings = settings)
+            val scheme = if context == null then "http" else "https"
+            val slow = (1 to 4).map(_ =>
+              Future(text(client, HttpRequest("GET", scheme, authority, "/slower", Nil, HttpBody.Empty)))
+            )
+            assertEquals(slow.map(_.await), Seq.fill(4)("at last"))
+            client.opened
         }
       assertEquals(atOnce(TlsFixtures.localhost.protocols("h2", "http/1.1"), HttpClient.Settings()), 1, "agreed on")
       assertEquals(atOnce(null, direct), 1, "known beforehand")
