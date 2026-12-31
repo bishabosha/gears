@@ -1,7 +1,6 @@
 package gears.async.http
 
 import gears.async.Async
-import gears.async.Uses
 import gears.async.io.IpSocketAddress
 import gears.async.io.UnixAddress
 import gears.async.streams
@@ -214,18 +213,25 @@ object HttpHandler:
   * answered, and a failure to read after that.
   */
 private[http] final class Lent(body: ByteSource^) extends ReceivedBody:
-  private val uses = Uses()
+  // Under this object's lock.
+  private var over = false
+  private var underWay = 0
 
   def readOrNull()(using Async^): Bytes | Null =
-    uses.use(body.readOrNull()):
-      throw new IllegalStateException("The body of a request that has been answered is not read")
+    synchronized {
+      if over then throw new IllegalStateException("The body of a request that has been answered is not read")
+      underWay += 1
+    }
+    try body.readOrNull()
+    finally synchronized(underWay -= 1)
 
   def trailers: Seq[Header] = ReceivedBody.trailers(body)
 
   /** No read of it begins after this: whether none is under way either. */
-  def end(): Boolean =
-    uses.end()
-    uses.isOver
+  def end(): Boolean = synchronized {
+    over = true
+    underWay == 0
+  }
 
 private[http] object Lent:
   /** `body`, for as long as the scope: the scope of the one request. */

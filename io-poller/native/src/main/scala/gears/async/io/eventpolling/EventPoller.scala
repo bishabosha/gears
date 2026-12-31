@@ -1,6 +1,5 @@
 package gears.async.io.eventpolling
 
-import gears.async.Uses
 import gears.async.io.shareable.PoolSource
 import gears.async.io.shareable.TimerHeap.TimerOp
 
@@ -152,16 +151,24 @@ trait EventPoller extends PoolSource {
   /** Marked `true` right before closing the queue when the worker exits its loop. */
   @volatile private var closed = false
 
-  /** The threads inside `trigger`, which none enters once the queue is being closed. The descriptor `trigger` writes to
-    * may be another file's as soon as it is closed, so `close` waits for those inside.
+  /** Number of threads inside `trigger`, or less than zero once the queue is being closed, from when none enters it.
+    * The descriptor `trigger` writes to may be another file's as soon as it is closed, so `close` waits for those
+    * inside.
     */
-  private val waking = Uses()
+  private val waking = new java.util.concurrent.atomic.AtomicInteger(0)
+
+  /** Enters `trigger`, unless the queue is being closed. */
+  private def enterWaking(): Boolean = {
+    var inside = waking.get()
+    while inside >= 0 && !waking.compareAndSet(inside, inside + 1) do inside = waking.get()
+    inside >= 0
+  }
 
   /** Lets no more threads into `trigger`, and waits for those inside, which are there for one system call. */
   private def endWaking(): Unit = {
-    waking.end()
+    waking.addAndGet(Int.MinValue): Unit
     var tries = 0
-    while !waking.isOver do
+    while waking.get() != Int.MinValue do
       tries += 1
       if tries < 64 then Thread.onSpinWait() else Thread.`yield`()
   }
@@ -169,12 +176,12 @@ trait EventPoller extends PoolSource {
   /** Wakes the worker (or unparks it if the queue was given up). Does nothing once the queue is closed. */
   final def wake(): Unit =
     if hasGivenUp then wakeWaiting()
-    else if waking.enter() then
+    else if enterWaking() then
       try trigger()
       catch
         // The queue is failing: its worker is then between polls, not waiting in one, or is about to give it up.
         case _: IOException => wakeWaiting()
-      finally waking.leave()
+      finally waking.decrementAndGet(): Unit
 
   /** Consecutive failed poll attempts since the last successful poll (worker thread only). */
   private var pollFailures = 0
