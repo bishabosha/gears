@@ -179,9 +179,9 @@ sealed abstract class Pool[K, R] private (idle: FiniteDuration, kept: Int, capac
         case e: Throwable =>
           leave(slot)
           throw e
-    Scope.bracket[{this}](new Lease[R](entry.value, reused) {
-      def end()(using Async^): Unit = giveBack(slot, entry, this.kept)
-    })(_.end())
+    Scope.open[{this}](new Lease[R](entry.value, reused) {
+      def release()(using Ending^, Async^): Unit = giveBack(slot, entry, this.kept)
+    })
 
 object Pool:
 
@@ -191,11 +191,9 @@ object Pool:
     *   whether it was taken from the pool. A reused resource may have gone stale while idle, as a connection closed by
     *   its server: a failure on it may be worth retrying on a `fresh` lease
     */
-  sealed abstract class Lease[+R] private[Pool] (resource: R, val reused: Boolean) extends caps.SharedCapability:
+  sealed abstract class Lease[+R] private[Pool] (resource: R, val reused: Boolean)(using Scope.Opening^)
+      extends Scope.Resource:
     @untrackedCaptures @volatile private[Pool] var kept = false
-
-    /** Gives it back, as its scope ends. */
-    private[Pool] def end()(using Async^): Unit
 
     def value: R^{this} = resource
 
