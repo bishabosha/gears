@@ -140,8 +140,7 @@ private[net] object DatagramSocket:
     * pool's, borrowed for that send alone: sends from several futures then take their turns in the backend, which
     * queues a datagram socket's callers, and need none of the socket's own before that.
     */
-  private final class Parts[H](val socket: H^, set: Buffers.Set^, buffers: Buffers^):
-    private val receivers = Semaphore(1)
+  private final class Parts[H](val socket: H^, set: Buffers.Set^, buffers: Buffers^, receivers: Semaphore):
 
     /** The op that receives a packet, made of the buffer it is to be left in. */
     def receiver[A](make: ByteBuffer^ => A): A = make(set(0))
@@ -173,9 +172,11 @@ private[net] object DatagramSocket:
       open: Slot[H] -> io.Op,
       close: H^ -> io.Op
   )(using s: Scope^, a: Async^): Parts[H]^{s, buffers} =
-    // The socket first, so that it is closed after the buffer is given back, whatever becomes of the rest.
-    val socket = handle(open, close)
-    Parts(socket, buffers.hold(), buffers)
+    // The buffer first, so that it is given back after the socket is closed, and what was receiving has failed.
+    val set = buffers.hold()
+    val receivers = Semaphore(1)
+    Scope.defer(receivers.withPermit(()))
+    Parts(handle(open, close), set, buffers, receivers)
 
   /** A bound socket, of the ops that differ between one kind of datagram socket and another. */
   def bound[Address <: AnyRef, H <: AnyRef](using
@@ -186,17 +187,18 @@ private[net] object DatagramSocket:
       local: H^ -> Address,
       receiveOp: (H^, ByteBuffer^, Slot[Address]) -> io.Op,
       sendOp: (H^, ByteBuffer^, Address) -> io.Op
-  )(using s: Scope^, a: Async^): DatagramSocket[Address]^{s, buffers} = Scope.extend:
-    val its = parts(buffers)(open, close)
-    val sender = Slot[Address]() // each packet's, written alongside the packet
-    val receiveNext = its.receiver(receiveOp(its.socket, _, sender))
-    new DatagramSocket[Address]:
-      val address: Address = local(its.socket)
-      def maxPacketSize: Int = buffers.bufferSize
-      def receive()(using Async^): Datagram[Address] =
-        its.receiving(io.perform(receiveNext))(Datagram(sender.clear(), _))
-      def send(datagram: Datagram[Address])(using Async^): Unit =
-        its.sending(datagram.bytes)(buf => io.perform(sendOp(its.socket, buf, datagram.remote))) // an op each
+  )(using s: Scope^, a: Async^): DatagramSocket[Address]^{s, buffers} =
+    Scope.borrowing(buffers.borrowers):
+      val its = parts(buffers)(open, close)
+      val sender = Slot[Address]() // each packet's, written alongside the packet
+      val receiveNext = its.receiver(receiveOp(its.socket, _, sender))
+      new DatagramSocket[Address]:
+        val address: Address = local(its.socket)
+        def maxPacketSize: Int = buffers.bufferSize
+        def receive()(using Async^): Datagram[Address] =
+          its.receiving(io.perform(receiveNext))(Datagram(sender.clear(), _))
+        def send(datagram: Datagram[Address])(using Async^): Unit =
+          its.sending(datagram.bytes)(buf => io.perform(sendOp(its.socket, buf, datagram.remote))) // an op each
 
   /** A connected socket, of the ops that differ between one kind of datagram socket and another. */
   def connected[Address, H <: AnyRef](using
@@ -208,14 +210,15 @@ private[net] object DatagramSocket:
       remote: H^ -> Address,
       receiveOp: (H^, ByteBuffer^) -> io.Op,
       sendOp: (H^, ByteBuffer^) -> io.Op
-  )(using s: Scope^, a: Async^): ConnectedDatagramSocket[Address]^{s, buffers} = Scope.extend:
-    val its = parts(buffers)(open, close)
-    val receiveNext = its.receiver(receiveOp(its.socket, _))
-    new ConnectedDatagramSocket[Address]:
-      val address: Address = local(its.socket)
-      val peer: Address = remote(its.socket)
-      def maxPacketSize: Int = buffers.bufferSize
-      def receive()(using Async^): Bytes =
-        its.receiving(io.perform(receiveNext))(identity)
-      def send(bytes: Bytes)(using Async^): Unit =
-        its.sending(bytes)(buf => io.perform(sendOp(its.socket, buf))) // an op for each packet
+  )(using s: Scope^, a: Async^): ConnectedDatagramSocket[Address]^{s, buffers} =
+    Scope.borrowing(buffers.borrowers):
+      val its = parts(buffers)(open, close)
+      val receiveNext = its.receiver(receiveOp(its.socket, _))
+      new ConnectedDatagramSocket[Address]:
+        val address: Address = local(its.socket)
+        val peer: Address = remote(its.socket)
+        def maxPacketSize: Int = buffers.bufferSize
+        def receive()(using Async^): Bytes =
+          its.receiving(io.perform(receiveNext))(identity)
+        def send(bytes: Bytes)(using Async^): Unit =
+          its.sending(bytes)(buf => io.perform(sendOp(its.socket, buf))) // an op for each packet

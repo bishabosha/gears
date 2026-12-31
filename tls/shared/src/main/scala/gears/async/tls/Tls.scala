@@ -5,6 +5,7 @@ import gears.async.io.Interface
 import gears.async.io.Io
 import gears.async.io.IpStreams
 import gears.async.io.Resolving
+import gears.async.streams.Borrowers
 import gears.async.streams.Buffers
 import gears.async.streams.Scope
 import gears.async.streams.Stream
@@ -168,15 +169,18 @@ object Tls:
   )(using s: Scope^, a: Async^): TlsClient^{s} = Scope.extend:
     val made = Scope.open(Platform.clientContext(context))
     val opened = buffers(connections)
+    val lent = Scope.bracket(Borrowers())(_.end()) // its connections, ended before what they use
     new TlsClient:
       private val context: Context^{made} = made
       private val pool: (Buffers | Null)^{opened} = opened
+      private val borrowers: Borrowers^{lent} = lent
       private[tls] def securing[X^ >: {this}](connection: Connection^, serverName: String)(using
           s: Scope.Of[X]^{connection, caps.any},
           a: Async^
       ): SecureConnection^{s, connection, this} =
         require(serverName.nonEmpty, "A server has a name, or an address")
-        this.context.secure[X](connection, serverName, this.pool)
+        Scope.borrowing[{connection, this}](this.borrowers):
+          this.context.secure[{X, s}](connection, serverName, this.pool)
 
   /** A server set up with `context`, which says who it is. Its buffers are as a client's: `connections` of them can be
     * secured at once.
@@ -191,14 +195,17 @@ object Tls:
   )(using s: Scope^, a: Async^): TlsServer^{s} = Scope.extend:
     val made = Scope.open(Platform.serverContext(context))
     val opened = buffers(connections)
+    val lent = Scope.bracket(Borrowers())(_.end()) // its connections, ended before what they use
     new TlsServer:
       private val context: Context^{made} = made
       private val pool: (Buffers | Null)^{opened} = opened
+      private val borrowers: Borrowers^{lent} = lent
       private[tls] def securing[X^ >: {this}](connection: Connection^)(using
           s: Scope.Of[X]^{connection, caps.any},
           a: Async^
       ): SecureConnection^{s, connection, this} =
-        this.context.secure[X](connection, null, this.pool)
+        Scope.borrowing[{connection, this}](this.borrowers):
+          this.context.secure[{X, s}](connection, null, this.pool)
 
   /** The buffers of `connections` connections, as many each and as large as the platform's library wants: none where it
     * keeps its own. They are opened after the context, and so closed before it is released: a connection that goes on

@@ -8,9 +8,11 @@ import gears.async.streams.Scope
 import gears.async.streams.Scope.{Opening, Resource}
 import gears.async.streams.net.Connection
 
+import java.io.IOException
 import java.nio.ByteBuffer
 
 import language.experimental.captureChecking
+import caps.unsafe.untrackedCaptures
 
 /** One connection's TLS, as a platform's library does it: bytes in, bytes out, and no I/O of its own. What the peer
   * sent is given to it (`feed`), what it has for the peer is taken from it (`output`), and a call that can't go on
@@ -25,6 +27,17 @@ import language.experimental.captureChecking
   * released before it.
   */
 private[tls] abstract class Engine(using Opening^) extends Resource:
+  @untrackedCaptures private var released = false // under the monitor
+
+  /** Fails with an `IOException` once it has been released: what it was made of is gone, or another's. */
+  final def check(): Unit = if released then throw new IOException("The connection has been released")
+
+  final def release()(using Ending^, Async^): Unit = synchronized:
+    released = true
+    free()
+
+  /** Frees what the library holds for it. */
+  protected def free(): Unit
 
   /** One step of the handshake: whether it is done. If not, it wants more of what the peer sent. Fails with a
     * `TlsException` if the peer is refused, having left what says so in `output`.

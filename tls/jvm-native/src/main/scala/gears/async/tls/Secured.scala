@@ -1,6 +1,7 @@
 package gears.async.tls
 
 import gears.async.Async
+import gears.async.CancelSource
 import gears.async.Semaphore
 import gears.async.io.Interface
 import gears.async.io.Io
@@ -44,8 +45,18 @@ private[tls] final class Secured(engine: Engine^, under: Connection^)(using io: 
   private var endedWithPeer = false // the output was ended by the peer's end, as TLS before 1.3 has it
   private var underOutputEnded = false // under `writing`
 
-  /** A call to the engine, which is one thread's at a time. */
-  private inline def locked[A](inline body: A): A = engine.synchronized(body)
+  // Cancelled once the connection is over, and its peer takes nothing: what waits for it to is given up.
+  private val over = CancelSource()
+
+  /** A call to the engine, which is one thread's at a time, and fails with an `IOException` once it is released. */
+  private inline def locked[A](inline body: A): A = engine.synchronized:
+    engine.check()
+    body
+
+  /** Writes `bytes`, which are the engine's, underneath. */
+  private def send(bytes: ByteBuffer^)(using Async^): Unit =
+    if over.signal.interrupts(under.writeBuffer(bytes)).isEmpty then
+      throw new IOException("The connection has been released")
 
   private def feeding(arrived: ByteBuffer^): Unit = locked(engine.feed(arrived))
 
@@ -63,12 +74,12 @@ private[tls] final class Secured(engine: Engine^, under: Connection^)(using io: 
   private def flushing()(using Async^): Unit =
     val kept = unsent
     if kept != null then
-      if kept.hasRemaining then under.writeBuffer(kept)
+      if kept.hasRemaining then send(kept)
       unsent = null
     var output = locked(engine.output())
     while output.hasRemaining do
       unsent = output
-      under.writeBuffer(output)
+      send(output)
       unsent = null
       output = locked(engine.output())
 
@@ -191,24 +202,30 @@ private[tls] final class Secured(engine: Engine^, under: Connection^)(using io: 
     * not: one that takes nothing meanwhile is told by a reset that it was cut.
     */
   def release()(using Ending^, Async^): Unit =
-    // Its notice only: the connection underneath is its opener's to end.
-    if locked(!outputEnded) then
-      val had = under.writeLimit
-      val limit = if had == null then Secured.Notice else had
-      under.writeWithin(limit)
-      val mine = sending.acquireWithin(limit)
-      if mine == null then under.reset()
-      else
-        try
-          locked {
-            outputEnded = true
-            engine.end()
-          }
-          flushing()
-        catch
-          case _: IOException      => () // a peer that has gone is not told
-          case _: TimeoutException => under.reset()
-        finally mine.release()
+    try
+      // Its notice only: the connection underneath is its opener's to end.
+      if locked(!outputEnded) then
+        val had = under.writeLimit
+        val limit = if had == null then Secured.Notice else had
+        under.writeWithin(limit)
+        val mine = sending.acquireWithin(limit)
+        if mine == null then under.reset()
+        else
+          try
+            locked {
+              outputEnded = true
+              engine.end()
+            }
+            flushing()
+          catch
+            case _: IOException      => () // a peer that has gone is not told
+            case _: TimeoutException => under.reset()
+          finally mine.release()
+    finally
+      // Whoever still sends does not end with the scope: it is stopped, and by its turn's end has done with the
+      // engine's buffers.
+      over.cancel()
+      sending.withPermit(())
 
   /** For the tests: has the engine do `what`, which nothing of a connection's asks of it, and sends what comes of it.
     */

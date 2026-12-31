@@ -81,14 +81,14 @@ sealed abstract class Scope private[Scope] (group: CompletionGroup) extends caps
   /** Releases all of it, the last acquired first. */
   private[Scope] def close()(using Async^): Unit = group.end()
 
-  /** Does `body`, which opens things in this: if it fails they are released, and what that fails with is suppressed in
-    * the failure.
+  /** Does `body`, which opens things in this: if it fails they are released, by `close`, and what that fails with is
+    * suppressed in the failure.
     */
-  private[Scope] inline def releasedIfFailing[A](inline body: A)(using Async^): A =
+  private[Scope] inline def releasedIfFailing[A](inline close: Unit)(inline body: A): A =
     try body
     catch
       case e: Throwable if Scope.released(e) =>
-        try close()
+        try close
         catch case NonFatal(released) => if released ne e then e.addSuppressed(released)
         throw e
 
@@ -147,14 +147,24 @@ object Scope:
     */
   def extend[X^](using Async^)[A](body: (inner: Of[{}]^) ?=> A^{inner, X})(using outer: Scope^): A^{outer, X} =
     val own = outer.nested[{}]()
-    outer.opened[A, X](own.releasedIfFailing(body(using own)))(_ => own.close())
+    outer.opened[A, X](own.releasedIfFailing(own.close())(body(using own)))(_ => own.close())
 
   /** As `extend`, where `body` names what `outer`'s releases may use, for what it opens to be told. */
   private[async] def extending[X^](using outer: Scope^, a: Async^)[A, B^](
       body: (inner: outer.Inner^) ?->{B} A^{inner, X}
   ): A^{outer, X} =
     val own = outer.inner()
-    outer.opened[A, X](own.releasedIfFailing(body(using own)))(_ => own.close())
+    outer.opened[A, X](own.releasedIfFailing(own.close())(body(using own)))(_ => own.close())
+
+  /** As `extending`, of what uses something that ends with `from`: it is released with `outer`, or with that, whichever
+    * ends first. Fails with an `IOException` if that has ended.
+    */
+  private[async] def borrowing[X^](from: Borrowers^)(using outer: Scope^, a: Async^)[A, B^](
+      body: (inner: outer.Inner^) ?->{B} A^{inner, X}
+  ): A^{outer, X} =
+    val own = outer.inner()
+    val borrower = from.add(own.close())
+    outer.opened[A, X](own.releasedIfFailing(borrower.end())(body(using own)))(_ => borrower.end())
 
   /** Acquires a resource with `make` and registers `close` as its release. The only way to register a release: the
     * result is typed `A^{s}`, so the scope cannot be dropped from the type of whatever is built on it. What `close` may

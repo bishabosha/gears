@@ -270,4 +270,4 @@ private[tls] object Platform:
             Some(bytes)
         }
 
-    def release()(using Ending, Async): Unit = gears_tls_free(tls)
+    protected def free(): Unit = gears_tls_free(tls)

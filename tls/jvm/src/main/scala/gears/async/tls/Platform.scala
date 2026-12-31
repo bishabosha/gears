@@ -280,4 +280,4 @@ private[tls] object Platform:
       try engine.getSession.getPeerCertificates.headOption.map(_.getEncoded)
       catch case _: javax.net.ssl.SSLPeerUnverifiedException => None
 
-    def release()(using Ending, Async): Unit = ()
+    protected def free(): Unit = ()
