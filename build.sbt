@@ -55,7 +55,9 @@ lazy val root =
     .jvmSettings(
       Seq(
         scalacOptions += "-release:21",
-        threadedTests
+        threadedTests,
+        // Reactive Streams' verification of `Stream.toPublisher` and `Stream.fromPublisher`.
+        libraryDependencies += "org.reactivestreams" % "reactive-streams-tck-flow" % "1.0.4" % Test
       )
     )
     .nativeSettings(

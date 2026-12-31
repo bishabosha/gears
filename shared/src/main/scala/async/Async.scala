@@ -29,7 +29,8 @@ import scala.util.boundary
   * @see
   *   [[Async$.group Async.group]] and [[Future$.apply Future.apply]] for [[Async]]-subscoping operations.
   */
-trait Async private[async] (using val support: AsyncSupport, val scheduler: support.Scheduler):
+trait Async private[async] (using val support: AsyncSupport, val scheduler: support.Scheduler)
+    extends caps.SharedCapability:
   /** Waits for completion of source `src` and returns the result. Suspends the computation.
     *
     * @see
@@ -170,33 +171,21 @@ object Async extends AsyncImpl:
   def group[T](body: Async.Spawn ?=> T)(using Async): T =
     withNewCompletionGroup(CompletionGroup().link())(body)
 
-  private def cancelAndWaitGroup(group: CompletionGroup)(using async: Async) =
-    val completionAsync =
-      if CompletionGroup.Unlinked == async.group
-      then async
-      else async.withGroup(CompletionGroup.Unlinked)
-    group.cancel()
-    group.waitCompletion()(using completionAsync.uninterrupted)
-
-  /** Runs a body within another completion group. When the body returns, the group is cancelled and its completion
-    * awaited with the `Unlinked` group.
+  /** Runs a body within another completion group. When the body returns, the group is ended: its members are cancelled
+    * and waited for, and what was deferred in it is done.
     */
   private[async] def withNewCompletionGroup[T](group: CompletionGroup)(body: Async.Spawn ?=> T)(using
       async: Async
   ): T =
-    try body(using async.withGroup(group))
-    finally cancelAndWaitGroup(group)(using async)
-
-  /** A Resource that grants access to the [[Spawn]] capability. On cleanup, every spawned [[Future]] is cancelled and
-    * awaited, similar to [[Async.group]].
-    *
-    * Note that the [[Spawn]] from the resource must not be used for awaiting after allocation.
-    */
-  val spawning = new Resource[Spawn]:
-    override def use[V](body: Spawn => V)(using Async): V = group(spawn ?=> body(spawn))
-    override def allocated(using allocAsync: Async): (Spawn, (Async) ?=> Unit) =
-      val group = CompletionGroup() // not linked to allocAsync's group because it would not unlink itself
-      (allocAsync.withGroup(group), closeAsync ?=> cancelAndWaitGroup(group)(using closeAsync))
+    val result =
+      try body(using async.withGroup(group))
+      catch
+        case e: Throwable =>
+          try group.end()
+          catch case ending: Throwable => if ending ne e then e.addSuppressed(ending)
+          throw e
+    group.end()
+    result
 
   /** An asynchronous data source. Sources can be persistent or ephemeral. A persistent source will always pass same
     * data to calls of [[Source!.poll]] and [[Source!.onComplete]]. An ephemeral source can pass new data in every call.
