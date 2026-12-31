@@ -35,15 +35,15 @@ import caps.unsafe.{unsafeAssumePure, untrackedCaptures}
   * Under capture checking a lease and its value are typed for the borrower's scope and for the pool, and outlive
   * neither.
   */
-final class Pool[K, R] private (
-    idle: FiniteDuration,
-    kept: Int,
-    capacity: R -> Int,
-    open: K -> (Scope^, Async^) ?-> R,
-    spawn: Async.Spawn^ // cancelled, and waited for, as the pool's scope ends
-):
-  this: Pool[K, R]^ =>
+sealed abstract class Pool[K, R] private (idle: FiniteDuration, kept: Int, capacity: R -> Int)
+    extends caps.SharedCapability:
   import Pool.*
+
+  /** Opens a resource for `key`, in the scope it is to live in. */
+  protected def open(key: K)(using Scope^, Async^): R
+
+  /** Begins a future that is cancelled, and waited for, as the pool's scope ends. */
+  protected def living(body: Async^ ?=> Unit): Future[Unit]
 
   /** A resource, and the future it lives in. Guarded by the pool's lock. */
   private final class Entry(val value: R, val living: Future[Unit]):
@@ -62,12 +62,8 @@ final class Pool[K, R] private (
 
   // Guarded by the pool's lock.
   private val slots = HashMap[K, Slot]()
-  @untrackedCaptures private var closed = false
-
-  private def checkOpen(): Unit = if closed then throw new IllegalStateException("The pool is closed")
 
   private def enter(key: K): Slot = synchronized {
-    checkOpen()
     val slot = slots.computeIfAbsent(key, new Slot(_))
     slot.leases += 1
     slot
@@ -124,23 +120,19 @@ final class Pool[K, R] private (
   /** Leases a new entry. */
   private def make(slot: Slot)(using Async^): Entry =
     val opened = Future.Promise[R]()
-    val living = synchronized:
-      checkOpen()
-      Future {
-        try
-          Scope:
-            opened.complete(Success(open(slot.key)))
-            Future.Promise[Unit]().await // until it is cancelled
-        catch case e: Throwable => opened.complete(Failure(e)) // which does nothing if it was opened
-      }(using spawn, spawn)
+    val life = living:
+      try
+        Scope:
+          opened.complete(Success(open(slot.key)))
+          Future.Promise[Unit]().await // until it is cancelled
+      catch case e: Throwable => opened.complete(Failure(e)) // which does nothing if it was opened
     val value =
       try opened.await
       catch
         case e: Throwable =>
-          close(List(living))
-          synchronized(checkOpen()) // cancelled with the pool, and not by whoever asks
+          close(List(life))
           throw e
-    val entry = new Entry(value, living)
+    val entry = new Entry(value, life)
     synchronized {
       slot.single = capacity(entry.value) <= 1
       if !slot.single then slot.entries = entry :: slot.entries
@@ -187,13 +179,9 @@ final class Pool[K, R] private (
         case e: Throwable =>
           leave(slot)
           throw e
-    // Unchecked: the scope may end after the pool has, which this bears, there being nothing left to keep.
-    val giving: (Boolean, Async^) -> Unit = unsafeAssumePure: (keep: Boolean, async: Async^) =>
-      giveBack(slot, entry, keep)(using async)
-    Scope.bracket[{this}](new Lease(entry.value, reused))(lease => giving(lease.kept, summon[Async]))
-
-  /** Leases no more. */
-  private def close(): Unit = synchronized { closed = true }
+    Scope.bracket[{this}](new Lease[R](entry.value, reused) {
+      def end()(using Async^): Unit = giveBack(slot, entry, this.kept)
+    })(_.end())
 
 object Pool:
 
@@ -203,8 +191,11 @@ object Pool:
     *   whether it was taken from the pool. A reused resource may have gone stale while idle, as a connection closed by
     *   its server: a failure on it may be worth retrying on a `fresh` lease
     */
-  final class Lease[+R] private[Pool] (resource: R, val reused: Boolean):
+  sealed abstract class Lease[+R] private[Pool] (resource: R, val reused: Boolean) extends caps.SharedCapability:
     @untrackedCaptures @volatile private[Pool] var kept = false
+
+    /** Gives it back, as its scope ends. */
+    private[Pool] def end()(using Async^): Unit
 
     def value: R^{this} = resource
 
@@ -219,21 +210,25 @@ object Pool:
     * Pool[Address, Connection](idle = 30.seconds, kept = 4)(address => tcp.connect(address))
     * }}}
     * `capacity` is the number of concurrent leases a resource takes: 1 by default, more for a multiplexed connection.
-    * It is evaluated on each lease, and values below 1 count as 1.
+    * It is evaluated on each lease, and values below 1 count as 1. `open` may use shared capabilities only, as what it
+    * opens is used by one borrower after another, from any future.
     */
   def apply[K, R](
       idle: FiniteDuration,
       kept: Int,
       capacity: R -> Int = (_: R) => 1
-  )[C^](
+  )[C^ <: {caps.any.only[caps.SharedCapability]}](
       open: K ->{C} (s: Scope^, a: Async^) ?->{C} R^{s, C}
   )(using
       s: Scope^,
       a: Async^
   ): Pool[K, R]^{s, C} =
     require(kept >= 0, "negative pool size")
-    // Unchecked: resources are owned by the pool with their scopes, and `open` is held as long as the pool.
-    val opening = unsafeAssumePure(open).asInstanceOf[K -> (Scope^, Async^) ?-> R]
     // Unchecked: only spawned with, which waits for nothing of the caller's, and ended with `s`.
     val spawn = unsafeAssumePure(Scope.spawning())
-    Scope.bracket(new Pool[K, R](idle, kept, capacity, opening, spawn))(_.close())
+    val opening = open
+    Scope.bracket[{C}](new Pool[K, R](idle, kept, capacity) {
+      // Unchecked: a resource stays in the scope it is opened in, and what it is made of outlasts the pool.
+      protected def open(key: K)(using Scope^, Async^): R = unsafeAssumePure(opening(key))
+      protected def living(body: Async^ ?=> Unit): Future[Unit] = Future(body)(using spawn, spawn)
+    })(_ => ())
