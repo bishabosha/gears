@@ -357,6 +357,41 @@ lazy val tls =
     // Tested in memory, and over real sockets: a backend of the platform's, and the testkit's buffers.
     .dependsOn(root, ioPoller % Test, ioTestkit % Test)
 
+// HTTP over the streams' connections, plain or secured (`http`): messages, HTTP/1.1, a server and a client, with
+// nothing of another library's.
+lazy val http =
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+    .crossType(CrossType.Full)
+    .in(file("http"))
+    .settings(
+      name := "gears-http",
+      publish / skip := true,
+      libraryDependencies += munit % Test,
+      testFrameworks += MUnitFramework
+    )
+    .jsSettings(jsWasmSettings)
+    .jsSettings(Test / parallelExecution := false) // one event loop runs every suite
+    .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
+    .nativeSettings(tlsNativeLinking)
+    .dependsOn(tls % "compile->compile;test->test", ioPoller % Test, ioTestkit % Test)
+
+// A server of HTTP that runs until the process is told to end, and a client: `httpDemoJVM/run server [port]` and
+// `httpDemoJVM/run get <url>...`, the same of `httpDemoNative`, and for Node.js `httpDemoJS/fastLinkJS` and
+// `node <linked>/main.js <command>`.
+lazy val httpDemo =
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+    .crossType(CrossType.Full)
+    .in(file("http/demo"))
+    .settings(
+      publish / skip := true,
+      Compile / mainClass := Some("gears.async.http.demo.HttpDemoMain")
+    )
+    .jsSettings(jsWasmSettings)
+    .jsSettings(scalaJSUseMainModuleInitializer := true)
+    .jvmSettings(scalacOptions += "-release:21", Compile / run / fork := true)
+    .nativeSettings(scalacOptions += "-release:21", tlsNativeLinking)
+    .dependsOn(http, ioPoller, ioTestkit)
+
 // The platforms' TLS against each other (`tls/interop`): one program, a TLS server or a client of one, built for each
 // platform, and a suite on the JVM that runs every pair of them as processes, which `tlsInteropJVM/testFull` does. The
 // suite is told how each is run by the build, which is what links them.
