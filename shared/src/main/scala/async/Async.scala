@@ -187,6 +187,9 @@ object Async extends AsyncImpl:
     group.end()
     result
 
+  /** A context like the caller's, whose futures are `group`'s: see `streams.Scope.spawn`. */
+  private[async] def spawningIn(group: CompletionGroup)(using async: Async): Spawn = async.withGroup(group)
+
   /** An asynchronous data source. Sources can be persistent or ephemeral. A persistent source will always pass same
     * data to calls of [[Source!.poll]] and [[Source!.onComplete]]. An ephemeral source can pass new data in every call.
     *

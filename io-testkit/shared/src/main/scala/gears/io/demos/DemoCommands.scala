@@ -127,6 +127,19 @@ class DemoCommands(backends: DemoBackends) {
   ): Unit = {
     ipStreams(choice).run(GearsKeyValue.run(ipAddress(host, port, Protocol.IPv4), count))
   }
+  @main(
+    name = "kv4-pooled",
+    doc = "a client of kv4-serve whose commands each lease a connection from a pool, several at once"
+  )
+  def kv4Pooled(
+      @arg host: String = "127.0.0.1",
+      @arg port: Int = 9999,
+      @arg count: Int = 1000,
+      @arg(doc = "how many commands are under way at once, and so how many connections there are") parallel: Int = 8,
+      choice: BackendChoice
+  ): Unit = {
+    ipStreams(choice).run(GearsPooledKeyValue.run(ipAddress(host, port, Protocol.IPv4), count, parallel))
+  }
   @main(name = "kv6-serve")
   def kv6Serve(@arg host: String = "::1", @arg port: Int = 9999, choice: BackendChoice): Unit = {
     ipStreams(choice).run(GearsKeyValue.serve(ipAddress(host, port, Protocol.IPv6)))

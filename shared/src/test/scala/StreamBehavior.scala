@@ -2,10 +2,13 @@ import gears.async.Async
 import gears.async.AsyncOperations.sleep
 import gears.async.Future
 import gears.async.default.given
+import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
+import gears.async.streams.Text
 import gears.async.withTimeoutOption
 
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicInteger
 import scala.util.Failure
 import scala.util.Success
@@ -799,6 +802,33 @@ class StreamBehavior extends munit.FunSuite {
       assertEquals(ch.read(), Right(2))
       val held5 = ch.read().isLeft
       assert(held5)
+  }
+
+  test("Text.decoding keeps a character cut across chunks until the rest of it has come") {
+    Async.fromSync:
+      val text = "h\u00e9llo \u20ac \ud834\udd1e!" // characters of two, three and four bytes
+      val bytes = text.getBytes(StandardCharsets.UTF_8)
+      val aByteAtATime = of(bytes.map(b => Bytes.wrap(Array(b)))*)
+      val out = aByteAtATime.through(Text.decoding(StandardCharsets.UTF_8)).runToList
+      assertEquals(out.mkString, text)
+      assert(out.forall(_.nonEmpty), "something was emitted for a chunk that completed no character")
+      val whole = of(Bytes.wrap(bytes)).through(Text.decoding(StandardCharsets.UTF_8)).runToList
+      assertEquals(whole, List(text))
+  }
+
+  test("Text.decoding replaces a character the stream ends within") {
+    Async.fromSync:
+      val bytes = "ok\u20ac".getBytes(StandardCharsets.UTF_8).dropRight(1)
+      val out = of(Bytes.wrap(bytes)).through(Text.decoding(StandardCharsets.UTF_8)).runToList
+      assertEquals(out.mkString, "ok\ufffd")
+  }
+
+  test("Text.lines cuts text at its line endings, wherever the text itself was cut") {
+    Async.fromSync:
+      val out = of("a\r", "\nb", "c\n", "\nlast").through(Text.lines).runToList
+      assertEquals(out, List("a", "bc", "", "last"))
+      assertEquals(of("one\n").through(Text.lines).runToList, List("one"))
+      assertEquals(of[String]().through(Text.lines).runToList, Nil)
   }
 
   test("eval is a stream of what was done, done each time it is run") {

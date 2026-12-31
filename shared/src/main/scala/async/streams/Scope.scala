@@ -76,6 +76,9 @@ sealed abstract class Scope private[Scope] (group: CompletionGroup) extends caps
     // Unchecked: made of nothing, and released by this scope.
     unsafeAssumePure(new Scope.Of[{C, this}](CompletionGroup()))
 
+  /** What futures of this scope are spawned with: it has them over before it releases anything. */
+  private[streams] def spawn(using a: Async^): Async.Spawn^{this, a} = Async.spawningIn(group)
+
   /** Does `body` in this, for one who is to wait for it, and may be cancelled. */
   private[Scope] def during[A](body: Async^ ?=> A)(using a: Async^): A =
     group.link()

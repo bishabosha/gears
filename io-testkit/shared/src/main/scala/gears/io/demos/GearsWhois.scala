@@ -5,46 +5,32 @@ import gears.async.io.Io
 import gears.async.io.IpSocketAddress
 import gears.async.io.IpStreams
 import gears.async.io.Resolving
-import gears.async.io.testkit.BufferArena
+import gears.async.streams.Bytes
+import gears.async.streams.Scope
+import gears.async.streams.Text
 import gears.io.testkit.SimpleIO
 
 import java.nio.charset.StandardCharsets
 
-import DemoIO.text
+import language.experimental.captureChecking
+import language.experimental.separationChecking
 
-/** Resolve, connect to port 43, send one query line, print the raw reply. Written with `SimpleIO` where a result reads
-  * better than an op and a slot: `resolve` returns the addresses, `read` the bytes received.
+/** Resolve, connect to port 43, send one query line, print the reply. The reply is read as lines of text, whichever way
+  * the network cuts it: a character or a line that comes in two reads is put together.
   */
 object GearsWhois {
-  def run(host: String, port: Int, query: String)(using io: Io[IpStreams & Resolving], async: Async): Unit = {
-    BufferArena.scoped { arena =>
-      val buf = arena.allocate(8192)
-      val resolvedAll = SimpleIO.resolve(host) // a failed lookup throws
-      val resolved = resolvedAll.head
-      val address = IpSocketAddress(resolved, port)
-      println(s"resolved $host to $address (${resolvedAll.length} addresses)")
-      val fd = SimpleIO.connect(address)
-      try {
-        println(s"connected; sending query `$query`")
-        buf.clear()
-        buf.put(s"$query\r\n".getBytes(StandardCharsets.UTF_8))
-        buf.flip()
-        SimpleIO.writeAll(fd, buf)
-        var received = 0L
-        var eof = false
-        while !eof do {
-          buf.clear()
-          val got = SimpleIO.read(fd, buf)
-          if got == 0 then eof = true // nothing added: the server closed the connection
-          else {
-            received += got
-            buf.flip()
-            print(text(buf)) // Raw reply text, exactly as received.
-          }
-        }
-        println(s"--- server closed the connection after $received bytes")
-      } finally io.perform(io.ops.close(fd))
-    }
+  def run(host: String, port: Int, query: String)(using io: Io[IpStreams & Resolving], async: Async^): Unit = Scope {
+    val resolvedAll = SimpleIO.resolve(host) // a failed lookup throws
+    val address = IpSocketAddress(resolvedAll.head, port)
+    println(s"resolved $host to $address (${resolvedAll.length} addresses)")
+    val server = SocketBytes.connect(address)
+    println(s"connected; sending query `$query`")
+    server.write(Bytes.encode(s"$query\r\n", StandardCharsets.UTF_8))
+    var received = 0
+    for line <- server.reads.through(Text.decoding(StandardCharsets.UTF_8)).through(Text.lines) do
+      println(line)
+      received += 1
+    println(s"--- server closed the connection after $received lines")
   }
 
   /** Resolves a host and prints every address. */
