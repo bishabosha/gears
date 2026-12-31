@@ -34,6 +34,9 @@ sealed abstract class Scope private[Scope] (group: CompletionGroup) extends caps
     */
   type Made[A, X^] = Scope.Making[A, C, {this}, X]
 
+  /** What makes such an `A`, which may be a capability, new with it. */
+  type Make[A, X^] = Scope.MakingNew[A, C, {this}, X]
+
   /** What releases such an `A`: it may use the `A`, what else was opened in the scope, and `C`. */
   type Release[A, X^] = Scope.Releasing[A^{this, X}, C, {this}]
 
@@ -50,11 +53,11 @@ sealed abstract class Scope private[Scope] (group: CompletionGroup) extends caps
       catch case NonFatal(e) => ended.addSuppressed(e)
       throw ended
 
-  /** Has `close` release what `make` opens. That is this scope's from then on, and is typed so: no longer for what it
+  /** Has `close` release `it`, just opened. That is this scope's from then on, and is typed so: no longer for what it
     * was lent by as it was made.
     */
-  private[Scope] def opened[A, X^](make: => Made[A, {X, caps.any}])(close: Release[A, X])(using Async^): A^{this, X} =
-    val made: A = unsafeAssumePure(make) // unchecked: this scope's, and still said to be made of `X`
+  private[Scope] def opened[A, X^](it: Made[A, {X, caps.any}])(close: Release[A, X])(using Async^): A^{this, X} =
+    val made: A = unsafeAssumePure(it) // unchecked: this scope's, and still said to be made of `X`
     val closing: Release[A, X] = close
     add(closing(made))
     made
@@ -84,6 +87,7 @@ object Scope:
   // signature that names one of them is checked before the scope's class is.
   type Releasing[A, S1^, S2^] = (a: Async^) ?->{S1, S2} A ->{a, S1, S2} Unit
   type Making[A, S1^, S2^, X^] = A^{S1, S2, X}
+  type MakingNew[A, S1^, S2^, X^] = (o: Async^) ?->{S1, S2, X} A^{caps.fresh, S1, S2, X}
   type Deferring[S1^, S2^] = (a: Async^) ?->{S1, S2} Unit
 
   /** A scope whose releases may use `X`. */
@@ -138,11 +142,13 @@ object Scope:
     * {{{
     * Scope.bracket[{pool}](pool.take())(_.giveBack())
     * }}}
+    * It may be a capability, made here: `s`'s from then on, as anything else is. The type of a new one does not say
+    * what it is made of, so `make` may use what is opened in `s`, what `s` allows, and `X`, and nothing else.
     */
-  def bracket[X^](using s: Scope^)[A](make: ->{s, X, caps.any} s.Made[A, X])(close: s.Release[A, X])(using
+  def bracket[X^](using s: Scope^)[A](make: s.Make[A, X])(close: s.Release[A, X])(using
       a: Async^
   ): A^{s, X} =
-    s.opened[A, X](make)(close)
+    s.opened[A, X](make(using a))(close)
 
   /** What futures are spawned with that go on until `s` ends, whatever group they are spawned in: they are cancelled
     * then, and waited for, before what was opened earlier in `s` is released.

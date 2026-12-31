@@ -17,5 +17,5 @@ private[streams] def made[H <: AnyRef](using io: Io[Handles])(open: Slot[H] => i
 /** A handle, as `made`, which the op `close` makes closes when the scope ends. */
 private[streams] def handle[H <: AnyRef](using
     io: Io[Handles]
-)(open: Slot[H] => io.Op, close: H^ -> io.Op)(using s: Scope^, a: Async^): H^{s} =
+)(open: Slot[H] -> io.Op, close: H^ -> io.Op)(using s: Scope^, a: Async^): H^{s} =
   Scope.bracket(made(open))(h => io.perform(close(h)))

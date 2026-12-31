@@ -60,7 +60,7 @@ object udp:
   )(using s: Scope^, a: Async^): DatagramClient[IpSocketAddress]^{s} =
     DatagramSocket.client[IpSocketAddress](sockets, maxPacketSize)(
       new DatagramSocket.Connecting[IpSocketAddress]:
-        def apply(buffers: Buffers^, remote: IpSocketAddress, local: IpSocketAddress | Null)(using
+        def apply(buffers: Buffers, remote: IpSocketAddress, local: IpSocketAddress | Null)(using
             s: Scope^,
             a: Async^
         ): ConnectedDatagramSocket[IpSocketAddress]^{s, buffers} =

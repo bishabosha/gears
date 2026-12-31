@@ -146,7 +146,7 @@ final case class GearsServer private (
     // What it listens with is its own, and is closed when it stops serving, however it does: so it is made where it
     // serves, which says here where it listens, or that it could not.
     val bound = Future.Promise[IpSocketAddress]()
-    val serving = Scope.bracket {
+    val running =
       Future {
         Scope {
           val opened = Try {
@@ -160,7 +160,7 @@ final case class GearsServer private (
           for (listener, secure) <- opened do HttpServer.serve(listener, handler, secure, settings, shutdown.signal)
         }
       }
-    } { serving =>
+    val serving = Scope.bracket(running) { serving =>
       // With its scope it is stopped at once, and has stopped when the scope has ended.
       serving.cancel()
       serving.awaitResult: Unit

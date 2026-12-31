@@ -193,10 +193,10 @@ final class HttpClient private (
       if http2 != null then
         // A connection that carries many requests at once: kept for as long as it will take another.
         Scope.bracket[{pool}](lease)(lease => if lease.value.http2.nn.usable then lease.keep())
-        val answer = Scope.bracket {
+        val exchanged =
           try http2.exchange(asking)
           catch case e: Http2Refused if replayable => throw new HttpClient.Stale(e)
-        }(answer => http2.done(answer))
+        val answer = Scope.bracket(exchanged)(answer => http2.done(answer))
         status = answer.status
         headers = answer.headers
         answer.body

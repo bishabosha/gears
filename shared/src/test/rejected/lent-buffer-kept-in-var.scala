@@ -10,4 +10,4 @@ import java.nio.ByteBuffer
 
 class Keeper:
   private var kept: ByteBuffer | Null = null
-  def test(pool: Buffers^)(using Async^): Unit = pool.lend { set => kept = set(0) }
+  def test(pool: Buffers)(using Async^): Unit = pool.lend { set => kept = set(0) }

@@ -10,4 +10,4 @@ import java.nio.ByteBuffer
 
 class Keeper:
   private var kept: ByteBuffer | Null = null
-  def test(set: Buffers.Set^): Unit = kept = set(0)
+  def test(set: Buffers.Set): Unit = kept = set(0)

@@ -79,11 +79,13 @@ private[tls] abstract class EngineContext(using Opening^) extends Context:
   /** A connection's engine, over `buffers` that are its own for as long as it is used: a client's to the server
     * `serverName`, a server's with none.
     */
-  def engine(serverName: String | Null, buffers: Buffers.Set^)(using Opening^): Engine
+  def engine(serverName: String | Null, buffers: Buffers.Set)(using Opening^): Engine
 
   final def secure(under: Connection^, serverName: String | Null, pool: (Buffers | Null)^)(using
       io: Io[Interface],
       s: Scope^,
       a: Async^
   ): SecureConnection^{s, under, pool, this} =
-    Secured.opened(under, pool.nn)(engine(serverName, _)(using _))
+    pool match
+      case buffers: Buffers => Secured.opened(under, buffers)(engine(serverName, _)(using _))
+      case null             => throw new IllegalStateException("An engine has buffers")

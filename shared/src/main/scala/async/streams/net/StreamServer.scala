@@ -97,7 +97,7 @@ object StreamServer:
   )(
       connections: Int,
       bufferSize: Int
-  )(listen: Slot[io.ops.Listener] => io.Op)(using s: Scope^, a: Async^): StreamServer^{s} = Scope.extend:
+  )(listen: Slot[io.ops.Listener] -> io.Op)(using s: Scope^, a: Async^): StreamServer^{s} = Scope.extend:
     // First, so freed last: once the listener is closed and no connection holds a buffer of them. A connection holds one
     // for each direction.
     val pool = Buffers.open(bufferSize, sets = connections, perSet = 2)(support.buffers())

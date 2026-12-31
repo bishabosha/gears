@@ -99,7 +99,7 @@ object ByteSource:
       io: Io[ByteStreams]
   )(
       handle: io.ops.Readable^,
-      set: Buffers.Set^,
+      set: Buffers.Set,
       at: Int,
       reading: Semaphore, // to read: the op and its buffer are one reader's at a time
       endsOnce: Boolean
@@ -169,7 +169,7 @@ object ByteSink:
     */
   private[streams] def writing(using
       io: Io[ByteStreams]
-  )(handle: io.ops.Writable^, set: Buffers.Set^, at: Int): Timed^{handle, set} =
+  )(handle: io.ops.Writable^, set: Buffers.Set, at: Int): Timed^{handle, set} =
     val writing = Semaphore(1) // to write: the op and its buffer are one writer's at a time
     val writeOp = io.ops.write(handle, set(at))
     var broken: IOException | Null = null // with the turn: a write did not finish, so nothing can follow it
