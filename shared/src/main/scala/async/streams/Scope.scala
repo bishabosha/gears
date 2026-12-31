@@ -48,6 +48,9 @@ sealed abstract class Scope private[Scope] (group: CompletionGroup) extends caps
   /** Something to do when this scope ends, that opens nothing: it may use what was opened in the scope, and `C`. */
   type Deferred = Scope.Deferring[C, {this}]
 
+  /** A scope within this one: its releases may use what this one's may, and what was opened in this. */
+  type Inner = Scope.Within[C, {this}]
+
   /** Has `last` done when this ends, before what was added earlier. In a scope that has ended, as one may while
     * something is being opened in it, it is done at once, since nothing else will do it, and then this fails.
     */
@@ -67,10 +70,13 @@ sealed abstract class Scope private[Scope] (group: CompletionGroup) extends caps
     add(closing(made))
     made
 
-  /** A scope whose releases may use what this one's may, and this one. */
-  private[Scope] def nested(): Scope.Of[{C, this}]^{C, this} =
+  /** A scope within this one, whose releases may use `X`: what this one's may, and this one, or less. */
+  private[Scope] def nested[X^ <: {C, this}](): Scope.Of[X]^{this} =
     // Unchecked: made of nothing, and released by this scope.
-    unsafeAssumePure(new Scope.Of[{C, this}](CompletionGroup()))
+    unsafeAssumePure(new Scope.Of[X](CompletionGroup()))
+
+  /** One whose releases may use all of that. */
+  private[Scope] def inner(): Inner^{this} = nested[{C, this}]()
 
   /** Releases all of it, the last acquired first. */
   private[Scope] def close()(using Async^): Unit = group.end()
@@ -96,6 +102,7 @@ object Scope:
   type MakingNew[A, S1^, S2^, X^] = (a: Async^) ?->{S1, S2, X} A^{caps.fresh, S1, S2, X}
   type MakingResource[A, S1^, S2^, X^] = (o: Opening^) ?->{S1, S2, X} A^{caps.fresh, o, S1, S2, X}
   type Deferring[S1^, S2^] = (a: Async^) ?->{S1, S2} Unit
+  type Within[S1^, S2^] = Of[{S1, S2}]
 
   /** A scope whose releases may use `X`. */
   final class Of[X^] private[Scope] (group: CompletionGroup) extends Scope(group):
@@ -110,7 +117,10 @@ object Scope:
     * `body` may: say it (`Scope.allowing[{io}]`) where a release uses something from outside the
     * scope.
     */
-  def apply[X^](using a: Async^)[R](body: (Of[X]^, Async.Spawn^) ?->{X} R): R =
+  def apply[X^](using a: Async^)[R](body: (Of[X]^, Async.Spawn^) ?->{X} R): R = run[X](body)
+
+  /** As `apply`, where `body` may use more than the scope's releases may. */
+  private[streams] def run[X^](using a: Async^)[R, B^](body: (Of[X]^, Async.Spawn^) ?->{B} R): R =
     val group = CompletionGroup().link()
     Async.withNewCompletionGroup(group)(spawn ?=> body(using new Of[X](group), spawn))
 
@@ -135,8 +145,15 @@ object Scope:
     *   Scope.open[{source}](new Decoded(source, reader)) // released before `reader`
     * }}}
     */
-  def extend[X^](using Async^)[A](body: (inner: Scope^) ?=> A^{inner, X})(using outer: Scope^): A^{outer, X} =
-    val own = outer.nested()
+  def extend[X^](using Async^)[A](body: (inner: Of[{}]^) ?=> A^{inner, X})(using outer: Scope^): A^{outer, X} =
+    val own = outer.nested[{}]()
+    outer.opened[A, X](own.releasedIfFailing(body(using own)))(_ => own.close())
+
+  /** As `extend`, where `body` names what `outer`'s releases may use, for what it opens to be told. */
+  private[async] def extending[X^](using outer: Scope^, a: Async^)[A, B^](
+      body: (inner: outer.Inner^) ?->{B} A^{inner, X}
+  ): A^{outer, X} =
+    val own = outer.inner()
     outer.opened[A, X](own.releasedIfFailing(body(using own)))(_ => own.close())
 
   /** Acquires a resource with `make` and registers `close` as its release. The only way to register a release: the

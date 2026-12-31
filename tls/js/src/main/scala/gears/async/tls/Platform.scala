@@ -114,12 +114,8 @@ private[tls] object Platform:
 
   def clientContext(context: TlsContext)(using Opening): Context =
     val nodeContext = secured(context)
-    new Context:
-      def secure(under: Connection, serverName: String | Null, pool: Buffers | Null)(using
-          Io[Interface],
-          Scope,
-          Async
-      ): SecureConnection =
+    new NodeContext:
+      def opened(under: Connection, serverName: String | Null)(using Io[Interface], Scope, Async): SecureConnection =
         NodeSecured.opened(under, client = true, verifying = false) { stream =>
           val connecting = options(context.offered, nodeContext)
           connecting.socket = stream
@@ -139,12 +135,8 @@ private[tls] object Platform:
     // Who the server is by the name a client asks for, where it is another by one: a secure context each.
     val byName: Map[String, js.Object] =
       context.named.map((name, identity) => name -> secureContext(context.trusted, Some(identity), context.older))
-    new Context:
-      def secure(under: Connection, serverName: String | Null, pool: Buffers | Null)(using
-          Io[Interface],
-          Scope,
-          Async
-      ): SecureConnection =
+    new NodeContext:
+      def opened(under: Connection, serverName: String | Null)(using Io[Interface], Scope, Async): SecureConnection =
         NodeSecured.opened(under, client = false, verifying = context.certified) { stream =>
           val accepting = options(context.offered, nodeContext)
           accepting.isServer = true

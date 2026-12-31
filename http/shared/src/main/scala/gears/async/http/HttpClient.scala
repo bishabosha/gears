@@ -50,11 +50,11 @@ final class HttpClient private (
   private[http] def opened: Int = connections.get()
 
   /** A connection to where `request` is to be sent, secured if its scheme is `https`. */
-  private def connect(request: HttpRequest[?])(using s: Scope^, a: Async^): Connection^{s, this} =
+  private def connect[X^ >: {this}](request: HttpRequest[?])(using s: Scope.Of[X]^, a: Async^): Connection^{s, this} =
     val secure = HttpClient.secure(request)
     val (host, port) = HttpClient.hostAndPort(request.authority, if secure then 443 else 80)
     connections.incrementAndGet()
-    if secure then tls.connect(host, port, settings.socket, settings.connectTimeout)
+    if secure then tls.connect[X](host, port, settings.socket, settings.connectTimeout)
     else tcp.connect(host, port, settings.socket, settings.connectTimeout)
 
   /** Sends `request`, which has no body and asks for `protocol` to be spoken instead, and gives the head of what the
@@ -66,8 +66,8 @@ final class HttpClient private (
     * too, and whatever the server sent after its head: closed when the scope ends. Where a connection was opened to
     * find out which the server speaks, and it speaks HTTP/1.1, that connection is the one.
     */
-  private[http] def upgrade(request: HttpRequest[?], protocol: String, keyed: Seq[Header] = Nil)(using
-      s: Scope^,
+  private def upgrading[X^ >: {this}](request: HttpRequest[?], protocol: String, keyed: Seq[Header])(using
+      s: Scope.Of[X]^,
       a: Async^
   ): HttpClient.Upgraded^{s, this} =
     val secure = HttpClient.secure(request)
@@ -96,14 +96,14 @@ final class HttpClient private (
               val status = if answer.status / 100 == 2 then 101 else answer.status
               new HttpClient.Upgraded(ResponseHead(status, answer.headers), answer.connection, stream = true)
     if tunnelled != null then tunnelled
-    else upgradeConnection(request, protocol, keyed)
+    else upgradeConnection[X](request, protocol, keyed)
 
-  private def upgradeConnection(request: HttpRequest[?], protocol: String, keyed: Seq[Header])(using
-      s: Scope^,
+  private def upgradeConnection[X^ >: {this}](request: HttpRequest[?], protocol: String, keyed: Seq[Header])(using
+      s: Scope.Of[X]^,
       a: Async^
   ): HttpClient.Upgraded^{s, this} =
-    Scope.extend:
-      val connection = connect(request)
+    Scope.extending[{this}]:
+      val connection = connect[{X, s}](request)
       connection.writeWithin(settings.writeTimeout)
       upgradeOver(new Http1(connection), connection, request, protocol, keyed)
 
@@ -239,6 +239,13 @@ final class HttpClient private (
         ReceivedBody(ContentEncoding.decode(body), body)
 
 object HttpClient:
+
+  extension [Y^](client: HttpClient^{Y})
+    /** As `upgrading`, in the client's scope or one within it. */
+    private[http] def upgrade[X^ >: Y](request: HttpRequest[?], protocol: String, keyed: Seq[Header] = Nil)(using
+        s: Scope.Of[X]^,
+        a: Async^
+    ): Upgraded^{s, client} = client.upgrading[X](request, protocol, keyed)
 
   /** How a client waits for a server, and what it keeps.
     *

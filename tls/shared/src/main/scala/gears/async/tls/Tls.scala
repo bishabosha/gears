@@ -53,70 +53,98 @@ trait SecureConnection extends Connection:
   def peerCertificate: Option[Array[Byte]]
 
 /** What an application secures its outgoing connections with: its settings, read once and shared by them all. */
-trait TlsClient:
+sealed abstract class TlsClient:
+  self: TlsClient^ =>
 
-  /** `connection` secured, to the server `serverName`: the name it asks the server for, and which the server's
-    * certificate must be of, or the address it must be of if `serverName` is one. The handshake is done here, and fails
-    * with a `TlsException` if the server is not who it should be. When the scope ends its output is ended, if that was
-    * not done, and `connection` is left to the scope it was opened in, which must use it for nothing else meanwhile.
-    * {{{
-    * Scope:
-    *   val connection = client.secure(tcp.connect(address), "example.org")
-    *   ...
-    * // the secured connection ended, and then the one underneath closed
-    * }}}
-    */
-  def secure(connection: Connection^, serverName: String)(using
-      s: Scope^{connection, caps.any},
+  private[tls] def securing[X^ >: {this}](connection: Connection^, serverName: String)(using
+      s: Scope.Of[X]^{connection, caps.any},
       a: Async^
   ): SecureConnection^{s, connection, this}
 
-  /** A connection to `port` at `host`, a name or an address, secured to the server of that name: `tcp.connect`, and
-    * `secure` with the host as the server's name. If the handshake fails, the connection is closed at once.
-    */
-  final def connect(host: String, port: Int)(using
-      io: Io[IpStreams & Resolving],
-      support: StreamApp.IoSupport
-  )(using s: Scope^, a: Async^): SecureConnection^{s, this} =
-    Scope.extend(secure(tcp.connect(host, port), host))
+object TlsClient:
 
-  /** A connection as `connect(host, port)` makes it, whose socket opens with `options`, and which has `timeout` to be
-    * made in, connected and secured: a server that takes the connection and then says nothing, or too little at a time,
-    * fails it then, with a `TimeoutException`, and it is closed.
-    */
-  final def connect(
-      host: String,
-      port: Int,
-      options: gears.async.io.SocketOptions,
-      timeout: scala.concurrent.duration.FiniteDuration = gears.async.streams.net.StreamClient.ConnectTimeout
-  )(using
-      io: Io[IpStreams & Resolving],
-      support: StreamApp.IoSupport
-  )(using s: Scope^, a: Async^): SecureConnection^{s, this} =
-    Scope.extend:
-      val began = System.nanoTime()
-      val plain = tcp.connect(host, port, options, timeout)
-      plain.readUntil(began + timeout.toNanos)
-      val secured = secure(plain, host)
-      plain.readWithin(null)
-      secured
+  // Of a client that captures `Y`, in a scope whose releases may use that, which one that ends after the client's may
+  // not: a connection still has its end to send as it is released, from the client's buffers.
+  extension [Y^](client: TlsClient^{Y})
+
+    /** `connection` secured, to the server `serverName`: the name it asks the server for, and which the server's
+      * certificate must be of, or the address it must be of if `serverName` is one. The handshake is done here, and
+      * fails with a `TlsException` if the server is not who it should be. When the scope ends its output is ended, if
+      * that was not done, and `connection` is left to the scope it was opened in, which must use it for nothing else
+      * meanwhile.
+      * {{{
+      * Scope:
+      *   val connection = client.secure(tcp.connect(address), "example.org")
+      *   ...
+      * // the secured connection ended, and then the one underneath closed
+      * }}}
+      * The scope is the client's or one within it, and is the one it is called in. A method that is given both says so:
+      * {{{
+      * def dial[X^](client: TlsClient^{X})(using s: Scope.Of[X]^, a: Async^): SecureConnection^{s, client} =
+      *   client.connect("example.org", 443)
+      * }}}
+      */
+    def secure[X^ >: Y](connection: Connection^, serverName: String)(using
+        s: Scope.Of[X]^{connection, caps.any},
+        a: Async^
+    ): SecureConnection^{s, connection, client} = client.securing[X](connection, serverName)
+
+    /** A connection to `port` at `host`, a name or an address, secured to the server of that name: `tcp.connect`, and
+      * `secure` with the host as the server's name. If the handshake fails, the connection is closed at once.
+      */
+    def connect[X^ >: Y](host: String, port: Int)(using
+        io: Io[IpStreams & Resolving],
+        support: StreamApp.IoSupport
+    )(using s: Scope.Of[X]^, a: Async^): SecureConnection^{s, client} =
+      Scope.extending[{client}](client.securing[{X, s}](tcp.connect(host, port), host))
+
+    /** A connection as `connect(host, port)` makes it, whose socket opens with `options`, and which has `timeout` to be
+      * made in, connected and secured: a server that takes the connection and then says nothing, or too little at a
+      * time, fails it then, with a `TimeoutException`, and it is closed.
+      */
+    def connect[X^ >: Y](
+        host: String,
+        port: Int,
+        options: gears.async.io.SocketOptions,
+        timeout: scala.concurrent.duration.FiniteDuration = gears.async.streams.net.StreamClient.ConnectTimeout
+    )(using
+        io: Io[IpStreams & Resolving],
+        support: StreamApp.IoSupport
+    )(using s: Scope.Of[X]^, a: Async^): SecureConnection^{s, client} =
+      Scope.extending[{client}]:
+        val began = System.nanoTime()
+        val plain = tcp.connect(host, port, options, timeout)
+        plain.readUntil(began + timeout.toNanos)
+        val secured = client.securing[{X, s}](plain, host)
+        plain.readWithin(null)
+        secured
 
 /** What an application secures the connections it accepts with. */
-trait TlsServer:
+sealed abstract class TlsServer:
+  self: TlsServer^ =>
 
-  /** `connection` secured, as the server. The handshake is done here, and fails with a `TlsException` if the client is
-    * not speaking TLS, or wants what this server does not offer. Ended with the scope as a client's is. For a server
-    * that works on what it accepts in streams:
-    * {{{
-    * listener.sessions(c => Stream.scoped(serve(server.secure(c)))).parJoin(listener.connections)
-    * }}}
-    * The connection is accepted and the handshake done where the stream is run, and not where it is made: beside the
-    * others', in a stage that runs its streams in parallel, so that a client that is slow about its own keeps no other
-    * waiting.
-    */
-  def secure(
+  private[tls] def securing[X^ >: {this}](
       connection: Connection^
-  )(using s: Scope^{connection, caps.any}, a: Async^): SecureConnection^{s, connection, this}
+  )(using s: Scope.Of[X]^{connection, caps.any}, a: Async^): SecureConnection^{s, connection, this}
+
+object TlsServer:
+
+  extension [Y^](server: TlsServer^{Y})
+
+    /** `connection` secured, as the server. The handshake is done here, and fails with a `TlsException` if the client
+      * is not speaking TLS, or wants what this server does not offer. Ended with the scope as a client's is, which is
+      * the server's or one within it. For a server that works on what it accepts in streams:
+      * {{{
+      * listener.sessions(c => Stream.scoped(serve(server.secure(c)))).parJoin(listener.connections)
+      * }}}
+      * The connection is accepted and the handshake done where the stream is run, and not where it is made: beside the
+      * others', in a stage that runs its streams in parallel, so that a client that is slow about its own keeps no
+      * other waiting.
+      */
+    def secure[X^ >: Y](
+        connection: Connection^
+    )(using s: Scope.Of[X]^{connection, caps.any}, a: Async^): SecureConnection^{s, connection, server} =
+      server.securing[X](connection)
 
 /** TLS over the streams' connections. What a client or a server is set up with is a `TlsContext`, made of PEM text the
   * same way on every platform.
@@ -143,12 +171,12 @@ object Tls:
     new TlsClient:
       private val context: Context^{made} = made
       private val pool: (Buffers | Null)^{opened} = opened
-      def secure(connection: Connection^, serverName: String)(using
-          s: Scope^{connection, caps.any},
+      private[tls] def securing[X^ >: {this}](connection: Connection^, serverName: String)(using
+          s: Scope.Of[X]^{connection, caps.any},
           a: Async^
       ): SecureConnection^{s, connection, this} =
         require(serverName.nonEmpty, "A server has a name, or an address")
-        this.context.secure(connection, serverName, this.pool)
+        this.context.secure[X](connection, serverName, this.pool)
 
   /** A server set up with `context`, which says who it is. Its buffers are as a client's: `connections` of them can be
     * secured at once.
@@ -166,11 +194,11 @@ object Tls:
     new TlsServer:
       private val context: Context^{made} = made
       private val pool: (Buffers | Null)^{opened} = opened
-      def secure(connection: Connection^)(using
-          s: Scope^{connection, caps.any},
+      private[tls] def securing[X^ >: {this}](connection: Connection^)(using
+          s: Scope.Of[X]^{connection, caps.any},
           a: Async^
       ): SecureConnection^{s, connection, this} =
-        this.context.secure(connection, null, this.pool)
+        this.context.secure[X](connection, null, this.pool)
 
   /** The buffers of `connections` connections, as many each and as large as the platform's library wants: none where it
     * keeps its own. They are opened after the context, and so closed before it is released: a connection that goes on

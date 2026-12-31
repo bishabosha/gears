@@ -19,8 +19,8 @@ private[tls] abstract class Context(using Opening^) extends Resource:
     * here, and the connection ended with the scope. `pool` is what it has its buffers of, which is closed before this
     * is released: `null` where the platform's library keeps its own.
     */
-  def secure(under: Connection^, serverName: String | Null, pool: (Buffers | Null)^)(using
+  def secure[X^ >: {this}](under: Connection^, serverName: String | Null, pool: (Buffers | Null)^{X})(using
       io: Io[Interface],
-      s: Scope^,
+      s: Scope.Of[X]^,
       a: Async^
   ): SecureConnection^{s, under, pool, this}

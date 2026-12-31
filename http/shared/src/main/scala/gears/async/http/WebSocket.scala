@@ -664,14 +664,14 @@ object WebSocket:
     * are sent with the request. A server that does not agree fails it, with an `HttpException` of the status it
     * answered. With `compress`, the client offers to compress messages, which the server may agree to (`compressed`).
     */
-  def connect(
-      client: HttpClient^,
+  def connect[Y^, X^ >: Y](
+      client: HttpClient^{Y},
       url: String,
       protocols: Seq[String] = Nil,
       headers: Seq[Header] = Nil,
       maxMessage: Int = MaxMessage,
       compress: Boolean = false
-  )(using s: Scope^, a: Async^): WebSocket^{s, client} =
+  )(using s: Scope.Of[X]^, a: Async^): WebSocket^{s, client} =
     val colon = url.indexOf("://")
     val scheme = (if colon < 0 then "" else url.substring(0, colon).toLowerCase) match
       case "ws" | "http"   => "http"

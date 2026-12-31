@@ -4,9 +4,10 @@ import language.experimental.captureChecking
 import language.experimental.separationChecking
 
 import gears.async.*
-import gears.async.streams.{Scope, Stream}
+import gears.async.io.{Interface, Io}
+import gears.async.streams.{Scope, Stream, StreamApp}
 import gears.async.streams.net.{Connection, StreamServer}
-import gears.async.tls.{SecureConnection, TlsClient, TlsServer}
+import gears.async.tls.{SecureConnection, Tls, TlsClient, TlsServer}
 
 def serve(listener: StreamServer^, server: TlsServer^)(using Async^): Unit =
   // Each accepted, secured and used by a future of its own, four at once.
@@ -20,5 +21,14 @@ def serve(listener: StreamServer^, server: TlsServer^)(using Async^): Unit =
 // A client's connection, secured in the scope the plain one was opened in, or in one within it.
 def ask(client: TlsClient^, plain: Connection^)(using Async^): Unit =
   println(Scope(client.secure(plain, "localhost").read()))
-def opened(client: TlsClient^, plain: Connection^)(using s: Scope^, a: Async^): SecureConnection^{s, plain, client} =
+def opened[X^](client: TlsClient^{X}, plain: Connection^)(using
+    s: Scope.Of[X]^{plain, caps.any},
+    a: Async^
+): SecureConnection^{s, plain, client} =
   client.secure(plain, "localhost")
+// Or in the client's own.
+def own(plain: Connection^)(using Io[Interface], StreamApp.IoSupport, Async^): Unit =
+  Scope:
+    val client = Tls.client()
+    println(client.secure(plain, "localhost").read())
+    println(plain.peerAddress)

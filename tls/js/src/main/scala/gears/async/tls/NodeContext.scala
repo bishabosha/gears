@@ -1,0 +1,27 @@
+package gears.async.tls
+
+import gears.async.Async
+import gears.async.io.Interface
+import gears.async.io.Io
+import gears.async.streams.Buffers
+import gears.async.streams.Scope
+import gears.async.streams.Scope.Opening
+import gears.async.streams.net.Connection
+
+import language.experimental.captureChecking
+
+/** A context whose connections are each a TLS socket's of Node's, which keeps its own buffers. */
+private[tls] abstract class NodeContext(using Opening^) extends Context:
+
+  /** `under` secured: a client's to the server `serverName`, a server's with none. */
+  def opened(under: Connection^, serverName: String | Null)(using
+      io: Io[Interface],
+      s: Scope^,
+      a: Async^
+  ): SecureConnection^{s, under, this}
+
+  final def secure[X^ >: {this}](under: Connection^, serverName: String | Null, pool: (Buffers | Null)^{X})(using
+      io: Io[Interface],
+      s: Scope.Of[X]^,
+      a: Async^
+  ): SecureConnection^{s, under, pool, this} = opened(under, serverName)

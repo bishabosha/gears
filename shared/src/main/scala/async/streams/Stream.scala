@@ -856,8 +856,8 @@ object Stream:
     * Stream.scoped(file.open(path).reads)
     * }}}
     */
-  def scoped[A, C^](body: (s: Scope^, a: Async^) ?->{C} Stream[A]^{s, a, C}): Stream[A]^{C} =
-    withEmitter[A](emit => Scope(body.foreach(y => emit(y))))
+  def scoped[A, C^](body: (s: Scope.Of[C]^, a: Async^) ?->{C} Stream[A]^{s, a, C}): Stream[A]^{C} =
+    withEmitter[A](emit => Scope.run[C](body.foreach(y => emit(y))))
 
   /** A stream that does `op` each time it is run, and emits nothing: something done before a stream or after it (`++`),
     * or beside one (`merge`, `concurrently`). `op` may wait, and may read another stream to its end with a `for`
