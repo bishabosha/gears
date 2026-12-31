@@ -1,4 +1,3 @@
-import org.scalajs.jsenv.nodejs.*
 import org.scalajs.linker.interface.ESVersion
 import sbtcrossproject.CrossPlugin.autoImport.{CrossType, crossProject}
 
@@ -83,16 +82,6 @@ lazy val jsWasmSettings = Seq(
       .withESFeatures(_.withESVersion(ESVersion.ES2022).withUseWebAssembly(true))
       .withWasmFeatures(_.withUseJSPI(true)) // enable js.async/js.await
       .withModuleKind(ModuleKind.ESModule) // required by the Wasm backend
-  },
-  jsEnv := Def.uncached {
-    val config = NodeJSEnv
-      .Config()
-      .withArgs(
-        List(
-          "--stack-size=204800"
-        )
-      )
-    new NodeJSEnv(config)
   }
 )
 
@@ -322,7 +311,7 @@ lazy val ioCapBench =
       publish / skip := true,
       Compile / mainClass := Some("gears.async.io.bench.BenchMain")
     )
-    // Linked with `ioCapBenchJS/fullLinkJS` and run as `node --stack-size=204800 <linked>/main.js <arguments>`.
+    // Linked with `ioCapBenchJS/fullLinkJS` and run as `node <linked>/main.js <arguments>`.
     .jsSettings(jsWasmSettings)
     .jsSettings(scalaJSUseMainModuleInitializer := true)
     .jvmSettings(

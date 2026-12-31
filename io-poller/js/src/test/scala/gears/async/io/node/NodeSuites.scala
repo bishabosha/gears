@@ -54,6 +54,11 @@ class NodeIpStreamSuite extends IpStreamContract with NodeSuite {
 
 }
 
+/** The streams' TCP server, over Node. */
+class NodeStreamServerSuite extends StreamServerContract with NodeSuite {
+  val backend: Backend { type Interface <: IpStreams } = NodeBackend
+}
+
 class NodeSimpleIOSocketSuite extends SimpleIOChecks with IpStreamFixture with NodeSuite {
   val backend: Backend { type Interface <: IpStreams } = NodeBackend
 }
@@ -66,11 +71,26 @@ class NodeIpDatagramSuite extends IpDatagramContract with NodeSuite {
   val backend: Backend { type Interface <: IpDatagrams } = NodeBackend
 }
 
+/** The streams' datagram sockets, over Node. */
+class NodeStreamDatagramSuite extends StreamDatagramContract with NodeSuite {
+  val backend: Backend { type Interface <: IpDatagrams } = NodeBackend
+}
+
+/** The streams' server and client at Unix socket paths, over Node. */
+class NodeUnixStreamServerSuite extends UnixStreamServerContract with NodeSuite {
+  val backend: Backend { type Interface <: UnixStreams } = NodeBackend
+}
+
 class NodeUnixStreamSuite extends UnixStreamContract with NodeSuite {
   val backend: Backend { type Interface <: UnixStreams } = NodeBackend
 }
 
 class NodeFileSuite extends FileContract with NodeSuite {
+  val backend: Backend { type Interface <: RegularFiles } = NodeBackend
+}
+
+/** The streams' regular files, over Node. */
+class NodeStreamFileSuite extends StreamFileContract with NodeSuite {
   val backend: Backend { type Interface <: RegularFiles } = NodeBackend
 }
 
@@ -103,6 +123,11 @@ class NodeSimpleIOResolveSuite extends SimpleIOResolveChecks with NodeSuite {
 class NodeFifoSuite extends FifoContract with NodeSuite {
   val backend: Backend { type Interface <: Fifos } = NodeBackend
 
+}
+
+/** The streams' FIFO ends, over Node. */
+class NodeStreamFifoSuite extends StreamFifoContract with NodeSuite {
+  val backend: Backend { type Interface <: Fifos } = NodeBackend
 }
 
 class NodeFifoFileSuite extends FifoFileContract with NodeSuite {

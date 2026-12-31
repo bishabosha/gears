@@ -94,6 +94,37 @@ trait IpStreamContract extends IpStreamFixture {
     }
   }
 
+  test("a connection that is to be reset on close is closed with a reset: its peer's read fails, and is no end") {
+    running { io ?=>
+      val listener = tcpListen(io, IpSocketAddress(IpAddress.IPv4Loopback, 0))
+      val port = io.ops.localAddress(listener).asInstanceOf[IpSocketAddress].port
+      try {
+        val (client, server) = tcpPair(io, listener, port)
+        try {
+          io.ops.resetOnClose(server)
+          close(io, server)
+          // Nothing was sent either way: a close would be read as the end, and this is not.
+          // A reset is sent once, and a system may not take it (macOS limits how many it answers in a time): a
+          // client that hears nothing is told when it next sends, as one is of any peer that went.
+          def reading(): Throwable | Null =
+            try {
+              io.perform(io.ops.read(client, allocate(16)), scala.concurrent.duration.FiniteDuration(5, "s"))
+              null
+            } catch { case e: Exception => e }
+          var read = reading()
+          if read.isInstanceOf[java.util.concurrent.TimeoutException] then {
+            io.perform(io.ops.timer(scala.concurrent.duration.FiniteDuration(500, "ms")))
+            attempt(io, io.ops.write(client, bytes("x")))
+            read = reading()
+          }
+          assert(read.isInstanceOf[IOException], s"a read of a connection that was reset: $read")
+          // And asked of a handle that is closed, it fails as anything asked of one does.
+          intercept[IOException](io.ops.resetOnClose(server))
+        } finally close(io, client)
+      } finally close(io, listener)
+    }
+  }
+
   test("a pooled read and a read into the caller's buffer take turns on one socket") {
     val pool = backend.pool(bufferSize = 64, buffers = 2)
     try

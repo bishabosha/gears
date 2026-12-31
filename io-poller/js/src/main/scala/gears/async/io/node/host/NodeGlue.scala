@@ -41,21 +41,6 @@ private[node] object NodeGlue extends js.Object {
   /** Copies `count` bytes of `memory`, from `offset`, into `chunk` at `at`. */
   def copyOut(memory: ArrayBuffer, offset: Int, count: Int, chunk: Uint8Array, at: Int): Unit = js.native
 
-  /** Writes up to 32 bytes (`count`) from eight little-endian 32-bit words into `chunk` starting at `at`. */
-  def pour(chunk: Uint8Array, at: Int, count: Int, a: Int, b: Int, c: Int, d: Int, e: Int, f: Int, g: Int, h: Int)
-      : Unit =
-    js.native
-
-  /** Streams `count` bytes from `chunk` (starting at `from`) to `into` in 32-byte chunks of eight little-endian 32-bit
-    * words, zero-padding the final chunk.
-    */
-  def spill(
-      chunk: Uint8Array,
-      from: Int,
-      count: Int,
-      into: js.Function8[Int, Int, Int, Int, Int, Int, Int, Int, Unit]
-  ): Unit = js.native
-
   /** Allocates an uninitialized `Uint8Array` of `n` bytes via `Buffer.allocUnsafe` (using Node's slab pool for small
     * sizes).
     */

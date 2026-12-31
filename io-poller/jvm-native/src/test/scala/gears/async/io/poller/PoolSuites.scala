@@ -68,8 +68,23 @@ class PoolIpStreamSuite extends IpStreamContract with FailsOnStarvation {
   val backend: Backend { type Interface <: IpStreams } = PollerPlatform.backend
 }
 
+/** The streams' TCP server, over the pool. */
+class PoolStreamServerSuite extends StreamServerContract with FailsOnStarvation {
+  val backend: Backend { type Interface <: IpStreams } = PollerPlatform.backend
+}
+
 class PoolIpDatagramSuite extends IpDatagramContract with FailsOnStarvation {
   val backend: Backend { type Interface <: IpDatagrams } = PollerPlatform.backend
+}
+
+/** The streams' datagram sockets, over the pool. */
+class PoolStreamDatagramSuite extends StreamDatagramContract with FailsOnStarvation {
+  val backend: Backend { type Interface <: IpDatagrams } = PollerPlatform.backend
+}
+
+/** The streams' server and client at Unix socket paths, over the pool. */
+class PoolUnixStreamServerSuite extends UnixStreamServerContract with FailsOnStarvation {
+  val backend: Backend { type Interface <: UnixStreams } = PollerPlatform.backend
 }
 
 class PoolUnixStreamSuite extends UnixStreamContract with FailsOnStarvation {
@@ -77,6 +92,11 @@ class PoolUnixStreamSuite extends UnixStreamContract with FailsOnStarvation {
 }
 
 class PoolFileSuite extends FileContract with FailsOnStarvation {
+  val backend: Backend { type Interface <: RegularFiles } = PollerPlatform.backend
+}
+
+/** The streams' regular files, over the pool. */
+class PoolStreamFileSuite extends StreamFileContract with FailsOnStarvation {
   val backend: Backend { type Interface <: RegularFiles } = PollerPlatform.backend
 }
 
@@ -120,6 +140,10 @@ class PoolOnOneSocketStreamSuite extends StreamContract with IpStreamFixture wit
 }
 
 class PoolOnOneIpStreamSuite extends IpStreamContract with OnWorkers(1) {
+  val backend: Backend { type Interface <: IpStreams } = PollerPlatform.backend
+}
+
+class PoolOnOneStreamServerSuite extends StreamServerContract with OnWorkers(1) {
   val backend: Backend { type Interface <: IpStreams } = PollerPlatform.backend
 }
 

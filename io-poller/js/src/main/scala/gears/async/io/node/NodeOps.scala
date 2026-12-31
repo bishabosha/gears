@@ -104,6 +104,11 @@ sealed trait NodeStreamSockets extends StreamSockets { self: NodeInterface & Nod
     handle.checkOpen()
     handle.peer
   }
+
+  override def resetOnClose(handle: ConnectionHandle): Unit = {
+    handle.checkOpen()
+    handle.resetOnClose()
+  }
 }
 
 /** `SocketOptionOps` implementation backed by `Options`. */

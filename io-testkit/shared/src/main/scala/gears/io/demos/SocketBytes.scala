@@ -24,7 +24,7 @@ object SocketBytes {
 
   /** Connects to `address`. The socket is closed, and its buffer freed, when the scope ends. */
   def connect(address: IpSocketAddress)(using io: Io[IpStreams], s: Scope^, a: Async^): SocketBytes^{s} = {
-    val buf = Scope.bracket(BufferArena.open())(_.close()).allocate(BufferSize)
+    val buf = BufferArena.open().allocate(BufferSize)
     val socket = Scope.bracket(SimpleIO.connect(address))(socket => io.perform(io.ops.close(socket)))
     new SocketBytes {
       def readOrNull()(using Async^): Bytes | Null =

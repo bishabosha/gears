@@ -11,8 +11,23 @@ class EventPollingUnixDatagramSuite extends UnixDatagramContract with FailsOnSta
   val backend: Backend { type Interface <: UnixDatagrams } = EventPollingBackend
 }
 
+/** The streams' Unix datagram sockets, over event polling. */
+class EventPollingStreamUnixDatagramSuite extends StreamUnixDatagramContract with FailsOnStarvation {
+  val backend: Backend { type Interface <: UnixDatagrams } = EventPollingBackend
+}
+
 class EventPollingFifoSuite extends FifoContract with FailsOnStarvation {
   val backend: Backend { type Interface <: Fifos } = EventPollingBackend
+}
+
+/** The streams' FIFO ends, over event polling. */
+class EventPollingStreamFifoSuite extends StreamFifoContract with FailsOnStarvation {
+  val backend: Backend { type Interface <: Fifos } = EventPollingBackend
+}
+
+/** The streams' regular files, over event polling. */
+class EventPollingStreamFileSuite extends StreamFileContract with FailsOnStarvation {
+  val backend: Backend { type Interface <: RegularFiles } = EventPollingBackend
 }
 
 class EventPollingFifoFileSuite extends FifoFileContract with FailsOnStarvation {

@@ -150,6 +150,17 @@ trait PosixSocketOpener {
     finally socket.releaseWork()
   }
 
+  /** Has the close of a TCP connection reset it (see `PosixSockets.resetOnClose`). */
+  final def resetOnClose(socket: PosixSocket): Unit = {
+    socket.claimWork()
+    try
+      PosixSockets.addressOf(socket.fd, peer = false) match {
+        case _: UnixAddress => ()
+        case _              => PosixSockets.resetOnClose(socket.fd)
+      }
+    finally socket.releaseWork()
+  }
+
   // ---- what the openers share
 
   protected final def isIp(address: SocketAddress): Boolean = address.isInstanceOf[IpSocketAddress]
