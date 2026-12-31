@@ -2,7 +2,6 @@ package gears.async.http
 
 import gears.async.Async
 import gears.async.Semaphore
-import gears.async.Uses
 import gears.async.streams.ByteSource
 import gears.async.streams.Bytes
 import gears.async.streams.Scope
@@ -56,46 +55,31 @@ object ContentEncoding:
     }
 
   /** What a source of compressed bytes is of, read as it is read. It holds memory of the platform's until it has been
-    * read to its end, or the scope it was opened in ends. After that a read fails, unless it had been read to its end:
-    * what is left of it is not taken for nothing.
+    * read to its end, or the scope it was opened in ends.
     */
-  final class Decoded private[ContentEncoding] (source: ByteSource^, reader: Compressed.Reader^)(using Opening^)
-      extends Resource
-      with ByteSource:
+  final class Decoded private[ContentEncoding] (source: ByteSource^, reader: Compressed.Reader^) extends ByteSource:
     private var ended = false
-    // Held for the length of a call of the reader's, and not while the source is waited for: so releasing this waits
-    // for no more than that.
-    private val reading = Semaphore(1)
-    private val uses = Uses()
-
-    /** Does `body`, which uses the reader, unless this has been released. */
-    private inline def decoding[A](inline body: A)(using Async^): A =
-      reading.withPermit(uses.use(body):
-        throw new IOException("The body is read after its scope has ended, and before its own end"))
+    private val reading = Semaphore(1) // whose turn it is with the reader
 
     def readOrNull()(using Async^): Bytes | Null =
       var out: Bytes | Null = null
       while out == null && !ended do
         val chunk = source.readOrNull()
         if chunk == null then
-          decoding:
+          reading.withPermit:
             ended = true
             reader.end() // which fails, if what there was is cut short
         else
-          val made = decoding(reader.read(chunk))
+          val made = reading.withPermit(reader.read(chunk))
           if made.nonEmpty then out = made
       out
-
-    /** Has the reader used no more, and waits until it is not being used: it is released next. */
-    def release()(using Ending^, Async^): Unit = uses.close()
 
   /** What `source` is of, which is compressed as `gzip` or `deflate`: it is told which by how the bytes begin. Bytes
     * that are not what they should be, or are cut short, fail the read that finds it, with an `IOException`. It is read
     * for as long as the scope.
     */
   def decode(source: ByteSource^)(using s: Scope^, a: Async^): Decoded^{s, source} =
-    Scope.extend:
-      Scope.open[{source}](new Decoded(source, Compressed.reader()))
+    new Decoded(source, Compressed.reader())
 
   /** The coding to answer with, of those here, that a request's `Accept-Encoding` likes best, `gzip` where it likes
     * them alike: none where it names none of them, or has no such header.

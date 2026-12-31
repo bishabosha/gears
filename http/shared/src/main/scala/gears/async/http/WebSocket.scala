@@ -2,7 +2,6 @@ package gears.async.http
 
 import gears.async.Async
 import gears.async.Semaphore
-import gears.async.Uses
 import gears.async.streams.ByteSource
 import gears.async.streams.BufferBytes
 import gears.async.streams.Bytes
@@ -85,41 +84,22 @@ final class WebSocket private[http] (
   // is not kept from one to the next.
   private var deflater: Zlib.Coder | Null = null
   private var squeezed = false // the message being received is compressed
-  // Held for the length of a call of the one and of the other, which waits for nothing of the connection's: so what
-  // frees them waits for no more than that.
+  // Whose turn it is with the one, and with the other.
   private val deflating = Semaphore(1)
   private val inflating = Semaphore(1)
-  private val coders = Uses() // of either
 
   /** Whether its messages are compressed, as both ends agreed. */
   def compressed: Boolean = deflate != null
 
-  /** Does `body` with `turn`, unless the socket has been released: what would be freed is then not used, nor made. */
-  private inline def coding[A](turn: Semaphore)(inline body: A)(using Async^): A =
-    turn.withPermit(coders.use(body)(throw new IOException("The socket has been released")))
-
-  /** Closes the socket, if it was not, and frees what compressing holds, once no message is being compressed or read
-    * with it, and none is after. The socket's end, on either side. The peer has the time to take the close in that it
-    * has for the rest (`writeTimeout`), and one also where it has none, as nothing interrupts this. Where a frame is
-    * still being written, by one who goes on after the socket's scope, the peer is not told: how long that takes is not
-    * known, and the connection's end ends it.
+  /** Closes the socket, if it was not, and frees what compressing holds. The socket's end, on either side. The peer has the time to take the close in that it
+    * has for the rest (`writeTimeout`), and one also where it has none, as nothing interrupts this.
     */
   def release()(using Ending^, Async^): Unit =
     try
       if connection.writeLimit == null then connection.writeWithin(Notice)
-      writing.poll() match
-        case Some(turn) =>
-          turn.release()
-          close()
-        case None => closeSent = true
+      close()
     catch case _: IOException | _: TimeoutException => () // a peer that has gone, or reads nothing, is not told
-    finally free()
-
-  private def free()(using Ending^, Async^): Unit =
-    coders.close() // neither is being used, nor will be: `inflater` is released next
-    val out = deflater
-    deflater = null
-    if out != null then out.close()
+    finally if deflater != null then deflater.nn.close()
 
   /** The code and the reason the other end closed with, once it has: 1005 where it gave no code. */
   def closedWith: Option[(Int, String)] = peerClose
@@ -236,7 +216,7 @@ final class WebSocket private[http] (
   /** `payload` compressed, as a message's is: flushed, and without the four bytes every flush ends with. The writer's,
     * in the order the messages are sent.
     */
-  private def squeeze(payload: Array[Byte])(using Async^): Array[Byte] = coding(deflating):
+  private def squeeze(payload: Array[Byte])(using Async^): Array[Byte] = deflating.withPermit:
     var coder = deflater
     if coder != null && !deflate.nn.keepsSending then
       coder.close()
@@ -249,15 +229,14 @@ final class WebSocket private[http] (
 
   /** A message's `payload` as it was before it was compressed, which is `maxMessage` bytes at most. */
   private def unsqueeze(payload: Array[Byte])(using Async^): Array[Byte] =
-    coding(inflating):
+    inflating.withPermit:
       if !deflate.nn.keepsReceiving then inflater.reset()
     var out = Bytes.empty
     def slice(bytes: Array[Byte], from: Int, count: Int): Unit =
       val made =
-        try coding(inflating)(inflater.read(ByteBuffer.wrap(bytes, from, count)))
+        try inflating.withPermit(inflater.read(ByteBuffer.wrap(bytes, from, count)))
         catch
-          case e: IOException =>
-            if coders.isEnded then throw e
+          case _: IOException =>
             refuse(1007, "A message that is not compressed as it says")
       if out.size.toLong + made.size > maxMessage then refuse(1009, s"A message of more than $maxMessage bytes")
       out = out ++ made

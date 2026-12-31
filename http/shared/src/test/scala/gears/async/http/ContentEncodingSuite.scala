@@ -105,50 +105,6 @@ class ContentEncodingSuite extends IoSuite:
       assertEquals(other, "failed", "not compressed")
   }
 
-  test("what is released before its end has been read fails a read, and does not seem to have ended") {
-    Io.run(using backend):
-      val whole = encoded(ContentEncoding.Gzip, text)
-      val half = Scope:
-        val half = ContentEncoding.decode(source(whole.grouped(whole.length / 2).toSeq))
-        val first = half.readOrNull()
-        assert(first != null && first.size < text.length, "the first half came to all of it, or to nothing")
-        half // kept past its scope, as code whose captures are not checked can
-      val late = scala.util.Try(half.readOrNull())
-      assert(late.failed.toOption.exists(_.isInstanceOf[IOException]), s"a read after it was released: $late")
-      // One that was read to its end has ended, released or not.
-      val all = Scope:
-        val all = ContentEncoding.decode(source(Seq(whole)))
-        assertEquals(Http1.all(all).length, text.length)
-        all
-      val after = all.readOrNull()
-      assertEquals(after, null)
-  }
-
-  test("what is read as it is released is read, or fails, and does not seem to have ended") {
-    // On the threads of gears' own, and not a backend's: the reader and what releases it are to run at once.
-    import gears.async.default.given
-    Async.fromSync:
-      val whole = encoded(ContentEncoding.Gzip, text)
-      for round <- 1 to 100 do
-        val begun = Future.Promise[Unit]()
-        val pieces = LazyList.continually(whole).flatMap(_.grouped(500)) // one gzip after another, for ever
-        val late = summon[Async.Spawn]
-        val reading = Scope:
-          val body = ContentEncoding.decode(source(pieces))
-          val reading = Future {
-            scala.util.Try:
-              var more = true
-              while more do
-                more = body.readOrNull() != null
-                begun.complete(scala.util.Success(()))
-                AsyncOperations.`yield`()
-          }(using late, late)
-          begun.asFuture.await
-          reading
-        val ended = reading.await
-        assert(ended.failed.toOption.exists(_.isInstanceOf[IOException]), s"round $round: $ended")
-  }
-
   test("a request is answered in the way it likes best, of those there are") {
     def accepted(header: String): Option[String] = ContentEncoding.accepted(Some(header))
     assertEquals(ContentEncoding.accepted(None), None)

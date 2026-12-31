@@ -225,24 +225,6 @@ class WebSocketSuite extends IoSuite:
           assert(sent.endsWith("880203e8"), s"round $round: ${sent.drop(sent.indexOf("880203e8"))}")
   }
 
-  test("a socket that was released compresses nothing and reads nothing compressed") {
-    Io.run(using backend):
-      for keeps <- List(true, false) do
-        val (ours, theirs) = pair()
-        val socket = Scope:
-          val socket = opened(ours, client = true, None, 1 << 20, deflating(keeps, keeps))
-          theirs.write(Bytes.wrap(hex("c1 07 f248cdc9c90700")))
-          val before = socket.receive()
-          assertEquals(before, Text("Hello"))
-          socket.sendText("said again and again, " * 20)
-          socket // kept past its scope, as code whose captures are not checked can
-        val sent = scala.util.Try(socket.sendText("said again and again, " * 20))
-        assert(sent.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"sent after ($keeps): $sent")
-        theirs.write(Bytes.wrap(hex("c1 07 f248cdc9c90700")))
-        val read = scala.util.Try(socket.receive())
-        assert(read.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"read after ($keeps): $read")
-  }
-
   // With nothing being sent as it is released, and with a message that has been waiting since before.
   for sending <- List(false, true) do
     test(s"a socket is released also where the other end takes nothing, a message being sent: $sending") {
@@ -269,13 +251,10 @@ class WebSocketSuite extends IoSuite:
       def readWithin(limit: FiniteDuration | Null): Unit = ()
       def readUntil(nanoTime: Long): Unit = ()
       def writeWithin(limit: FiniteDuration | Null): Unit = this.limit = limit
-    // Of this, and not of the scope: it goes on after it.
-    def send(socket: WebSocket): Unit =
-      Future(scala.util.Try(socket.sendText("not taken"))): Unit
     val released = Future(Scope:
       val socket = opened(full, client = false, None, 1 << 20)
       if sending then
-        send(socket)
+        Future(scala.util.Try(socket.sendText("not taken")))
         waits.asFuture.await)
     val until = System.nanoTime() + 2.seconds.toNanos
     while released.poll().isEmpty && System.nanoTime() < until do summon[gears.async.AsyncOperations].sleep(1)
@@ -369,31 +348,6 @@ class WebSocketSuite extends IoSuite:
             upgraded.connection.writeLimit
           serving.cancel()
           assertEquals(limit, 30.seconds: FiniteDuration | Null, s"secured: $secure, HTTP/2: $second")
-  }
-
-  test("a socket is released once what is being compressed has been, and not under it") {
-    import gears.async.default.given
-    Async.fromSync:
-      // Over the largest window, and over a smaller one where the platform writes over one.
-      for bits <- if Zlib.windows then List(15, 9) else List(15); _ <- 1 to 50 do
-        val (ours, _) = pair()
-        val late = summon[Async.Spawn]
-        val sending = Scope:
-          val socket = opened(ours, client = false, None, 1 << 20, new WebSocket.Deflate(true, true, "", bits))
-          val begun = Future.Promise[Unit]()
-          val said = "said again and again, " * 2000
-          val sending = Future {
-            val failed = scala.util.Try:
-              while true do
-                socket.sendText(said)
-                begun.complete(scala.util.Success(()))
-                gears.async.AsyncOperations.`yield`()
-            failed.failed.get
-          }(using late, late)
-          begun.asFuture.await
-          sending
-        val failure = sending.await
-        assert(failure.isInstanceOf[java.io.IOException], s"what a send after the release came to: $failure")
   }
 
   test("pings and pongs are given to whoever asks to see them, between messages and within one, answered or not") {
