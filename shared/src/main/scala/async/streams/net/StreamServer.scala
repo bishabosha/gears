@@ -101,11 +101,11 @@ object StreamServer:
     // First, so freed last: once the listener is closed and no connection holds a buffer of them. A connection holds one
     // for each direction.
     val pool = Buffers.open(bufferSize, sets = connections, perSet = 2)(support.buffers())
-    // Closed once: when the server is told to listen no more, or else with the scope.
-    val closed = java.util.concurrent.atomic.AtomicBoolean(false)
-    def close(listener: io.ops.Listener^)(using Async^): Unit =
-      if closed.compareAndSet(false, true) then io.perform(io.ops.close(listener))
-    val listener = Scope.bracket(made(listen))(close(_))
+    // Whether it still listens, and where it did when it stopped: both the turn's. It is closed when the server is told
+    // to listen no more, or else with the scope.
+    var listening = true
+    var listened: IpSocketAddress | UnixAddress | Null = null
+    val listener = Scope.bracket(made(listen))(it => if listening then io.perform(io.ops.close(it)))
     // The listener's connections are taken a batch at a time, in one op each time it is ready, which keeps its queue
     // from filling under a burst. Those acquiring take turns at it: whose turn it is takes one that is waiting here,
     // or accepts a batch, takes its first and leaves the rest here for the turns after. So `waiting`, the slot and the
@@ -113,25 +113,12 @@ object StreamServer:
     val turn = Semaphore(1)
     val accepted = Slot[Array[io.ops.Connection]]()
     val acceptAll = io.ops.acceptAll(listener, accepted, max = 64)
-    // What was accepted and never taken waits here, and is closed with the server, before its listener is: the queue
-    // is the scope's, and so the server made of it is.
-    // Closed by whoever has the turn, which may be a future that goes on after the scope: by that one, once it is done.
-    val ended = java.util.concurrent.atomic.AtomicBoolean(false)
-    def closeWaiting(waiting: java.util.ArrayDeque[io.ops.Connection]^)(using Async^): Unit =
-      turn.poll() match
-        case Some(mine) =>
-          try
-            var conn = waiting.poll()
-            while conn != null do
-              try io.perform(io.ops.close(conn))
-              catch case _: IOException | _: CancellationException => ()
-              conn = waiting.poll()
-          finally mine.release()
-        case None => ()
-    val waiting = Scope.bracket(java.util.ArrayDeque[io.ops.Connection]()) { waiting =>
-      ended.set(true)
-      closeWaiting(waiting)
-    }
+    // What was accepted and never taken waits here, and is closed with the server: nobody accepts by then, the futures
+    // begun since being over.
+    val waiting = Scope.bracket(java.util.ArrayDeque[io.ops.Connection]()): waiting =>
+      while !waiting.isEmpty do
+        try io.perform(io.ops.close(waiting.poll()))
+        catch case _: IOException | _: CancellationException => ()
 
     def keep(conns: Array[io.ops.Connection], from: Int): Unit =
       var i = from
@@ -141,14 +128,10 @@ object StreamServer:
 
     // Cancelled once it is to listen no more: whoever has the turn then waits for no client.
     val unlistened = CancelSource()
-    // Whether it still listens, and where it did when it stopped: both the turn's.
-    var listening = true
-    var listened: IpSocketAddress | UnixAddress | Null = null
 
     def next()(using Async^): io.ops.Connection =
-      val mine = turn.acquire()
-      try
-        if unlistened.signal.isCancelled || ended.get() then listensNoMore()
+      turn.withPermit:
+        if unlistened.signal.isCancelled then listensNoMore()
         var conn = waiting.poll()
         var failures = 0 // accepts that have failed since one last succeeded
         while conn == null do
@@ -180,12 +163,7 @@ object StreamServer:
               catch case _: IllegalStateException => ()
               throw e
         conn.nn
-      finally
-        mine.release()
-        if ended.get() then uninterruptible(closeWaiting(waiting))
 
-    // Before what it accepted is closed: whoever waits for a connection is told, and accepts no more meanwhile.
-    Scope.defer(close(listener))
     new StreamServer:
       private val buffers: Buffers^{pool} = pool
       def connections: Int = buffers.sets
@@ -200,7 +178,7 @@ object StreamServer:
             listened = io.ops.localAddress(listener)
             listening = false
             // Whoever is cancelled as they ask for it has it closed all the same: it is the only one who will.
-            uninterruptible(close(listener))
+            uninterruptible(io.perform(io.ops.close(listener)))
       // The socket first, so that it is closed whatever becomes of the rest, and after its buffers are given back.
       def accept()(using s: Scope^, a: Async^): Connection^{s, this} = Connection.opened(buffers)(next())
 
