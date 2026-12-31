@@ -91,8 +91,9 @@ final class WebSocket private[http] (
   /** Whether its messages are compressed, as both ends agreed. */
   def compressed: Boolean = deflate != null
 
-  /** Closes the socket, if it was not, and frees what compressing holds. The socket's end, on either side. The peer has the time to take the close in that it
-    * has for the rest (`writeTimeout`), and one also where it has none, as nothing interrupts this.
+  /** Closes the socket, if it was not, and frees what compressing holds. The socket's end, on either side. The peer
+    * has the time to take the close in that it has for the rest (`writeTimeout`), and one also where it has none, as
+    * nothing interrupts this.
     */
   def release()(using Ending^, Async^): Unit =
     try
@@ -644,8 +645,9 @@ object WebSocket:
         headers,
         HttpBody.Upgrade { (connection, async) =>
           def served()(using Async^): Unit = Scope:
+            val inflater = Compressed.windowed()
             val socket = Scope.open[{connection}]:
-              new WebSocket(connection, client = false, protocol, maxMessage, Compressed.windowed(), deflate)
+              new WebSocket(connection, client = false, protocol, maxMessage, inflater, deflate)
             try serve(socket)
             finally
               // Here, and not left to the scope, whose releases are not cut short: a server that is stopped does not
@@ -703,8 +705,9 @@ object WebSocket:
     if protocol.exists(p => !protocols.contains(p)) then
       throw new HttpException(s"A web socket of a protocol that was not asked for: `${protocol.get}`", 502)
     val deflate = answered(head, compress)
+    val inflater = Compressed.windowed()
     Scope.open[{upgraded}]:
-      new WebSocket(connection, client = true, protocol, maxMessage, Compressed.windowed(), deflate)
+      new WebSocket(connection, client = true, protocol, maxMessage, inflater, deflate)
 
   /** SHA-1 of `bytes`, which the opening of a web socket is checked with. It is here because not every platform has the
     * JDK's, and is for nothing that has to be kept secret.

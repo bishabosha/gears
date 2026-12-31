@@ -87,5 +87,5 @@ private[tls] abstract class EngineContext(using Opening^) extends Context:
       a: Async^
   ): SecureConnection^{s, under, pool, this} =
     pool match
-      case buffers: Buffers => Secured.opened(under, buffers)(engine(serverName, _)(using _))
+      case buffers: Buffers => Secured.opened[{this}](under, buffers)(engine(serverName, _)(using _))
       case null             => throw new IllegalStateException("An engine has buffers")

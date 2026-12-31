@@ -34,8 +34,13 @@ sealed abstract class Scope private[Scope] (group: CompletionGroup) extends caps
     */
   type Made[A, X^] = Scope.Making[A, C, {this}, X]
 
-  /** What makes such an `A`, which may be a capability, new with it. */
+  /** What makes such an `A`, which may be a capability, new with it: it may use what was opened in the scope, `C` and
+    * `X`, and nothing else, as the type of a new capability does not say what it is made of.
+    */
   type Make[A, X^] = Scope.MakingNew[A, C, {this}, X]
+
+  /** As `Make`, of a resource, which is made with an `Opening`. */
+  type MakeResource[A, X^] = Scope.MakingResource[A, C, {this}, X]
 
   /** What releases such an `A`: it may use the `A`, what else was opened in the scope, and `C`. */
   type Release[A, X^] = Scope.Releasing[A^{this, X}, C, {this}]
@@ -64,7 +69,8 @@ sealed abstract class Scope private[Scope] (group: CompletionGroup) extends caps
 
   /** A scope whose releases may use what this one's may, and this one. */
   private[Scope] def nested(): Scope.Of[{C, this}]^{C, this} =
-    unsafeAssumePure(new Scope.Of[{C, this}](CompletionGroup())) // unchecked: made of nothing, and released by this scope
+    // Unchecked: made of nothing, and released by this scope.
+    unsafeAssumePure(new Scope.Of[{C, this}](CompletionGroup()))
 
   /** Releases all of it, the last acquired first. */
   private[Scope] def close()(using Async^): Unit = group.end()
@@ -87,7 +93,8 @@ object Scope:
   // signature that names one of them is checked before the scope's class is.
   type Releasing[A, S1^, S2^] = (a: Async^) ?->{S1, S2} A ->{a, S1, S2} Unit
   type Making[A, S1^, S2^, X^] = A^{S1, S2, X}
-  type MakingNew[A, S1^, S2^, X^] = (o: Async^) ?->{S1, S2, X} A^{caps.fresh, S1, S2, X}
+  type MakingNew[A, S1^, S2^, X^] = (a: Async^) ?->{S1, S2, X} A^{caps.fresh, S1, S2, X}
+  type MakingResource[A, S1^, S2^, X^] = (o: Opening^) ?->{S1, S2, X} A^{caps.fresh, o, S1, S2, X}
   type Deferring[S1^, S2^] = (a: Async^) ?->{S1, S2} Unit
 
   /** A scope whose releases may use `X`. */
@@ -143,7 +150,7 @@ object Scope:
     * Scope.bracket[{pool}](pool.take())(_.giveBack())
     * }}}
     * It may be a capability, made here: `s`'s from then on, as anything else is. The type of a new one does not say
-    * what it is made of, so `make` may use what is opened in `s`, what `s` allows, and `X`, and nothing else.
+    * what it is made of, so `make` may use what is `s`'s, and `X`, and nothing else.
     */
   def bracket[X^](using s: Scope^)[A](make: s.Make[A, X])(close: s.Release[A, X])(using
       a: Async^
@@ -229,8 +236,9 @@ object Scope:
     * {{{
     * Scope.open[{connection}](new Framed(connection))
     * }}}
+    * As with `bracket`, `make` may use what is `s`'s, and `X`, and nothing else.
     */
-  def open[X^](using s: Scope^)[A <: Resource](make: (o: Opening^) ?->{s, X, caps.any} s.Made[A, {o, X}])(using
+  def open[X^](using s: Scope^)[A <: Resource](make: s.MakeResource[A, X])(using
       a: Async^
   ): A^{s, X} =
     val opening = new Opening()
