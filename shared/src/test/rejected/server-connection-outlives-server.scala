@@ -8,7 +8,7 @@ import gears.async.streams.Scope
 import gears.async.streams.net.{StreamClient, StreamServer}
 
 def outer(serve: (s: Scope^) => Async^ ?=> StreamServer^{s})(using Async^): Unit =
-  Scope { (outer: Scope^) ?=>
-    val connection = Scope { (inner: Scope^) ?=> serve(inner).accept()(using outer) }
+  Scope { (outer: Scope^, _: Async.Spawn^) ?=>
+    val connection = Scope { (inner: Scope^, _: Async.Spawn^) ?=> serve(inner).accept()(using outer) }
     connection.readOrNull(): Unit
   }

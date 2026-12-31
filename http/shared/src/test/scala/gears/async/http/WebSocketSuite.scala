@@ -377,17 +377,19 @@ class WebSocketSuite extends IoSuite:
       // Over the largest window, and over a smaller one where the platform writes over one.
       for bits <- if Zlib.windows then List(15, 9) else List(15); _ <- 1 to 50 do
         val (ours, _) = pair()
+        val late = summon[Async.Spawn]
         val sending = Scope:
           val socket = opened(ours, client = false, None, 1 << 20, new WebSocket.Deflate(true, true, "", bits))
           val begun = Future.Promise[Unit]()
           val said = "said again and again, " * 2000
-          val sending = Future:
+          val sending = Future {
             val failed = scala.util.Try:
               while true do
                 socket.sendText(said)
                 begun.complete(scala.util.Success(()))
                 gears.async.AsyncOperations.`yield`()
             failed.failed.get
+          }(using late, late)
           begun.asFuture.await
           sending
         val failure = sending.await

@@ -10,7 +10,7 @@ class Connection:
   def read(): Int = 1
 
 def test(using Async^): Unit =
-  Scope: outer ?=>
+  Scope: (outer, _) ?=>
     val lease = Scope:
       val pool = Pool[String, Connection](1.minute, 2)((key: String) => (s: Scope^, a: Async^) ?=> Connection())
       pool.lease("a")(using outer)

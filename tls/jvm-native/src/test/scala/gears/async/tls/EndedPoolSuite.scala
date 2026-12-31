@@ -26,7 +26,7 @@ class EndedPoolSuite extends OverBackend with TlsTestSupport:
       Scope:
         val marked = new MarkedBuffers(BufferArena.open().allocate)
         val client = Tls.client(trusting)
-        Scope { (outer: Scope) ?=>
+        Scope { (outer: Scope, _: Async.Spawn) ?=>
           val (there, here) = Scope:
             val server = Tls.server(localhost)(using summon, marked)
             val there = Future(client.secure(near, "localhost")(using outer))
@@ -75,7 +75,7 @@ class EndedPoolSuite extends OverBackend with TlsTestSupport:
       Scope:
         val first = Tls.client(trusting)
         val second = Tls.client(trustingAnother.protocols("h2"))
-        Scope { (outer: Scope) ?=>
+        Scope { (outer: Scope, late: Async.Spawn) ?=>
           val stuck = new Stuck(far)
           val begun = Future.Promise[Future[SecureConnection]]()
           val serving = Future:
@@ -85,11 +85,11 @@ class EndedPoolSuite extends OverBackend with TlsTestSupport:
               val here = server.secure(stuck)(using outer)
               there.await
               stuck.hold()
-              Future(here.write(Bytes.wrap(Array(1.toByte))))
+              Future(here.write(Bytes.wrap(Array(1.toByte))))(using late, late)
               stuck.reached.asFuture.await
               // One that is still to hear from its client, as the scope ends.
               val later = new Stuck(farLater)
-              val shaking = Future(server.secure(later)(using outer))
+              val shaking = Future(server.secure(later)(using outer))(using late, late)
               later.asked.asFuture.await
               begun.complete(scala.util.Success(shaking))
           try

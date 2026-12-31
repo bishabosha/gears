@@ -288,7 +288,7 @@ trait StreamServerContract extends ContractSuite {
   test("a connection that outlives its server reads and writes nothing in the buffers that were the server's") {
     running { io ?=>
       val marked = new MarkedBuffers(allocate)
-      Scope { (outer: Scope) ?=>
+      Scope { (outer: Scope, _: Async.Spawn) ?=>
         val (client, connection) = Scope {
           val server = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))(using io, marked)
           val client = connect(io, server.address.asInstanceOf[IpSocketAddress])
@@ -308,17 +308,17 @@ trait StreamServerContract extends ContractSuite {
   test("a server's buffers are freed once the read that is under way in one of them is over") {
     running { io ?=>
       val marked = new MarkedBuffers(allocate)
-      Scope { (outer: Scope) ?=>
+      Scope { (outer: Scope, late: Async.Spawn) ?=>
         val (client, reading, writing) = Scope {
           val server = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))(using io, marked)
           val client = connect(io, server.address.asInstanceOf[IpSocketAddress])
           val connection = server.accept()(using outer)
           connection.abandon()
-          val reading = Future(connection.readOrNull())
+          val reading = Future(connection.readOrNull())(using late, late)
           val writing = Future {
             io.perform(io.ops.timer(200.millis))
             writeAll(io, client, frames("in time"))
-          }
+          }(using late, late)
           settle(io)
           (client, reading, writing)
         }
@@ -871,7 +871,7 @@ trait StreamServerContract extends ContractSuite {
 
   test("whoever waits for a connection as the server ends is told at once") {
     running { io ?=>
-      Scope { (outer: Scope) ?=>
+      Scope { (outer: Scope, _: Async.Spawn) ?=>
         val waiting = Scope {
           val server = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))(using io, summon[StreamApp.IoSupport])
           val waiting = List.fill(2)(Future(server.accept()(using outer)))
@@ -988,10 +988,11 @@ trait StreamServerContract extends ContractSuite {
           connection.write(Bytes.wrap("bye".getBytes(StandardCharsets.UTF_8)))
           end == null
         })
+        val late = summon[Async.Spawn]
         var reading: Future[Bytes | Null] | Null = null
         val outcome = scala.util.Try(Scope {
           val connection = tcp.connect(address)(using io)
-          reading = Future(connection.readOrNull())
+          reading = Future(connection.readOrNull())(using late, late)
           io.sleep(100)
           "ended"
         })

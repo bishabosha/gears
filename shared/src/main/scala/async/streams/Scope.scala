@@ -21,7 +21,7 @@ import caps.unsafe.{unsafeAssumePure, untrackedCaptures}
   * }}}
   * Under capture checking a resource is typed `A^{s}` for its scope `s`, and cannot escape it.
   */
-sealed abstract class Scope private[Scope] () extends caps.SharedCapability:
+sealed abstract class Scope private[Scope] (group: CompletionGroup) extends caps.SharedCapability:
   self: Scope^ =>
 
   /** What the releases of this scope may use, besides what was opened in it: what whoever began the scope may use, and
@@ -40,18 +40,11 @@ sealed abstract class Scope private[Scope] () extends caps.SharedCapability:
   /** Something to do when this scope ends, that opens nothing: it may use what was opened in the scope, and `C`. */
   type Deferred = Scope.Deferring[C, {this}]
 
-  // What is to be done when this ends, the last added first. Under its own lock.
-  @untrackedCaptures private var releases: List[Deferred] = Nil
-  @untrackedCaptures private var closed = false
-
-  /** Has `last` done when this is released, before what was added earlier. In a scope that has ended, as one may while
+  /** Has `last` done when this ends, before what was added earlier. In a scope that has ended, as one may while
     * something is being opened in it, it is done at once, since nothing else will do it, and then this fails.
     */
   private[Scope] def add(last: Deferred)(using Async^): Unit =
-    val taken = synchronized:
-      if !closed then releases = ::[Deferred](last, releases)
-      !closed
-    if !taken then
+    if !group.defer(last) then
       val ended = IllegalStateException("Opened in a scope that has ended")
       try uninterruptible(last)
       catch case NonFatal(e) => ended.addSuppressed(e)
@@ -68,26 +61,10 @@ sealed abstract class Scope private[Scope] () extends caps.SharedCapability:
 
   /** A scope whose releases may use what this one's may, and this one. */
   private[Scope] def nested(): Scope.Of[{C, this}]^{C, this} =
-    unsafeAssumePure(new Scope.Of[{C, this}]()) // unchecked: made of nothing, and released by this scope
+    unsafeAssumePure(new Scope.Of[{C, this}](CompletionGroup())) // unchecked: made of nothing, and released by this scope
 
-  /** Releases all of it, the last acquired first, each whatever the others did: the first failure is thrown once all
-    * have been tried, with the others suppressed in it. Nothing more is taken.
-    */
-  private[Scope] def close()(using Async^): Unit =
-    var left = synchronized {
-      closed = true
-      val all = releases
-      releases = Nil
-      all
-    }
-    var failure: Throwable | Null = null
-    while left.nonEmpty do
-      // A release is not cut short: if whoever releases has been cancelled, as a server being stopped is, what the
-      // release does that waits, a graceful close, is still done.
-      try uninterruptible(left.head)
-      catch case e: Throwable => if failure == null then failure = e else failure.addSuppressed(e)
-      left = left.tail
-    if failure != null then throw failure
+  /** Releases all of it, the last acquired first. */
+  private[Scope] def close()(using Async^): Unit = group.end()
 
   /** Does `body`, which opens things in this: if it fails they are released, and what that fails with is suppressed in
     * the failure.
@@ -110,7 +87,7 @@ object Scope:
   type Deferring[S1^, S2^] = (a: Async^) ?->{S1, S2} Unit
 
   /** A scope whose releases may use `X`. */
-  final class Of[X^] private[Scope] () extends Scope:
+  final class Of[X^] private[Scope] (group: CompletionGroup) extends Scope(group):
     type C = X
 
   /** Whether a scope whose body was left with `e` is released: however it was left, as by an interrupt or a `return`
@@ -122,11 +99,9 @@ object Scope:
     * `body` may: say it (`Scope.allowing[{io}]`) where a release uses something from outside the
     * scope.
     */
-  def apply[X^](using a: Async^)[R](body: Of[X]^ ?->{X} R): R =
-    val scope = new Of[X]()
-    val result = scope.releasedIfFailing(body(using scope))
-    scope.close()
-    result
+  def apply[X^](using a: Async^)[R](body: (Of[X]^, Async.Spawn^) ?->{X} R): R =
+    val group = CompletionGroup().link()
+    Async.withNewCompletionGroup(group)(spawn ?=> body(using new Of[X](group), spawn))
 
   /** As `apply`, of a scope whose releases may use `X` (and what the scope is begun with), and what is opened in it
     * may be made of it: for what comes from outside the scope and is used by what is opened in it, which `apply` does
@@ -136,7 +111,7 @@ object Scope:
     *   val secure = Scope.bracket(new Wrapped(plain))(_.close())
     * }}}
     */
-  def allowing[X^](using a: Async^)[R](body: Of[{X, a}]^ ?->{X, a} R): R =
+  def allowing[X^](using a: Async^)[R](body: (Of[{X, a}]^, Async.Spawn^) ?->{X, a} R): R =
     Scope.apply[{X, a}](body)
 
   /** Runs `body` in an inner scope and transfers its resources to the outer scope on success. If `body` throws, the
@@ -180,7 +155,7 @@ object Scope:
     */
   def spawning()(using s: Scope^, a: Async^): Async.Spawn^{s, a} =
     // Not linked to the caller's group, which may end before the scope does.
-    val group = bracket(CompletionGroup())(Async.cancelAndWaitGroup(_))
+    val group = bracket(CompletionGroup())(_.end())
     Async.spawningIn(group)
 
   /** Has `last` done when `s` ends, before what was opened earlier in it is released. For what must be done with what a

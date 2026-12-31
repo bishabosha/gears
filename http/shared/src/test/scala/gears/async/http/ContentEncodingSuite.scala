@@ -132,15 +132,17 @@ class ContentEncodingSuite extends IoSuite:
       for round <- 1 to 100 do
         val begun = Future.Promise[Unit]()
         val pieces = LazyList.continually(whole).flatMap(_.grouped(500)) // one gzip after another, for ever
+        val late = summon[Async.Spawn]
         val reading = Scope:
           val body = ContentEncoding.decode(source(pieces))
-          val reading = Future:
+          val reading = Future {
             scala.util.Try:
               var more = true
               while more do
                 more = body.readOrNull() != null
                 begun.complete(scala.util.Success(()))
                 AsyncOperations.`yield`()
+          }(using late, late)
           begun.asFuture.await
           reading
         val ended = reading.await

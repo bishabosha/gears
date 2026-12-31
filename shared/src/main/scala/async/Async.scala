@@ -171,22 +171,21 @@ object Async extends AsyncImpl:
   def group[T](body: Async.Spawn ?=> T)(using Async): T =
     withNewCompletionGroup(CompletionGroup().link())(body)
 
-  private[async] def cancelAndWaitGroup(group: CompletionGroup)(using async: Async) =
-    val completionAsync =
-      if CompletionGroup.Unlinked == async.group
-      then async
-      else async.withGroup(CompletionGroup.Unlinked)
-    group.cancel()
-    group.waitCompletion()(using completionAsync.uninterrupted)
-
-  /** Runs a body within another completion group. When the body returns, the group is cancelled and its completion
-    * awaited with the `Unlinked` group.
+  /** Runs a body within another completion group. When the body returns, the group is ended: its members are cancelled
+    * and waited for, and what was deferred in it is done.
     */
   private[async] def withNewCompletionGroup[T](group: CompletionGroup)(body: Async.Spawn ?=> T)(using
       async: Async
   ): T =
-    try body(using async.withGroup(group))
-    finally cancelAndWaitGroup(group)(using async)
+    val result =
+      try body(using async.withGroup(group))
+      catch
+        case e: Throwable =>
+          try group.end()
+          catch case ending: Throwable => if ending ne e then e.addSuppressed(ending)
+          throw e
+    group.end()
+    result
 
   /** A context like the caller's, whose futures are `group`'s: see `streams.Scope.spawning`. */
   private[async] def spawningIn(group: CompletionGroup)(using async: Async): Spawn = async.withGroup(group)

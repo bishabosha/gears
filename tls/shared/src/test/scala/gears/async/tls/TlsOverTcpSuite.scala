@@ -259,10 +259,11 @@ abstract class TlsOverTcpSuite(backend: Backend { type Interface <: IpStreams & 
           all(connection).length
         }))
         val message = new Array[Byte](12 << 20)
+        val late = summon[Async.Spawn]
         var writing: Future[Unit] | Null = null
         val holding = Future(Scope {
           val connection = client.secure(tcp.connect(listener.address.asInstanceOf[IpSocketAddress]), "localhost")
-          writing = Future(connection.write(Bytes.wrap(message)))
+          writing = Future(connection.write(Bytes.wrap(message)))(using late, late)
           io.sleep(300)
         })
         val until = System.nanoTime() + 7_000_000_000L

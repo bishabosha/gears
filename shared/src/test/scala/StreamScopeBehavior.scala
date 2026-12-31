@@ -20,6 +20,31 @@ class StreamScopeBehavior extends munit.FunSuite {
         if failing then throw new IllegalStateException(s"close $name")
       }
 
+  test("a scope ends what was begun and opened in it, the last first: a future is over before what it could use is") {
+    Async.fromSync:
+      val order = java.util.concurrent.ConcurrentLinkedQueue[String]()
+      def idling(name: String)(using Async.Spawn): Future[Unit] =
+        val begun = Future.Promise[Unit]()
+        val work = Future:
+          begun.complete(Success(()))
+          try Future.Promise[Unit]().await
+          finally
+            try uninterruptible(sleep(20)) // which then tells it that it was cancelled
+            finally order.add(name): Unit
+        begun.asFuture.await
+        work
+      Async.group: // whose the futures would be, were they not the scope's
+        val left = Scope:
+          Scope.defer(order.add("opened first"): Unit)
+          val work = idling("begun first")
+          Scope.defer(order.add("opened last"): Unit)
+          idling("begun last"): Unit
+          work
+        val over = left.poll()
+        assert(over.exists(_.isFailure), over.toString)
+      assertEquals(order.toArray.toList, List[AnyRef]("begun last", "opened last", "begun first", "opened first"))
+  }
+
   test("what is opened in a scope is open at once, and closed when the scope ends, the last first, anew each time") {
     Async.fromSync:
       val log = Log()
@@ -81,7 +106,7 @@ class StreamScopeBehavior extends munit.FunSuite {
     Async.fromSync:
       val log = Log()
       var kept: Scope | Null = null
-      Scope: s ?=>
+      Scope: (s, _) ?=>
         kept = s
         log.open("a")
         Scope.open(Own(log, "b"))
@@ -216,11 +241,12 @@ class StreamScopeBehavior extends munit.FunSuite {
         val log = Log()
         val begun = Future.Promise[Unit]()
         val ended = Future.Promise[Unit]()
-        val opened = Scope: s ?=>
-          val opened = Future { begun.complete(scala.util.Success(())); opening(log, ended.asFuture) }
+        val late = summon[Async.Spawn]
+        val opened = Scope: (s, _) ?=>
+          val opened = Future { begun.complete(Success(())); opening(log, ended.asFuture) }(using late, late)
           begun.asFuture.await
           opened
-        ended.complete(scala.util.Success(()))
+        ended.complete(Success(()))
         val outcome = opened.awaitResult
         assert(outcome.failed.toOption.exists(_.isInstanceOf[IllegalStateException]), outcome.toString)
         log.entries
