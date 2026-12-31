@@ -3,7 +3,7 @@ package gears.async.http.demo
 import gears.async.Async
 import gears.async.io.Blocking
 import gears.async.io.Io
-import gears.async.io.nio.NioBackend
+import gears.async.io.eventpolling.EventPollingBackend
 import gears.async.io.testkit.BufferArena
 import gears.async.io.testkit.StandardInput
 import gears.async.io.testkit.StandardOutput
@@ -15,9 +15,9 @@ import gears.async.streams.StreamApp
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 
-object ServerMain:
+object HttpDemoMain:
 
-  /** What the server asks of the program that runs it: the console, files of its own, and the testkit's buffers.
+  /** What the demo asks of the program that runs it: the console, files of its own, and the testkit's buffers.
     */
   private def support(using Io[Blocking]): StreamApp.IoSupport = new StreamApp.IoSupport:
     object console extends Console:
@@ -31,5 +31,5 @@ object ServerMain:
       gears.async.io.testkit.FileStatuses.of(path)
 
   def main(args: Array[String]): Unit =
-    Io.run(using NioBackend)(Server.run(args.toSeq)(using summon, support))
+    Io.run(using EventPollingBackend)(HttpDemo.run(args.toSeq)(using summon, support))
     System.exit(0) // whatever threads the backend still has

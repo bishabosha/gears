@@ -1,8 +1,9 @@
 package gears.async.http.demo
 
 import gears.async.Async
+import gears.async.io.Blocking
 import gears.async.io.Io
-import gears.async.io.node.NodeBackend
+import gears.async.io.nio.NioBackend
 import gears.async.io.testkit.BufferArena
 import gears.async.io.testkit.StandardInput
 import gears.async.io.testkit.StandardOutput
@@ -13,14 +14,12 @@ import gears.async.streams.StreamApp
 
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
-import scala.scalajs.js
 
-object ServerMain:
-  private val process = js.Dynamic.global.process
+object HttpDemoMain:
 
-  /** What the server asks of the program that runs it: the console, files of its own, and the testkit's buffers.
+  /** What the demo asks of the program that runs it: the console, files of its own, and the testkit's buffers.
     */
-  private def support: StreamApp.IoSupport = new StreamApp.IoSupport:
+  private def support(using Io[Blocking]): StreamApp.IoSupport = new StreamApp.IoSupport:
     object console extends Console:
       def printLine(msg: String)(using Async): Unit = StandardOutput.printLine(msg)
       def input: Stream[Bytes] = Stream.empty
@@ -32,14 +31,5 @@ object ServerMain:
       gears.async.io.testkit.FileStatuses.of(path)
 
   def main(args: Array[String]): Unit =
-    val arguments = process.argv.asInstanceOf[js.Array[String]].toSeq.drop(2)
-    val running = js.async {
-      try Io.run(using NodeBackend)(Server.run(arguments)(using summon, support))
-      catch
-        case failure: Throwable =>
-          failure.printStackTrace() // here, where it is still an exception of ours and says what it is
-          throw failure
-    }
-    val done: js.Function1[Any, Unit] = _ => process.exit(0): Unit
-    val failed: js.Function1[Any, Unit] = _ => process.exit(1): Unit
-    running.`then`[Unit](done, failed): Unit
+    Io.run(using NioBackend)(HttpDemo.run(args.toSeq)(using summon, support))
+    System.exit(0) // whatever threads the backend still has

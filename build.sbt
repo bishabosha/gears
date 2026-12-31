@@ -404,26 +404,21 @@ lazy val http =
     .nativeSettings(tlsNativeLinking)
     .dependsOn(tls % "compile->compile;test->test", ioPoller % Test, ioTestkit % Test)
 
-// A server of HTTP that runs until the process is told to end: `httpDemoJVM/run [port]`,
-// `httpDemoNative/run`, and for Node.js `httpDemoJS/fastLinkJS` and `node <linked>/main.js`.
+// A server of HTTP that runs until the process is told to end, and a client: `httpDemoJVM/run server [port]` and
+// `httpDemoJVM/run get <url>...`, the same of `httpDemoNative`, and for Node.js `httpDemoJS/fastLinkJS` and
+// `node <linked>/main.js <command>`.
 lazy val httpDemo =
   crossProject(JSPlatform, JVMPlatform, NativePlatform)
     .crossType(CrossType.Full)
     .in(file("http/demo"))
     .settings(
       publish / skip := true,
-      Compile / mainClass := Some("gears.async.http.demo.ServerMain")
+      Compile / mainClass := Some("gears.async.http.demo.HttpDemoMain")
     )
     .jsSettings(jsWasmSettings)
     .jsSettings(scalaJSUseMainModuleInitializer := true)
     .jvmSettings(scalacOptions += "-release:21", Compile / run / fork := true)
-    .nativeSettings(
-      scalacOptions += "-release:21",
-      tlsNativeLinking,
-      // The TLS glue is linked with the module, though this program secures nothing, and nothing of it that names
-      // OpenSSL's libraries is reached.
-      nativeConfig ~= (config => config.withLinkingOptions(config.linkingOptions ++ Seq("-lssl", "-lcrypto")))
-    )
+    .nativeSettings(scalacOptions += "-release:21", tlsNativeLinking)
     .dependsOn(http, ioPoller, ioTestkit)
 
 lazy val httpAdapter = Seq(
