@@ -203,11 +203,27 @@ object Pool:
     * `capacity` is the number of concurrent leases a resource takes: 1 by default, more for a multiplexed connection.
     * It is evaluated on each lease, and values below 1 count as 1. `open` may use shared capabilities only, as what it
     * opens is used by one borrower after another, from any future.
+    *
+    * What `open` uses is to last as long as the pool's scope does, as the resources are released when that ends.
     */
   def apply[K, R](
       idle: FiniteDuration,
       kept: Int,
       capacity: R -> Int = (_: R) => 1
+  )[C^ <: {caps.any.only[caps.SharedCapability]}, X^ >: C](
+      open: K ->{C} (s: Scope.Of[C]^, a: Async^) ?->{C} R^{s, C}
+  )(using
+      s: Scope.Of[X]^,
+      a: Async^
+  ): Pool[K, R]^{s, C} = trusted(idle, kept, capacity)(open)
+
+  /** As `apply`, in a scope that does not say what its releases may use: for who has opened there, or been given for
+    * longer, all that `open` uses.
+    */
+  private[async] def trusted[K, R](
+      idle: FiniteDuration,
+      kept: Int,
+      capacity: R -> Int
   )[C^ <: {caps.any.only[caps.SharedCapability]}](
       open: K ->{C} (s: Scope.Of[C]^, a: Async^) ?->{C} R^{s, C}
   )(using

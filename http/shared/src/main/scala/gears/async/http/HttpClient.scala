@@ -335,7 +335,8 @@ object HttpClient:
     val plain = Tls.client(if settings.http2 then context.protocols("http/1.1") else context)
     val tls = if settings.http2 then Tls.client(context.protocols("h2", "http/1.1")) else plain
     val opened = AtomicInteger(0)
-    val pool = Pool[Key, Kept](
+    // The clients it opens with were opened in this scope before it, and so outlast it.
+    val pool = Pool.trusted[Key, Kept](
       settings.idleTimeout,
       settings.kept,
       // Over HTTP/2, as many requests at once as the server takes: beyond that another connection is opened.
