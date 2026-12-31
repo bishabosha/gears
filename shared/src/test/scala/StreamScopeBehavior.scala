@@ -20,7 +20,7 @@ class StreamScopeBehavior extends munit.FunSuite {
         if failing then throw new IllegalStateException(s"close $name")
       }
 
-  test("a scope ends what was begun and opened in it, the last first: a future is over before what it could use is") {
+  test("a scope ends the futures begun in it, and then what was opened in it, the last first") {
     Async.fromSync:
       val order = java.util.concurrent.ConcurrentLinkedQueue[String]()
       def idling(name: String)(using Async.Spawn): Future[Unit] =
@@ -36,13 +36,27 @@ class StreamScopeBehavior extends munit.FunSuite {
       Async.group: // whose the futures would be, were they not the scope's
         val left = Scope:
           Scope.defer(order.add("opened first"): Unit)
-          val work = idling("begun first")
+          val work = idling("begun")
           Scope.defer(order.add("opened last"): Unit)
-          idling("begun last"): Unit
           work
         val over = left.poll()
         assert(over.exists(_.isFailure), over.toString)
-      assertEquals(order.toArray.toList, List[AnyRef]("begun last", "opened last", "begun first", "opened first"))
+      assertEquals(order.toArray.toList, List[AnyRef]("begun", "opened last", "opened first"))
+  }
+
+  test("what a future opens in the scope it was begun in is there until the future is over") {
+    Async.fromSync:
+      val log = Log()
+      Scope:
+        val opened = Future.Promise[Unit]()
+        Future {
+          log.open("a") // the scope's, and not the future's
+          opened.complete(Success(()))
+          try Future.Promise[Unit]().await
+          finally uninterruptible { sleep(20); log.entries :+= "use a" }
+        }
+        opened.asFuture.await
+      assertEquals(log.entries, Vector("open a", "use a", "close a"))
   }
 
   test("what is opened in a scope is open at once, and closed when the scope ends, the last first, anew each time") {
