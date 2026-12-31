@@ -974,4 +974,40 @@ trait StreamServerContract extends ContractSuite {
       }
     }
   }
+
+  test(
+    "connections in a scope that ends after their client's, or their server's, are closed with that, and then fail"
+  ) {
+    running { io ?=>
+      // What each does that is asked something of it once its buffers' owner has ended.
+      def ended(connection: Connection)(using Async): Unit = {
+        val read = scala.util.Try(connection.readOrNull())
+        assert(read.failed.toOption.exists(_.isInstanceOf[IOException]), s"read: $read")
+        val written = scala.util.Try(connection.write(Bytes.encode("late", StandardCharsets.UTF_8)))
+        assert(written.failed.toOption.exists(_.isInstanceOf[IOException]), s"written: $written")
+      }
+      Scope { (outer, going) ?=>
+        val (accepted, connected, reading) = Scope {
+          val server = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), 1)
+          Scope {
+            val client = tcp.client(1)
+            val accepting = Future(server.accept()(using outer))
+            val connected = client.connect(server.address.asInstanceOf[IpSocketAddress])(using outer)
+            val accepted = accepting.await
+            connected.write(Bytes.encode("early", StandardCharsets.UTF_8))
+            val early = accepted.readOrNull()
+            assertEquals(early.nn.decode(StandardCharsets.UTF_8), "early")
+            // One that is reading as the client ends, and does not end with it.
+            val reading = Future(connected.readOrNull())(using going, going)
+            io.sleep(50)
+            (accepted, connected, reading)
+          }
+        }
+        val read = reading.awaitResult // it had no more to read: the end, or a failure, and not a wait
+        assert(read.isFailure || read == Success(null), s"reading: $read")
+        ended(accepted)
+        ended(connected)
+      }
+    }
+  }
 }

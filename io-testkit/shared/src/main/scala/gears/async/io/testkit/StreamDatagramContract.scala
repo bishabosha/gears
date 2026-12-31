@@ -226,4 +226,23 @@ trait StreamDatagramContract extends ContractSuite {
       assertEquals(waiting.await, Some(List(())))
     }
   }
+
+  test("a client's socket in a scope that ends after the client's is closed with that, and then fails") {
+    running { io ?=>
+      Scope { (outer, _) ?=>
+        val peer = udp.bind(loopback)
+        val socket = Scope {
+          val socket = udp.client(1).connect(peer.address)(using outer)
+          socket.send(packet("early"))
+          socket
+        }
+        val early = peer.receive()
+        assertEquals(message(early.bytes), "early")
+        val sent = scala.util.Try(socket.send(packet("late")))
+        assert(sent.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"sent: $sent")
+        val received = scala.util.Try(socket.receive())
+        assert(received.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"received: $received")
+      }
+    }
+  }
 }

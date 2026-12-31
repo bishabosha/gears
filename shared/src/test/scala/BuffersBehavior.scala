@@ -121,4 +121,42 @@ class BuffersBehavior extends munit.FunSuite {
       assertEquals(made, 2)
     })
   }
+
+  test("a set held for longer than the pool is there is given back as the pool ends, and is no one's to use then") {
+    Async.fromSync(Scope { (outer, _) ?=>
+      var freed = false
+      val held = Scope {
+        Scope.defer { freed = true }
+        val pool = Buffers.open(16, sets = 1, perSet = 1)(ByteBuffer.allocate)
+        pool.hold()(using outer)
+      }
+      assert(freed)
+      val used = scala.util.Try(held(0))
+      assert(used.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"used: $used")
+    })
+  }
+
+  test("a pool that ends waits for what is lent for a call, and lends nothing from then on") {
+    Async.fromSync(Scope { (_, going) ?=>
+      val order = java.util.concurrent.ConcurrentLinkedQueue[String]()
+      val lent = Future.Promise[Unit]()
+      val pool = Scope {
+        Scope.defer { order.add("freed"): Unit }
+        val pool = Buffers.open(16, sets = 1, perSet = 1)(ByteBuffer.allocate)
+        // Work of the longer scope's, which the pool's scope does not end.
+        Future(pool.lend { _ => lent.complete(Success(())); sleep(50); order.add("used"): Unit })(using
+          going,
+          going
+        ): Unit
+        lent.asFuture.await
+        Future(pool.lend(_ => order.add("lent late"): Unit))(using going, going): Unit // waits for the set that is out
+        pool
+      }
+      assertEquals(order.toArray.toList, List[AnyRef]("used", "freed"))
+      val late = scala.util.Try(pool.lend(_(0).capacity))
+      assert(late.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"lent: $late")
+      val held = scala.util.Try(Scope(pool.hold()(0).capacity))
+      assert(held.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"held: $held")
+    })
+  }
 }
