@@ -78,7 +78,7 @@ object unix:
   )(using s: Scope^, a: Async^): DatagramClient[UnixAddress]^{s} =
     DatagramSocket.client[UnixAddress](sockets, maxPacketSize)(
       new DatagramSocket.Connecting[UnixAddress]:
-        def apply(buffers: Buffers, remote: UnixAddress, local: UnixAddress | Null)(using
+        def apply(buffers: Buffers^, remote: UnixAddress, local: UnixAddress | Null)(using
             s: Scope^,
             a: Async^
         ): ConnectedDatagramSocket[UnixAddress]^{s, buffers} =

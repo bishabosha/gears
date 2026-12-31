@@ -35,8 +35,7 @@ import caps.unsafe.{unsafeAssumePure, untrackedCaptures}
   * Under capture checking a lease and its value are typed for the borrower's scope and for the pool, and outlive
   * neither.
   */
-sealed abstract class Pool[K, R] private (idle: FiniteDuration, kept: Int, capacity: R -> Int)
-    extends caps.SharedCapability:
+sealed abstract class Pool[K, R] private (idle: FiniteDuration, kept: Int, capacity: R -> Int):
   import Pool.*
 
   /** Opens a resource for `key`, in the scope it is to live in. */
@@ -225,8 +224,8 @@ object Pool:
     // Unchecked: only spawned with, which waits for nothing of the caller's, and ended with `s`.
     val spawn = unsafeAssumePure(Scope.spawning())
     val opening = open
-    Scope.bracket[{C}](new Pool[K, R](idle, kept, capacity) {
+    new Pool[K, R](idle, kept, capacity) {
       // Unchecked: a resource stays in the scope it is opened in, and what it is made of outlasts the pool.
       protected def open(key: K)(using Scope^, Async^): R = unsafeAssumePure(opening(key))
       protected def living(body: Async^ ?=> Unit): Future[Unit] = Future(body)(using spawn, spawn)
-    })(_ => ())
+    }

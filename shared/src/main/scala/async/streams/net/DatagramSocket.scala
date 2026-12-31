@@ -110,7 +110,7 @@ private[net] object DatagramSocket:
 
   /** How a client's sockets are made, of its buffers: what differs between one kind of datagram socket and another. */
   trait Connecting[Address]:
-    def apply(buffers: Buffers, remote: Address, local: Address | Null)(using
+    def apply(buffers: Buffers^, remote: Address, local: Address | Null)(using
         s: Scope^,
         a: Async^
     ): ConnectedDatagramSocket[Address]^{s, buffers}
@@ -140,7 +140,7 @@ private[net] object DatagramSocket:
     * pool's, borrowed for that send alone: sends from several futures then take their turns in the backend, which
     * queues a datagram socket's callers, and need none of the socket's own before that.
     */
-  private final class Parts[H](val socket: H^, set: Buffers.Set, buffers: Buffers):
+  private final class Parts[H](val socket: H^, set: Buffers.Set^, buffers: Buffers^):
     private val receivers = Semaphore(1)
 
     /** The op that receives a packet, made of the buffer it is to be left in. */
@@ -169,7 +169,7 @@ private[net] object DatagramSocket:
 
   private def parts[H <: AnyRef](using
       io: Io[Handles]
-  )(buffers: Buffers)(
+  )(buffers: Buffers^)(
       open: Slot[H] -> io.Op,
       close: H^ -> io.Op
   )(using s: Scope^, a: Async^): Parts[H]^{s, buffers} =
@@ -180,7 +180,7 @@ private[net] object DatagramSocket:
   /** A bound socket, of the ops that differ between one kind of datagram socket and another. */
   def bound[Address <: AnyRef, H <: AnyRef](using
       io: Io[Handles]
-  )(buffers: Buffers)(
+  )(buffers: Buffers^)(
       open: Slot[H] -> io.Op,
       close: H^ -> io.Op,
       local: H^ -> Address,
@@ -201,7 +201,7 @@ private[net] object DatagramSocket:
   /** A connected socket, of the ops that differ between one kind of datagram socket and another. */
   def connected[Address, H <: AnyRef](using
       io: Io[Handles]
-  )(buffers: Buffers)(
+  )(buffers: Buffers^)(
       open: Slot[H] -> io.Op,
       close: H^ -> io.Op,
       local: H^ -> Address,

@@ -8,7 +8,7 @@ import gears.async.*
 
 import java.nio.ByteBuffer
 
-def test(pool: Buffers)(using Async^): () -> Int = pool.lend { set =>
+def test(pool: Buffers^)(using Async^): () -> Int = pool.lend { set =>
   val buffer = set(0)
   () => buffer.position()
 }

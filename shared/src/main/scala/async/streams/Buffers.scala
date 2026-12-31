@@ -19,8 +19,9 @@ import scala.language.experimental.separationChecking
   * Whoever needs several buffers together has them in one set: gathered one at a time, two could each have some of what
   * is left and wait for ever for the rest.
   */
-private[async] sealed abstract class Buffers private (val bufferSize: Int, val sets: Int, perSet: Int)
-    extends caps.SharedCapability:
+private[async] sealed abstract class Buffers private (val bufferSize: Int, val sets: Int, perSet: Int):
+  self: Buffers^ =>
+
   require(bufferSize > 0, s"A buffer has room for something: $bufferSize")
   require(sets > 0, s"A pool has sets of buffers: $sets")
   require(perSet > 0, s"A set has buffers: $perSet")
@@ -46,7 +47,7 @@ private[async] sealed abstract class Buffers private (val bufferSize: Int, val s
   /** A set, as `hold` gives it, for as long as `f` takes, without a scope: for one read, or one write. Under
     * capture checking `f` keeps none of its buffers.
     */
-  private[streams] def lend[A](f: Buffers.Set => A)(using Async^): A =
+  private[streams] def lend[A](f: Buffers.Set^ => A)(using Async^): A =
     permits.withPermit:
       val buffers = take()
       try f(new Buffers.Set(buffers))
@@ -61,8 +62,10 @@ private[async] object Buffers:
       s: Scope^,
       a: Async^
   )(allocate: Int ->{s} ByteBuffer): Buffers^{s} =
-    Scope.bracket(new Buffers(bufferSize, sets, perSet) { def make() = allocate(this.bufferSize) })(_ => ())
+    new Buffers(bufferSize, sets, perSet) { def make() = allocate(this.bufferSize) }
 
   /** The buffers of a set, for one who has it: each is theirs for as long as the set is. */
-  final class Set private[Buffers] (private[Buffers] val buffers: IndexedSeq[ByteBuffer]) extends caps.SharedCapability:
+  final class Set private[Buffers] (private[Buffers] val buffers: IndexedSeq[ByteBuffer]):
+    self: Set^ =>
+
     def apply(at: Int): ByteBuffer^{this} = buffers(at)

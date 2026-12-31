@@ -8,4 +8,4 @@ import gears.async.*
 
 import java.nio.ByteBuffer
 
-def test(pool: Buffers)(using Async^): Any = pool.lend(set => set)
+def test(pool: Buffers^)(using Async^): Any = pool.lend(set => set)
