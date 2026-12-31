@@ -4,19 +4,20 @@ import gears.async.Async
 import gears.async.io.Io
 import gears.async.io.IpSocketAddress
 import gears.async.io.IpStreams
-import gears.async.io.testkit.BufferArena
+import gears.async.streams.ByteReader
+import gears.async.streams.Bytes
 import gears.async.streams.Pool
 import gears.async.streams.Scope
 import gears.async.streams.Stream
-import gears.io.testkit.SimpleIO
 
 import java.io.IOException
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.*
 
 import language.experimental.captureChecking
 import language.experimental.separationChecking
-import DemoIO.{FrameReader, StreamProtocol}
+import DemoIO.StreamProtocol
 
 /** Another client of `GearsKeyValue`'s service, which sends each command by itself and waits for its reply, several at
   * once, where `GearsKeyValue.run` sends all of them down one connection. Each command has a connection to itself for
@@ -32,31 +33,23 @@ object GearsPooledKeyValue {
     require(count > 0, "count must be positive")
     val opened = AtomicInteger(0)
 
-    // What is pooled is a command's exchange over a connection of its own, with the buffer that goes with it. The
-    // socket is closed, and the buffer freed, when the pool lets go of it.
-    val pool = Pool[IpSocketAddress, String => Async ?=> String](idle = 30.seconds, kept = parallel) { address =>
-      val buf = BufferArena.open().allocate(8192)
-      val socket = Scope.bracket(SimpleIO.connect(address))(socket => io.perform(io.ops.close(socket)))
-      val read = io.ops.read(socket, buf)
-      val write = io.ops.write(socket, buf)
+    val pool = Pool[IpSocketAddress, SocketBytes](idle = 30.seconds, kept = parallel) { address =>
       opened.incrementAndGet()
-      command =>
-        StreamProtocol.frame(command, buf)
-        while buf.hasRemaining() do io.perform(write)
-        val reader = new FrameReader(buf)
-        var reply: String | Null = null
-        while reply == null do
-          val before = buf.position()
-          io.perform(read)
-          if buf.position() == before then throw new IOException("The server closed the connection before it replied")
-          reply = reader.advance()
-        reply.nn
+      SocketBytes.connect(address)
     }
 
-    /** Sends one command, and waits for its reply. A connection that fails on the way is not kept. */
+    /** Sends one command, and waits for its reply: each is its length and then its text. A connection that fails on the
+      * way is not kept.
+      */
     def ask(command: String)(using Async^): String = Scope {
       val lease = pool.lease(address)
-      val reply = lease.value(command)
+      val text = Bytes.encode(command, StandardCharsets.UTF_8)
+      lease.value.write(Bytes.fromInt(text.size) ++ text)
+      val replies = ByteReader(lease.value)
+      def next(count: Int): Bytes =
+        if !replies.need(count) then throw new IOException("The server closed the connection before it replied")
+        replies.take(count)
+      val reply = next(next(StreamProtocol.HeaderLength).intAt(0)).decode(StandardCharsets.UTF_8)
       lease.keep()
       reply
     }
