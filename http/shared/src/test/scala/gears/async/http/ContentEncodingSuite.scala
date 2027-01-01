@@ -10,12 +10,10 @@ import gears.async.streams.ByteSource
 import gears.async.streams.Bytes
 import gears.async.streams.Scope
 import gears.async.streams.Stream
-import gears.async.streams.Text
 import gears.async.streams.net.tcp
 import gears.async.tls.TlsFixtures
 
 import java.io.IOException
-import java.nio.charset.StandardCharsets.UTF_8
 import scala.concurrent.duration.*
 
 /** `bytes` compressed as `coding`, in one piece. */
@@ -130,13 +128,12 @@ class ContentEncodingSuite extends IoSuite:
       case "/sent"  =>
         val length = Http1.all(request.body).length
         HttpResponse(200, Nil, HttpBody.text(s"$length ${request.header("Content-Encoding")}"))
-      case "/ticks" =>
+      case "/events" =>
         var sent = 0
-        val lines = Stream.ticks(5.millis).map { _ =>
+        ServerSentEvents.response(Stream.ticks(5.millis).map { _ =>
           sent += 1
-          Bytes.encode(s"tick $sent\n", UTF_8)
-        }
-        HttpResponse(200, Nil, HttpBody.Streamed(lines))
+          ServerSentEvent(s"tick $sent")
+        })
       case _ => HttpResponse(404)
   })
 
@@ -192,10 +189,9 @@ class ContentEncodingSuite extends IoSuite:
         val refused =
           Scope(client.send(request("/sent", HttpBody.text("x"), Seq(Header("Content-Encoding", "br")))).status)
         assertEquals(refused, 415)
-        // Lines arrive as they are sent, though compressed: each is flushed.
-        val ticks = Scope:
-          client.send(request("/ticks")).body.reads.through(Text.decoding(UTF_8)).through(Text.lines).take(3).runToList
-        assertEquals(ticks, List("tick 1", "tick 2", "tick 3"))
+        // Events arrive as they are sent, though compressed: each is flushed.
+        val ticks = Scope(ServerSentEvents.events(client.send(request("/events"))).take(3).runToList)
+        assertEquals(ticks.map(_.data), List("tick 1", "tick 2", "tick 3"))
         serving.cancel()
       }
   }

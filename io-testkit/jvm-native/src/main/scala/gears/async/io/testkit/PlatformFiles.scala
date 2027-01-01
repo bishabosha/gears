@@ -11,6 +11,10 @@ import java.nio.file.Path
 private[testkit] object PlatformFiles extends BlockingIO {
   def createTempDirectory(prefix: String): String = Files.createTempDirectory(prefix).toString
 
+  def createDirectory(path: String): Unit = Files.createDirectory(Path.of(path)): Unit
+
+  def createLink(path: String, to: String): Unit = Files.createSymbolicLink(Path.of(path), Path.of(to)): Unit
+
   def deleteDirectory(dir: String): Unit = {
     val path = Path.of(dir)
     if Files.exists(path) then {

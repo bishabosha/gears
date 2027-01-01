@@ -27,6 +27,8 @@ object HttpDemoMain:
     def buffers()(using Scope, Async): Int => ByteBuffer =
       BufferArena.open().allocate
     override def temporaryFile()(using Scope, Async): String = gears.async.io.testkit.TemporaryFiles.make()
+    override def fileStatus(path: String)(using Async): StreamApp.FileStatus | Null =
+      gears.async.io.testkit.FileStatuses.of(path)
 
   def main(args: Array[String]): Unit =
     Io.run(using NioBackend)(HttpDemo.run(args.toSeq)(using summon, support))

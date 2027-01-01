@@ -15,12 +15,14 @@ def ask(using Io[IpStreams & Resolving], StreamApp.IoSupport, Async^): Int =
     val request = HttpRequest("GET", "http", "localhost", "/", Nil, HttpBody.Empty)
     // A response read within the scope it was asked for in.
     val length = Scope(Http1.all(client.send(request).body).length)
+    // Events, as they come, for as long as their scope.
+    val events = Scope(ServerSentEvents.events(client.send(request)).take(3).runToList)
     // A web socket, for as long as its scope.
     Scope:
       val socket = WebSocket.connect(client, "ws://localhost:8080/echo")
       socket.sendText("hello")
       socket.receive()
-    length
+    length + events.size
 
 // A handler whose responses are made of what the application has: a stream of its own.
 // It answers with the body it was sent, too: the body is of the request, and so may the answer be.
