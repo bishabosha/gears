@@ -330,20 +330,26 @@ final class WebSocket private[http] (
 
   /** As `receive`, but for the pings and pongs, which are given as they come, between messages or within one: for
     * whoever is to see them. A ping is answered here first, unless `answerPings` is false, where it is the caller's to
-    * answer (`pong`).
+    * answer (`pong`). The other end's close is answered here too, unless `answerClose` is false, where the caller
+    * closes the socket, once it has sent what it still had to.
     */
-  def receiveAny(answerPings: Boolean = true)(using Async^): WebSocketMessage | WebSocketControl | Null =
+  def receiveAny(answerPings: Boolean = true, answerClose: Boolean = true)(using
+      Async^
+  ): WebSocketMessage | WebSocketControl | Null =
     var message: WebSocketMessage | WebSocketControl | Null = null
     while message == null && peerClose.isEmpty do
       val next = frame()
       if next == null then throw new WebSocketException("The connection ended, and the socket was not closed", 1006)
-      message = taken(next, answerPings)
+      message = taken(next, answerPings, answerClose)
     message
 
   /** What a frame that was received comes to: a message, where it is the last of one, a ping or a pong, or `null`,
-    * where it is a piece of a message that is not yet whole, or the other end's close, which is answered here.
+    * where it is a piece of a message that is not yet whole, or the other end's close, which is answered here if
+    * `answerClose`.
     */
-  private def taken(frame: Frame, answerPings: Boolean)(using Async^): WebSocketMessage | WebSocketControl | Null =
+  private def taken(frame: Frame, answerPings: Boolean, answerClose: Boolean = true)(using
+      Async^
+  ): WebSocketMessage | WebSocketControl | Null =
     val payload = frame.payload
     frame.kind match
       case Continuation | Text | Binary =>
@@ -371,11 +377,24 @@ final class WebSocket private[http] (
         val code = if payload.isEmpty then 1005 else ((payload(0) & 0xff) << 8) | (payload(1) & 0xff)
         val reason = if payload.length > 2 then text(payload.drop(2)) else ""
         peerClose = Some((code, reason))
-        // Answered in kind, with its code and its reason, unless this end closed first and this is the answer.
-        try close(if payload.isEmpty then 1000 else code, reason)
-        catch case _: IOException => ()
+        if answerClose then closeBack()
         null
       case other => refuse(1002, s"A frame of a kind that is not known: $other")
+
+  /** Answers the other end's close in kind, with its code and its reason, unless this end closed first and that is the
+    * answer. Where the other end has not closed it does nothing.
+    */
+  private[http] def closeBack()(using Async^): Unit =
+    for (code, reason) <- peerClose do
+      try close(if code == 1005 then 1000 else code, reason)
+      catch case _: IOException => ()
+
+  /** How long the other end is given to take in what it is still sent as the socket closes: what a write is given, or
+    * a time of its own where a write has none.
+    */
+  private[http] def closingTime: FiniteDuration =
+    val limit = connection.writeLimit
+    if limit == null then Notice else limit
 
   private def whole(kind: Int, received: Array[Byte])(using Async^): WebSocketMessage =
     val payload = if squeezed then unsqueeze(received) else received

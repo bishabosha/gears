@@ -392,6 +392,83 @@ lazy val httpDemo =
     .nativeSettings(scalacOptions += "-release:21", tlsNativeLinking)
     .dependsOn(http, ioPoller, ioTestkit)
 
+// What fits `http` to another library.
+lazy val httpAdapter = Seq(
+  publish / skip := true,
+  libraryDependencies += munit % Test,
+  testFrameworks += MUnitFramework
+)
+
+// What tapir and sttp each ask of an effect and of a stream, as gears has them (`http-direct`).
+lazy val httpDirect =
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+    .crossType(CrossType.Pure)
+    .in(file("http-direct"))
+    .settings(httpAdapter)
+    .settings(name := "gears-http-direct", libraryDependencies += "com.softwaremill.sttp.shared" %% "core" % "1.6.0")
+    .jsSettings(jsWasmSettings)
+    .jsSettings(adapterFiles("scala-js"))
+    .jvmSettings(scalacOptions += "-release:21")
+    .jvmSettings(adapterFiles("scala-jvm-native"))
+    .nativeSettings(adapterFiles("scala-jvm-native"))
+    .dependsOn(root)
+
+// What a file is to tapir is not one thing: the system's on the JVM and Scala Native, JavaScript's on Scala.js. What
+// the adapter does with one is in a directory for each.
+def adapterFiles(dir: String) = Seq(
+  Compile / unmanagedSourceDirectories += baseDirectory.value / ".." / "src" / "main" / dir,
+  Test / unmanagedSourceDirectories += baseDirectory.value / ".." / "src" / "test" / dir
+)
+
+// Endpoints that tapir describes, served by `http` (`http-tapir`).
+lazy val httpTapir =
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+    .crossType(CrossType.Pure)
+    .in(file("http-tapir"))
+    .settings(httpAdapter)
+    .settings(
+      name := "gears-http-tapir",
+      libraryDependencies += "com.softwaremill.sttp.tapir" %% "tapir-server" % "1.14.2"
+    )
+    .jsSettings(jsWasmSettings)
+    .jsSettings(Test / parallelExecution := false)
+    .jsSettings(adapterFiles("scala-js"))
+    .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
+    .jvmSettings(adapterFiles("scala-jvm-native"))
+    .nativeSettings(tlsNativeLinking)
+    .nativeSettings(adapterFiles("scala-jvm-native"))
+    .dependsOn(http % "compile->compile;test->test", httpDirect)
+
+// Tapir's own suite for its servers (`tapir-server-tests`), run against this one on the JVM, which is where tapir
+// has it: `httpTapirServerTests/testFull`. It is scalatest's, and asks with sttp's client over cats-effect.
+lazy val httpTapirServerTests =
+  project
+    .in(file("http-tapir/server-tests"))
+    .settings(
+      publish / skip := true,
+      scalacOptions += "-release:21",
+      Test / fork := true,
+      Test / parallelExecution := false,
+      libraryDependencies += "com.softwaremill.sttp.tapir" %% "tapir-server-tests" % "1.14.2" % Test
+    )
+    .dependsOn(httpTapir.jvm % "test->test")
+
+// Tapir's example of a web socket beside a plain endpoint (`WebSocketNettySyncServer`), over gears, for each platform:
+// `httpTapirDemoJVM/run [port]`.
+lazy val httpTapirDemo =
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+    .crossType(CrossType.Full)
+    .in(file("http-tapir/demo"))
+    .settings(
+      publish / skip := true,
+      Compile / mainClass := Some("gears.async.http.tapirserver.demo.WebSocketServerMain")
+    )
+    .jsSettings(jsWasmSettings)
+    .jsSettings(scalaJSUseMainModuleInitializer := true)
+    .jvmSettings(scalacOptions += "-release:21", Compile / run / fork := true)
+    .nativeSettings(scalacOptions += "-release:21", tlsNativeLinking)
+    .dependsOn(httpTapir, ioPoller, ioTestkit)
+
 // The platforms' TLS against each other (`tls/interop`): one program, a TLS server or a client of one, built for each
 // platform, and a suite on the JVM that runs every pair of them as processes, which `tlsInteropJVM/testFull` does. The
 // suite is told how each is run by the build, which is what links them.

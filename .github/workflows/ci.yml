@@ -227,7 +227,8 @@ jobs:
       if: runner.os == 'macOS'
       run: env OPENSSL_ROOT="$(brew --prefix openssl@${{ matrix.openssl }})" sbt 'tlsInteropJVM/testFull'
 
-  # HTTP (`http`) on the JVM and on Node.js. Its demo is compiled.
+  # HTTP (`http`) and what fits it to tapir, on the JVM, with tapir's own suite for its servers, and on Node.js. Their
+  # demos are compiled.
   test-http:
     strategy:
       fail-fast: false
@@ -247,9 +248,9 @@ jobs:
           node-version: '26'
     - uses: sbt/setup-sbt@v1
     - name: Test on the JVM
-      run: sbt 'httpJVM/testFull; httpDemoJVM/compile'
+      run: sbt 'httpJVM/testFull; httpTapirJVM/testFull; httpTapirServerTests/testFull; httpDemoJVM/compile; httpTapirDemoJVM/compile'
     - name: Test on Node.js
-      run: sbt 'httpJS/testFull; httpDemoJS/compile'
+      run: sbt 'httpJS/testFull; httpTapirJS/testFull; httpDemoJS/compile; httpTapirDemoJS/compile'
 
   # The same on Scala Native, over epoll on Linux and kqueue on macOS, and the system's zlib.
   test-http-native:
@@ -269,11 +270,11 @@ jobs:
         distribution: temurin
         java-version: 21
     - uses: sbt/setup-sbt@v1
-    - name: Install scala-native dependencies, OpenSSL and zlib
+    - name: Install scala-native dependencies, OpenSSL, zlib and libidn2
       if: runner.os == 'Linux'
-      run: sudo apt-get install clang libstdc++-12-dev libssl-dev zlib1g-dev
+      run: sudo apt-get install clang libstdc++-12-dev libssl-dev zlib1g-dev libidn2-dev
     - name: Install OpenSSL
       if: runner.os == 'macOS'
       run: brew install openssl@3
     - name: Test
-      run: sbt 'httpNative/testFull; httpDemoNative/compile'
+      run: sbt 'httpNative/testFull; httpTapirNative/testFull; httpDemoNative/compile; httpTapirDemoNative/compile'
