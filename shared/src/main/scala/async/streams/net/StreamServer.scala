@@ -179,7 +179,6 @@ object StreamServer:
             listening = false
             // Whoever is cancelled as they ask for it has it closed all the same: it is the only one who will.
             uninterruptible(io.perform(io.ops.close(listener)))
-      // The socket first, so that it is closed whatever becomes of the rest, and after its buffers are given back.
       def accept()(using s: Scope^, a: Async^): Connection^{s, this} = Connection.opened(buffers)(next())
 
   /** What an accept of a server that was told to listen no more fails with. */

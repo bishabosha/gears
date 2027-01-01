@@ -17,7 +17,6 @@ import gears.async.streams.acquireWithin
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.TimeoutException
 import scala.concurrent.duration.*
@@ -102,10 +101,12 @@ object Connection:
       val leaving = AtomicInteger(0)
       val reads = Semaphore(1) // whose turn it is to read: closing it takes one too
       val writes = Semaphore(1) // and to write
-      val closed = AtomicBoolean(false)
+      // First, so that they are given back once the socket is closed. Two for as long as the connection is open, one
+      // for each direction: an op is of one buffer, and each direction has one op.
+      val set = buffers.hold()
       val opened = open
-      def close(sock: io.ops.Connection^)(using Async^): Unit =
-        if closed.compareAndSet(false, true) then
+      val sock = Scope.bracket(opened): sock =>
+        try
           leaving.get() match
             case 0 => closeGracefully(sock, reads)
             case 1 => io.perform(io.ops.close(sock))
@@ -113,22 +114,13 @@ object Connection:
               try io.ops.resetOnClose(sock)
               catch case _: IOException => () // gone already: closed all the same
               io.perform(io.ops.close(sock))
-      // Here, so that it is closed whatever becomes of the rest: but before the buffers are given back, once there are
-      // some (below).
-      val sock = Scope.bracket(opened)(close(_))
-      def leave(how: Int): Unit = leaving.accumulateAndGet(how, math.max(_, _)): Unit
-      // Two buffers for as long as the connection is open, one for each direction: an op is of one buffer, and each
-      // direction has one op.
-      val set = buffers.hold()
-      val reader = ByteSource.reading(sock, set, at = 0, reads, endsOnce = true)
-      val writer = ByteSink.writing(sock, set, at = 1, writes)
-      // What still reads or writes, and does not end with the scope, fails as the socket is closed, and has done with
-      // the buffers by its turn's end.
-      Scope.defer:
-        try close(sock)
         finally
+          // What still reads or writes, and does not end with the scope, has failed, and is done with the buffers.
           reads.withPermit(())
           writes.withPermit(())
+      def leave(how: Int): Unit = leaving.accumulateAndGet(how, math.max(_, _)): Unit
+      val reader = ByteSource.reading(sock, set, at = 0, reads, endsOnce = true)
+      val writer = ByteSink.writing(sock, set, at = 1, writes)
 
       /** Does `write`: one that is out of time leaves the output cut short. */
       inline def cutting(inline write: Unit): Unit =

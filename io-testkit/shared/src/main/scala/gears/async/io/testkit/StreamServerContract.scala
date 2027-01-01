@@ -906,6 +906,32 @@ trait StreamServerContract extends ContractSuite {
     }
   }
 
+  test("a connection that is being read as its client ends is closed as any other, and the read fails") {
+    running { io ?=>
+      Scope {
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))(using io)
+        val address = listener.address.asInstanceOf[IpSocketAddress]
+        val peer = Future(Scope(listener.accept().readOrNull() == null)) // waits for the end that closing tells it of
+        val (longer, spawn) = (summon[Scope], summon[Async.Spawn])
+        var reading: Future[Any] | Null = null
+        val outcome = scala.util.Try(Scope {
+          val connection = tcp.client().connect(address)(using longer)
+          reading = Future(connection.readOrNull(): Any)(using spawn, spawn)
+          io.sleep(100)
+          "ended"
+        })
+        assertEquals(outcome, Success("ended"))
+        val heard = settled(io, peer)
+        assertEquals(heard, Success(true))
+        val read = settled(io, reading.nn)
+        read match {
+          case Success(null) | Failure(_: IOException) => ()
+          case other                                   => fail(s"the read: $other")
+        }
+      }
+    }
+  }
+
   /** `io`, which does `before` ahead of each op it performs, with the op: what comes as an op is about to begin. */
   private def meddled(io: Io[backend.Interface])(before: () => Unit): Io[backend.Interface] { val ops: io.ops.type } =
     new Io[backend.Interface] {
