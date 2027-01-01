@@ -413,8 +413,8 @@ lazy val httpDirect =
     .nativeSettings(adapterFiles("scala-jvm-native"))
     .dependsOn(root)
 
-// What a file is to tapir is not one thing: the system's on the JVM and Scala Native, JavaScript's on Scala.js. What
-// the adapter does with one is in a directory for each.
+// What a file is to tapir and to sttp is not one thing: the system's on the JVM and Scala Native, JavaScript's on
+// Scala.js. What the adapters do with one is in a directory for each, of what they are and of their tests.
 def adapterFiles(dir: String) = Seq(
   Compile / unmanagedSourceDirectories += baseDirectory.value / ".." / "src" / "main" / dir,
   Test / unmanagedSourceDirectories += baseDirectory.value / ".." / "src" / "test" / dir
@@ -468,6 +468,42 @@ lazy val httpTapirDemo =
     .jvmSettings(scalacOptions += "-release:21", Compile / run / fork := true)
     .nativeSettings(scalacOptions += "-release:21", tlsNativeLinking)
     .dependsOn(httpTapir, ioPoller, ioTestkit)
+
+// Requests made with sttp, sent by `http`'s client (`http-sttp`).
+lazy val httpSttp =
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+    .crossType(CrossType.Pure)
+    .in(file("http-sttp"))
+    .settings(httpAdapter)
+    .settings(
+      name := "gears-http-sttp",
+      libraryDependencies += "com.softwaremill.sttp.client4" %% "core" % "4.1.5"
+    )
+    .jsSettings(jsWasmSettings)
+    .jsSettings(Test / parallelExecution := false)
+    .jsSettings(adapterFiles("scala-js"))
+    .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
+    .jvmSettings(adapterFiles("scala-jvm-native"))
+    .nativeSettings(tlsNativeLinking)
+    .nativeSettings(adapterFiles("scala-jvm-native"))
+    // Tested against tapir's server: a request sent with one is answered by the other.
+    .dependsOn(http % "compile->compile;test->test", httpDirect, httpTapir % Test)
+
+// A client written with sttp, of the server that is tapir's example (`httpTapirDemo`), for each platform:
+// `httpSttpDemoJVM/run [url] [name]...`.
+lazy val httpSttpDemo =
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+    .crossType(CrossType.Full)
+    .in(file("http-sttp/demo"))
+    .settings(
+      publish / skip := true,
+      Compile / mainClass := Some("gears.async.http.sttpclient.demo.GreetMain")
+    )
+    .jsSettings(jsWasmSettings)
+    .jsSettings(scalaJSUseMainModuleInitializer := true)
+    .jvmSettings(scalacOptions += "-release:21", Compile / run / fork := true)
+    .nativeSettings(scalacOptions += "-release:21", tlsNativeLinking)
+    .dependsOn(httpSttp, ioPoller, ioTestkit)
 
 // The platforms' TLS against each other (`tls/interop`): one program, a TLS server or a client of one, built for each
 // platform, and a suite on the JVM that runs every pair of them as processes, which `tlsInteropJVM/testFull` does. The

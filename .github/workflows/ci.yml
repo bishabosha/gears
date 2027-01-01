@@ -227,8 +227,8 @@ jobs:
       if: runner.os == 'macOS'
       run: env OPENSSL_ROOT="$(brew --prefix openssl@${{ matrix.openssl }})" sbt 'tlsInteropJVM/testFull'
 
-  # HTTP (`http`) and what fits it to tapir, on the JVM, with tapir's own suite for its servers, and on Node.js. Their
-  # demos are compiled.
+  # HTTP (`http`) and what fits it to tapir and sttp, on the JVM, with tapir's own suite for its servers, and on
+  # Node.js. Their demos are compiled.
   test-http:
     strategy:
       fail-fast: false
@@ -248,9 +248,9 @@ jobs:
           node-version: '26'
     - uses: sbt/setup-sbt@v1
     - name: Test on the JVM
-      run: sbt 'httpJVM/testFull; httpTapirJVM/testFull; httpTapirServerTests/testFull; httpDemoJVM/compile; httpTapirDemoJVM/compile'
+      run: sbt 'httpJVM/testFull; httpTapirJVM/testFull; httpSttpJVM/testFull; httpTapirServerTests/testFull; httpDemoJVM/compile; httpTapirDemoJVM/compile; httpSttpDemoJVM/compile'
     - name: Test on Node.js
-      run: sbt 'httpJS/testFull; httpTapirJS/testFull; httpDemoJS/compile; httpTapirDemoJS/compile'
+      run: sbt 'httpJS/testFull; httpTapirJS/testFull; httpSttpJS/testFull; httpDemoJS/compile; httpTapirDemoJS/compile; httpSttpDemoJS/compile'
 
   # The same on Scala Native, over epoll on Linux and kqueue on macOS, and the system's zlib.
   test-http-native:
@@ -277,4 +277,4 @@ jobs:
       if: runner.os == 'macOS'
       run: brew install openssl@3
     - name: Test
-      run: sbt 'httpNative/testFull; httpTapirNative/testFull; httpDemoNative/compile; httpTapirDemoNative/compile'
+      run: sbt 'httpNative/testFull; httpTapirNative/testFull; httpSttpNative/testFull; httpDemoNative/compile; httpTapirDemoNative/compile; httpSttpDemoNative/compile'
