@@ -546,6 +546,23 @@ lazy val httpSttp =
     // Tested against tapir's server: a request sent with one is answered by the other.
     .dependsOn(http % "compile->compile;test->test", httpDirect, httpTapir % Test)
 
+// A client written with sttp, of the server that is tapir's example (`httpTapirDemo`), for each platform:
+// `httpSttpDemoJVM/run [url] [name]...`.
+lazy val httpSttpDemo =
+  crossProject(JSPlatform, JVMPlatform, NativePlatform)
+    .crossType(CrossType.Full)
+    .in(file("http-sttp/demo"))
+    .settings(
+      publish / skip := true,
+      Compile / mainClass := Some("gears.async.http.sttpclient.demo.GreetMain")
+    )
+    .jsSettings(jsWasmSettings)
+    .jsSettings(jsFixedStacks)
+    .jsSettings(scalaJSUseMainModuleInitializer := true)
+    .jvmSettings(scalacOptions += "-release:21", Compile / run / fork := true)
+    .nativeSettings(scalacOptions += "-release:21", tlsNativeLinking)
+    .dependsOn(httpSttp, ioPoller, ioTestkit)
+
 // The platforms' TLS against each other (`tls/interop`): one program, a TLS server or a client of one, built for each
 // platform, and a suite on the JVM that runs every pair of them as processes, which `tlsInteropJVM/testFull` does. The
 // suite is told how each is run by the build, which is what links them.

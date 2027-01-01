@@ -248,9 +248,9 @@ jobs:
           node-version: '26'
     - uses: sbt/setup-sbt@v1
     - name: Test on the JVM
-      run: sbt 'httpJVM/testFull; httpTapirJVM/testFull; httpSttpJVM/testFull; httpTapirServerTests/testFull; httpDemoJVM/compile; httpBenchJVM/compile; httpTapirDemoJVM/compile; httpBoardJVM/testFull'
+      run: sbt 'httpJVM/testFull; httpTapirJVM/testFull; httpSttpJVM/testFull; httpTapirServerTests/testFull; httpDemoJVM/compile; httpBenchJVM/compile; httpTapirDemoJVM/compile; httpSttpDemoJVM/compile; httpBoardJVM/testFull'
     - name: Test on Node.js
-      run: sbt 'httpJS/testFull; httpTapirJS/testFull; httpSttpJS/testFull; httpDemoJS/compile; httpBenchJS/compile; httpTapirDemoJS/compile; httpBoardJS/testFull'
+      run: sbt 'httpJS/testFull; httpTapirJS/testFull; httpSttpJS/testFull; httpDemoJS/compile; httpBenchJS/compile; httpTapirDemoJS/compile; httpSttpDemoJS/compile; httpBoardJS/testFull'
 
   # The same on Scala Native, over epoll on Linux and kqueue on macOS, and the system's zlib.
   test-http-native:
@@ -277,4 +277,4 @@ jobs:
       if: runner.os == 'macOS'
       run: brew install openssl@3
     - name: Test
-      run: sbt 'httpNative/testFull; httpTapirNative/testFull; httpSttpNative/testFull; httpDemoNative/compile; httpBenchNative/compile; httpTapirDemoNative/compile; httpBoardNative/testFull'
+      run: sbt 'httpNative/testFull; httpTapirNative/testFull; httpSttpNative/testFull; httpDemoNative/compile; httpBenchNative/compile; httpTapirDemoNative/compile; httpSttpDemoNative/compile; httpBoardNative/testFull'
