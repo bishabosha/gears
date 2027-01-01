@@ -7,8 +7,8 @@ import gears.async.io.RegularFiles
 import gears.async.io.Resolving
 import gears.async.streams.StreamApp
 
-/** The HTTP demos, by their names: `server` (`Server`), which is also what is run where none is named, and `get`
-  * (`Get`).
+/** The HTTP demos, by their names: `server` (`Server`), which is also what is run where none is named, `get` (`Get`)
+  * and `talk` (`Talk`).
   */
 object HttpDemo:
 
@@ -17,6 +17,7 @@ object HttpDemo:
       StreamApp.IoSupport,
       Async.Spawn
   ): Unit = args match
-    case "get" +: urls    => Get.run(urls)
-    case "server" +: rest => Server.run(rest)
-    case _                => Server.run(args)
+    case "get" +: urls            => Get.run(urls)
+    case "talk" +: url +: message => Talk.run(url, message)
+    case "server" +: rest         => Server.run(rest)
+    case _                        => Server.run(args)

@@ -67,40 +67,47 @@ private[http] object Zlib:
       whole
 
   /** Writes deflate, in zlib's wrapping if `wrapped` and in none if not, each piece flushed (`Z_SYNC_FLUSH`), over one
-    * window for as long as it is used.
+    * window for as long as it is used. The window is of `bits` bits: 15, or where the platform can be asked for another
+    * (`windows`), 9 to 15.
     */
-  def deflater(wrapped: Boolean = false, summed: Boolean = false): Coder = new Coder:
-    private val deflater = new Deflater(Deflater.DEFAULT_COMPRESSION, !wrapped)
-    private val crc = if summed then new CRC32 else null
-    private val made = new Made
-    private var closed = false
+  def deflater(bits: Int = 15, wrapped: Boolean = false, summed: Boolean = false): Coder =
+    if bits != 15 then RawDeflate(bits)
+    else
+      new Coder:
+        private val deflater = new Deflater(Deflater.DEFAULT_COMPRESSION, !wrapped)
+        private val crc = if summed then new CRC32 else null
+        private val made = new Made
+        private var closed = false
 
-    override def sum: Long = if crc == null then 0L else crc.getValue
+        override def sum: Long = if crc == null then 0L else crc.getValue
 
-    def apply(bytes: ByteBuffer)(using Async): Bytes =
-      val from = bytes.arrayOffset() + bytes.position()
-      made.begin(bytes.remaining() / 2)
-      if crc != null then crc.update(bytes.array(), from, bytes.remaining())
-      deflater.setInput(bytes.array(), from, bytes.remaining())
-      var more = true
-      while more do
-        val room = made.room
-        val count = deflater.deflate(room, 0, room.length, Deflater.SYNC_FLUSH)
-        made.took(count)
-        more = count == room.length // filled: there may be more to come out
-      made.result()
+        def apply(bytes: ByteBuffer)(using Async): Bytes =
+          val from = bytes.arrayOffset() + bytes.position()
+          made.begin(bytes.remaining() / 2)
+          if crc != null then crc.update(bytes.array(), from, bytes.remaining())
+          deflater.setInput(bytes.array(), from, bytes.remaining())
+          var more = true
+          while more do
+            val room = made.room
+            val count = deflater.deflate(room, 0, room.length, Deflater.SYNC_FLUSH)
+            made.took(count)
+            more = count == room.length // filled: there may be more to come out
+          made.result()
 
-    def end()(using Async): Bytes =
-      made.begin(256)
-      deflater.finish()
-      while !deflater.finished() do
-        val room = made.room
-        made.took(deflater.deflate(room, 0, room.length, Deflater.NO_FLUSH))
-      made.result()
+        def end()(using Async): Bytes =
+          made.begin(256)
+          deflater.finish()
+          while !deflater.finished() do
+            val room = made.room
+            made.took(deflater.deflate(room, 0, room.length, Deflater.NO_FLUSH))
+          made.result()
 
-    def close(): Unit = if !closed then
-      closed = true
-      deflater.end()
+        def close(): Unit = if !closed then
+          closed = true
+          deflater.end()
+
+  /** Whether deflate can be written over a window smaller than the largest. */
+  def windows: Boolean = RawDeflate.windows
 
   /** Reads deflate, in zlib's wrapping if `wrapped` and in none if not, to its end: `summed`, keeping the sum. */
   def inflater(wrapped: Boolean = false, summed: Boolean = false): Coder = new Coder:

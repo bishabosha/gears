@@ -14,7 +14,13 @@ def ask(using Io[IpStreams & Resolving], StreamApp.IoSupport, Async^): Int =
     val client = HttpClient()
     val request = HttpRequest("GET", "http", "localhost", "/", Nil, HttpBody.Empty)
     // A response read within the scope it was asked for in.
-    Scope(Http1.all(client.send(request).body).length)
+    val length = Scope(Http1.all(client.send(request).body).length)
+    // A web socket, for as long as its scope.
+    Scope:
+      val socket = WebSocket.connect(client, "ws://localhost:8080/echo")
+      socket.sendText("hello")
+      socket.receive()
+    length
 
 // A handler whose responses are made of what the application has: a stream of its own.
 // It answers with the body it was sent, too: the body is of the request, and so may the answer be.
@@ -23,6 +29,7 @@ def handler(ticks: Stream[Bytes]^): HttpHandlerOf[{ticks}]^{ticks} = HttpHandler
     case "/ticks" => HttpResponse(200, Nil, HttpBody.Streamed(ticks))
     case "/echo"  => HttpResponse(200, Nil, HttpBody.Streamed(incoming.body.reads))
     case "/all"   => HttpResponse(200, Nil, HttpBody.Bytes(Http1.all(incoming.body)))
+    case "/ws"    => WebSocket.accept(incoming.head)(socket => socket.messages.sink(socket.send).foreachDrop)
     case _        => HttpResponse(404)
 
 // The request whole, and what is made of its body by reading it.

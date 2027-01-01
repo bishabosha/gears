@@ -145,10 +145,14 @@ private[http] object Zlib:
       if opened == null then 0L else opened.bytesWritten.asInstanceOf[Double].toLong
 
   /** Writes deflate, in zlib's wrapping if `wrapped` and in none if not, each piece flushed (`Z_SYNC_FLUSH`), over one
-    * window for as long as it is used.
+    * window for as long as it is used. The window is of `bits` bits, 9 to 15.
     */
-  def deflater(wrapped: Boolean = false, summed: Boolean = false): Coder =
-    new Streamed(() => if wrapped then zlib.createDeflate() else zlib.createDeflateRaw(), sumIn = summed)
+  def deflater(bits: Int = 15, wrapped: Boolean = false, summed: Boolean = false): Coder =
+    val options = js.Dynamic.literal(windowBits = bits)
+    new Streamed(() => if wrapped then zlib.createDeflate(options) else zlib.createDeflateRaw(options), sumIn = summed)
+
+  /** Whether deflate can be written over a window smaller than the largest. */
+  val windows = true
 
   /** Reads deflate, in zlib's wrapping if `wrapped` and in none if not, to its end. */
   def inflater(wrapped: Boolean = false, summed: Boolean = false): Coder =

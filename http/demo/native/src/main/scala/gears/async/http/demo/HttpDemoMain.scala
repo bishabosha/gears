@@ -22,7 +22,7 @@ object HttpDemoMain:
   private def support(using Io[Blocking]): StreamApp.IoSupport = new StreamApp.IoSupport:
     object console extends Console:
       def printLine(msg: String)(using Async): Unit = StandardOutput.printLine(msg)
-      def input: Stream[Bytes] = Stream.empty
+      def input: Stream[Bytes] = StandardInput.reads()
       def charset: Charset = StandardInput.charset
     def buffers()(using Scope, Async): Int => ByteBuffer =
       BufferArena.open().allocate

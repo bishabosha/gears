@@ -6,11 +6,13 @@ import gears.async.streams.Scope
 import gears.async.streams.Scope.{Opening, Resource}
 
 import java.io.IOException
+import java.nio.ByteBuffer
 
 import language.experimental.captureChecking
 
 /** How compressed bytes are laid out, around the platform's deflate (`Zlib`), which is all that is asked of a platform:
-  * gzip (RFC 1952), and deflate in zlib's wrapping (RFC 1950) or none (RFC 1951). A piece in, and what it comes to out.
+  * gzip (RFC 1952), deflate in zlib's wrapping (RFC 1950) or none (RFC 1951), and a web socket's messages (RFC 7692). A
+  * piece in, and what it comes to out.
   */
 private[http] object Compressed:
   private def fail(what: String): Nothing = throw new IOException(s"What was compressed cannot be read: $what")
@@ -181,3 +183,44 @@ private[http] object Compressed:
 
     /** Frees what it holds, wherever it was read to. */
     def release()(using Ending^, Async^): Unit = free()
+
+  /** Reads deflate with no wrapping, a piece at a time, over one window for as long as it is used: a web socket's
+    * messages. A piece that ends the stream (a final block) ends the window too: what follows begins anew.
+    *
+    * It holds memory of the platform's from when it is first read with, until it is `reset` or the scope has ended.
+    */
+  def windowed()(using s: Scope^, a: Async^): Windowed^{s} = Scope.open(new Windowed)
+
+  final class Windowed private[Compressed] ()(using Opening^) extends Resource:
+    private var coder: Zlib.Coder | Null = null
+
+    /** What `bytes` come to: those between the position and the limit of a buffer over an array, which is left at its
+      * limit.
+      */
+    def read(bytes: ByteBuffer^)(using Async^): Bytes =
+      var out = Bytes.empty
+      while bytes.hasRemaining do
+        val count = bytes.remaining
+        var in = coder
+        val fresh = in == null
+        if in == null then
+          in = Zlib.inflater(wrapped = false)
+          coder = in
+        out = out ++ in(bytes.duplicate())
+        if !in.ended then bytes.position(bytes.limit())
+        else
+          // A final block: what is left of the piece, and what comes after, is a stream of its own.
+          val left = in.left
+          reset()
+          // One that had ended with the piece before may have known of it only now, having read none of this one.
+          if left >= count && fresh then fail("it ends where it begins")
+          bytes.position(bytes.limit() - left)
+      out
+
+    /** Frees the window: what is read next begins anew. */
+    def reset(): Unit =
+      val in = coder
+      coder = null
+      if in != null then in.close()
+
+    def release()(using Ending^, Async^): Unit = reset()

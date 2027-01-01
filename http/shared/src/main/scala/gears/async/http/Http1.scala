@@ -8,6 +8,7 @@ import gears.async.streams.Bytes
 import gears.async.streams.net.Connection
 
 import java.io.IOException
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 
 import language.experimental.captureChecking
@@ -277,6 +278,26 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: By
     if held then ahead = ahead ++ bytes else send(bytes)
 
   private def put(text: StringBuilder, headers: Seq[Header]): Unit = Http1.put(text, headers)
+
+  /** The connection, for another protocol to be spoken over it once HTTP has agreed to: what it reads begins with
+    * whatever was read from the connection after the last head and not taken. Nothing more is to be asked of this.
+    */
+  private[http] def upgraded(): Connection^{this} = new Connection:
+    def readOrNull()(using Async^): Bytes | Null = reader.readOrNull()
+    override private[async] def readBuffer(f: ByteBuffer^ => Unit)(using Async^): Boolean = reader.readBuffer(f)
+    def write(bytes: Bytes)(using Async^): Unit = connection.write(bytes)
+    def endOfOutput()(using Async^): Unit = connection.endOfOutput()
+    def abandon(): Unit = connection.abandon()
+    def reset(): Unit = connection.reset()
+    def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = connection.localAddress
+    def peerAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = connection.peerAddress
+    def readWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit = connection.readWithin(limit)
+    def readUntil(nanoTime: Long): Unit = connection.readUntil(nanoTime)
+
+    def writeWithin(limit: scala.concurrent.duration.FiniteDuration | Null): Unit =
+      connection.writeWithin(limit)
+
+    override private[async] def writeLimit: scala.concurrent.duration.FiniteDuration | Null = connection.writeLimit
 
   /** Writes the head of a request. With `held`, it is written with the first of the body that follows it, or the body's
     * end: for a body that is at hand, which the head then need not go ahead of.

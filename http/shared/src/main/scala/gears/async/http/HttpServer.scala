@@ -69,12 +69,17 @@ object HttpServer:
     *   another without waiting for the answers: they are written in the order the requests came in, whichever is ready
     *   first. With 1, which is the default, they are answered in turn, and a request is not read before the one before
     *   it is answered (unless `stopWhenGone` is on). A request is never read past the body of the one before it, which
-    *   is read first; and one that asks to be told before it sends its body is answered alone. Each request is then
-    *   answered by a future of its own, which costs time: for a request answered at once, about 15% more on the JVM and
-    *   10% more on Scala Native when the client sends requests in turn, and about 25% more on both when it sends 16 at
-    *   once. With it on, `stopWhenGone` costs nothing more. Over HTTP/2 requests are always answered at once
+    *   is read first; and one that asks to be told before it sends its body, or for another protocol, is answered
+    *   alone. Each request is then answered by a future of its own, which costs time: for a request answered at once,
+    *   about 15% more on the JVM and 10% more on Scala Native when the client sends requests in turn, and about 25%
+    *   more on both when it sends 16 at once. With it on, `stopWhenGone` costs nothing more. Over HTTP/2 requests are
+    *   always answered at once
     * @param http2Limits
     *   how much a client that speaks HTTP/2 may send of what asks for nothing, before its connection is ended
+    * @param http2Protocols
+    *   whether a client that speaks HTTP/2 is told that it may ask for a stream of its connection as another
+    *   protocol's, as a web socket's (RFC 8441). Without it a web socket is asked for over HTTP/1.1, over a connection
+    *   of its own
     */
   final case class Settings(
       requestTimeout: FiniteDuration = 30.seconds,
@@ -85,6 +90,7 @@ object HttpServer:
       keepAlive: FiniteDuration | Null = null,
       writeTimeout: FiniteDuration | Null = 60.seconds,
       http2Limits: Http2Limits = Http2Limits(),
+      http2Protocols: Boolean = true,
       stopWhenGone: Boolean = false,
       pipelining: Int = 1
   ):
@@ -359,6 +365,7 @@ object HttpServer:
       http2.pinging(settings.keepAlive)
       http2.sendingWithin(settings.writeTimeout)
       http2.limiting(settings.http2Limits)
+      http2.tunnelling(settings.http2Protocols)
       if session != null then session.idle = true
       http2.stoppable:
         Async.group:
@@ -486,8 +493,8 @@ object HttpServer:
           if head == null && !refused && !stop.signal.isCancelled && http.connectionEnded && settings.stopWhenGone then
             if pipeline.synchronized(pipeline.flying) > 0 then gone.cancel()
         else
-          // Answered alone: what may write before its answer.
-          val alone = head.header("Expect").nonEmpty
+          // Answered alone: what may write before its answer, or take the connection for another protocol.
+          val alone = head.header("Expect").nonEmpty || head.header("Upgrade").nonEmpty || head.method == "CONNECT"
           if alone then previous.awaitResult: Unit
           emit(turn) // which waits while as many as may be are being answered
           newest = turn
@@ -672,6 +679,21 @@ object HttpServer:
       Async^
   ): Boolean =
     val code = response.status
+    response.body match
+      case HttpBody.Upgrade(_) if method == "CONNECT" =>
+        // A protocol is asked for with CONNECT over HTTP/2, where a stream becomes it; here it is asked for with GET.
+        val refusal = HttpResponse(400, Nil, HttpBody.text("A change of protocol is not asked for with CONNECT here"))
+        return write(http, refusal, method, version, kept)
+      case HttpBody.Upgrade(run) if code == 101 =>
+        // The connection is the other protocol's from here: its head says so, and nothing of HTTP follows it.
+        val headers = response.headers.filterNot(header => Own.exists(header.name.equalsIgnoreCase)) :+
+          Header("Connection", "Upgrade")
+        http.writeResponseHead(ResponseHead(101, headers))
+        run(http.upgraded(), summon[Async])
+        return false
+      case HttpBody.Upgrade(_) =>
+        throw new IllegalStateException(s"A change of protocol is agreed to with 101, and not $code")
+      case _ => ()
     if !Http1.writable(response.headers) then
       // What cannot be written as a head, as a header with a line's end in it: the handler's failure, and so answered.
       response.body.written(Failure(new IllegalArgumentException("A header that cannot be written")))

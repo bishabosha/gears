@@ -377,5 +377,16 @@ object HttpBody:
     override private[http] def written(result: Try[Unit])(using Async^): Unit = body.written(result)
     override private[http] def trailing: Seq[Header] = body.trailing ++ trailers()
 
+  /** No body, but the connection itself, for another protocol to be spoken over it: the body of a response that agrees
+    * to a request to change protocol (101). Once the head of the response is written, `run` is given the connection,
+    * with whatever the client had sent after its request, and the connection is ended when it returns. Only HTTP/1.1
+    * has such a response.
+    */
+  final case class Upgrade(run: (Connection^, Async^) => Unit) extends HttpBody:
+    def length: Option[Long] = None
+    def chunks: Stream[streams.Bytes]^{this} = Stream.eval[streams.Bytes]:
+      throw new IllegalStateException("A change of protocol is not a body to be written")
+    def through[C^](pipe: Pipe[streams.Bytes, streams.Bytes, C])(using Async^): HttpBody^{this, C} = this
+
   /** A body that is `text`, as UTF-8. */
   def text(text: String): HttpBody = Bytes(text.getBytes("UTF-8"))

@@ -29,6 +29,7 @@ import scala.concurrent.duration.*
   *   - `/slow` after a second
   *   - `/ticks` with a line every 100 ms, for as long as the client reads them
   *   - `/echo` with the body it is sent, as it comes
+  *   - `/socket` is a web socket that sends back what it is sent, compressed for a client that offers to
   *
   * With `--tls` it is asked over TLS (`https://`), as who the certificate says, by the key that is the certificate's:
   * each a file of PEM text, the key unencrypted and as PKCS #8 writes one (`BEGIN PRIVATE KEY`). Over TLS it speaks
@@ -63,8 +64,10 @@ object Server:
               Bytes.encode(s"tick $sent\n", StandardCharsets.UTF_8)
             })
           )
-        case "/echo" => HttpResponse(200, Nil, HttpBody.Source(request.body))
-        case _       => HttpResponse(404, Nil, HttpBody.text("nothing here\n"))
+        case "/echo"   => HttpResponse(200, Nil, HttpBody.Source(request.body))
+        case "/socket" =>
+          WebSocket.accept(request.head, compress = true)(socket => socket.messages.foreach(socket.send))
+        case _ => HttpResponse(404, Nil, HttpBody.text("nothing here\n"))
     Scope:
       // Said as the scope ends, which it does when the program is cancelled: after the listener has been closed.
       Scope.defer(support.console.printLine("stopped"))

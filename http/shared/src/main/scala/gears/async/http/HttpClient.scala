@@ -13,6 +13,7 @@ import gears.async.streams.StreamApp
 import gears.async.streams.net.Connection
 import gears.async.streams.net.tcp
 import gears.async.tls.Tls
+import gears.async.tls.TlsClient
 import gears.async.tls.TlsContext
 
 import java.io.IOException
@@ -34,14 +35,106 @@ import caps.unsafe.unsafeAssumePure
   * the next request to the same server (`HttpClient.Settings`). It keeps them for as long as the scope it was made in.
   */
 final class HttpClient private (
+    tls: TlsClient^,
     compressed: Boolean,
     settings: HttpClient.Settings,
     pool: Pool[HttpClient.Key, HttpClient.Kept]^,
     connections: AtomicInteger
+)(using
+    io: Io[IpStreams & Resolving],
+    support: StreamApp.IoSupport
 ):
 
-  /** How many connections it has opened, so far. */
+  /** How many connections it has opened, so far: for its requests, and for what asked for one of its own, as a web
+    * socket does where it is not a stream of a connection.
+    */
   private[http] def opened: Int = connections.get()
+
+  /** A connection to where `request` is to be sent, secured if its scheme is `https`. */
+  private def connect[X^ >: {this}](request: HttpRequest[?])(using
+      s: (Scope { type C = X })^,
+      a: Async^
+  ): Connection^{s, this} =
+    val secure = HttpClient.secure(request)
+    val (host, port) = HttpClient.hostAndPort(request.authority, if secure then 443 else 80)
+    connections.incrementAndGet()
+    if secure then tls.connect[X](host, port, settings.socket, settings.connectTimeout)
+    else tcp.connect(host, port, settings.socket, settings.connectTimeout)
+
+  /** Sends `request`, which has no body and asks for `protocol` to be spoken instead, and gives the head of what the
+    * server answers, and a connection, which is the other protocol's if the answer is 101.
+    *
+    * To a server that speaks HTTP/2 and lets a stream be asked for as another protocol's (RFC 8441), over a connection
+    * that this client's requests go over, it is a stream of that connection, which goes on carrying requests: the
+    * stream is let go of when the scope ends. Otherwise it is a connection of its own, over HTTP/1.1, with `keyed` sent
+    * too, and whatever the server sent after its head: closed when the scope ends. Where a connection was opened to
+    * find out which the server speaks, and it speaks HTTP/1.1, that connection is the one.
+    */
+  private def upgrading[X^ >: {this}](request: HttpRequest[?], protocol: String, keyed: Seq[Header])(using
+      s: (Scope { type C = X })^,
+      a: Async^
+  ): HttpClient.Upgraded^{s, this} =
+    val secure = HttpClient.secure(request)
+    val (host, port) = HttpClient.hostAndPort(request.authority, if secure then 443 else 80)
+    // Only where a connection may speak HTTP/2 is one of the pool's looked at.
+    val tunnelled: HttpClient.Upgraded^{s, this} | Null =
+      if !(if secure then settings.http2 else settings.priorKnowledge) then null
+      else
+        Scope.extend:
+          val lease = pool.lease((secure, host.toLowerCase, port))
+          val http2 = lease.value.http2
+          if http2 == null && lease.reused then
+            // One that speaks HTTP/1.1 and was kept, which the server may have closed since: left to the requests it
+            // was kept for.
+            Scope.bracket[{pool}](lease)(_.keep())
+            null
+          else if http2 == null then
+            // One that speaks HTTP/1.1, just opened: it is the other protocol's, and is not given back to be kept.
+            upgradeOver(lease.value.http.nn, lease.value.connection, request, protocol, keyed)
+          else
+            Scope.bracket[{pool}](lease)(lease => if lease.value.http2.nn.usable then lease.keep())
+            if !http2.tunnels() then null
+            else
+              val answer = Scope.bracket(http2.tunnel(request, protocol))(answer => http2.done(answer))
+              // What agrees is told as HTTP/1.1 tells it, whichever way it was asked.
+              val status = if answer.status / 100 == 2 then 101 else answer.status
+              new HttpClient.Upgraded(ResponseHead(status, answer.headers), answer.connection, stream = true)
+    if tunnelled != null then tunnelled
+    else upgradeConnection[X](request, protocol, keyed)
+
+  private def upgradeConnection[X^ >: {this}](request: HttpRequest[?], protocol: String, keyed: Seq[Header])(using
+      s: (Scope { type C = X })^,
+      a: Async^
+  ): HttpClient.Upgraded^{s, this} =
+    Scope.extend[{this}]:
+      val connection = connect[{X, s}](request)
+      connection.writeWithin(settings.writeTimeout)
+      upgradeOver(new Http1(connection), connection, request, protocol, keyed)
+
+  // Over `http`, which is of `connection`.
+  private def upgradeOver(
+      http: Http1^,
+      connection: Connection^,
+      request: HttpRequest[?],
+      protocol: String,
+      keyed: Seq[Header]
+  )(using Async^): HttpClient.Upgraded^{http} =
+    val headers = Seq(Header("Host", request.authority)) ++
+      request.headers.filterNot(header => HttpServer.Own.exists(header.name.equalsIgnoreCase)) ++ keyed ++
+      Seq(Header("Connection", "Upgrade"), Header("Upgrade", protocol))
+    var answered = false
+    try
+      // The server has the time to answer in that it has for any request, and what is spoken after has its own.
+      connection.readWithin(settings.responseTimeout)
+      http.writeRequestHead(
+        RequestHead(request.method, if request.target.isEmpty then "/" else request.target, headers)
+      )
+      var head = http.readResponseHead()
+      while head.status == 100 do head = http.readResponseHead()
+      connection.readWithin(null)
+      answered = true
+      new HttpClient.Upgraded(head, http.upgraded())
+    finally if !answered then connection.abandon() // whose end is not waited for
 
   /** Sends `request` to its authority, over a connection that is secured if its scheme is `https`, and gives its
     * response, whose body is read within the scope. When the scope ends, the connection is kept for another request if
@@ -151,6 +244,13 @@ final class HttpClient private (
 
 object HttpClient:
 
+  extension [Y^](client: HttpClient^{Y})
+    /** As `upgrading`, in the client's scope or one within it. */
+    private[http] def upgrade[X^ >: Y](request: HttpRequest[?], protocol: String, keyed: Seq[Header] = Nil)(using
+        s: (Scope { type C = X })^,
+        a: Async^
+    ): Upgraded^{s, client} = client.upgrading[X](request, protocol, keyed)
+
   /** How a client waits for a server, and what it keeps.
     *
     * @param responseTimeout
@@ -205,6 +305,9 @@ object HttpClient:
   /** Where a connection is to: whether it is secured, the host, and the port. */
   private[http] type Key = (Boolean, String, Int)
 
+  /** What a server answered a request to change protocol with, and the connection. */
+  private[http] final class Upgraded(val head: ResponseHead, val connection: Connection^, val stream: Boolean = false)
+
   /** A connection as it is kept: with what was read from it and not yet taken. Whoever has the lease of it has it. */
   private[http] final class Kept(val connection: Connection, val http: Http1 | Null, val http2: Http2 | Null)
 
@@ -231,7 +334,10 @@ object HttpClient:
       io: Io[IpStreams & Resolving],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): HttpClient^{s} =
-    val tls = Tls.client(if settings.http2 then context.protocols("h2", "http/1.1") else context)
+    // The connections of requests offer HTTP/2 where it is wanted. Those that are to be another protocol's, as a web
+    // socket's, are asked for over HTTP/1.1, which is all they offer.
+    val plain = Tls.client(if settings.http2 then context.protocols("http/1.1") else context)
+    val tls = if settings.http2 then Tls.client(context.protocols("h2", "http/1.1")) else plain
     val opened = AtomicInteger(0)
     // The clients it opens with were opened in this scope before it, and so outlast it.
     val pool = Pool.trusted[Key, Kept](
@@ -258,7 +364,7 @@ object HttpClient:
         new Kept(kept, null, http2)
       else new Kept(kept, new Http1(kept), null)
     }
-    new HttpClient(compressed, settings, pool, opened)
+    new HttpClient(plain, compressed, settings, pool, opened)
 
   /** The host and the port of `authority`: `fallback`, where it names none. An IPv6 address is in brackets. */
   private[http] def hostAndPort(authority: String, fallback: Int): (String, Int) =

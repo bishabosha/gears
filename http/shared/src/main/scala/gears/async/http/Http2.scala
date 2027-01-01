@@ -88,6 +88,8 @@ private[http] final class Http2(
   private var peerWindow = DefaultWindow // how much it has room for of each stream, to begin with
   private var peerFrame = DefaultFrame // the largest frame it takes
   @volatile private var peerStreams = Int.MaxValue // how many streams it takes at once
+  private var peerSettled = false // it has said what its settings are
+  private var peerTunnels = false // a server's word that a stream may be asked for as another protocol's (RFC 8441)
   private var consumed = 0 // what was taken of all streams together and not yet said to be
   private var nextStream = if client then 1 else 2
   private var lastPeerStream = 0
@@ -119,8 +121,12 @@ private[http] final class Http2(
     var consumed = 0 // what was taken and not yet said to be
     var released = false
     var cut = false // released before all of what the peer sent of it was read
+    var within: FiniteDuration | Null = null // a protocol's stream: how long each read of it may wait
+    var until = Long.MaxValue // and when they are all to have something by
+    var dropped = false // let go of from this end, which the peer is to be told whatever it has sent
     var due = Long.MaxValue // a client's: when whoever waits on the stream has waited long enough
     var late = false // it has
+    var sendWithin: FiniteDuration | Null = null // a protocol's stream: how long each write of it may wait, if told
     var sendDue = Long.MaxValue // when whoever waits for room to send more of it has waited long enough
     var sendLate = false // it has
 
@@ -163,7 +169,7 @@ private[http] final class Http2(
         // frame was for are told after each, and whoever is to read on, once this one has what it wanted.
         try
           while !synchronized(ready) do
-            if client || pingEvery != null || stallWithin != null then bound()
+            if client || pingEvery != null || stallWithin != null || limited then bound()
             step()
             told()
           done = true
@@ -232,6 +238,9 @@ private[http] final class Http2(
     stallWithin = limit
     connection.writeWithin(limit)
 
+  // Whether a stream that is another protocol's has ever had its reads or its writes given a limit.
+  @volatile private var limited = false
+
   // How long the read that is about to be made may take: until the first of those who wait has waited enough, or the
   // server is to be asked whether it is there.
   private def bound(): Unit =
@@ -239,7 +248,7 @@ private[http] final class Http2(
     val body = bodyWithin
     val ping = pingEvery
     val stall = stallWithin
-    if head != null || body != null || ping != null || stall != null then
+    if head != null || body != null || ping != null || stall != null || limited then
       val shortest = math.min(
         math.min(
           if head == null then Long.MaxValue else head.toNanos,
@@ -313,6 +322,14 @@ private[http] final class Http2(
   private var limits = Http2Limits()
   private var spare = limits.idleFrames
   private var spared = System.nanoTime()
+
+  // A server's: whether a stream may be asked for as another protocol's.
+  private var tunnelling = true
+
+  /** A server's: whether its clients may ask for a stream as another protocol's (RFC 8441), which they may unless told.
+    * Said before anything is read.
+    */
+  def tunnelling(allowed: Boolean): Unit = tunnelling = allowed
 
   /** Has the peer held to `limits`, from here on: said before anything is read. */
   def limiting(limits: Http2Limits): Unit =
@@ -535,6 +552,7 @@ private[http] final class Http2(
         val length = payload.size
         if length % 6 != 0 then error("Settings that are not settings", FrameSize)
         synchronized {
+          peerSettled = true
           var at = 0
           while at < length do
             val id = ((payload(at) & 0xff) << 8) | (payload(at + 1) & 0xff)
@@ -550,6 +568,11 @@ private[http] final class Http2(
               case 5 =>
                 if value < DefaultFrame || value > 16777215 then error("A frame size that is not allowed", Protocol)
                 peerFrame = value
+              case 8 =>
+                if value != 0 && value != 1 then error("A setting that is neither on nor off", Protocol)
+                // Once given, it is not taken back.
+                if peerTunnels && value == 0 then error("Leave to ask for a protocol, taken back", Protocol)
+                peerTunnels = value == 1
               case _ => () // what is not known
             at += 6
         }
@@ -681,13 +704,17 @@ private[http] final class Http2(
 
   // Whole frames that are to be written by whoever next has the turn to write, or has it now: under the lock.
   private var owed = Bytes.empty
+  private var owedWithin = Notice // how long the peer has to take them in: the longest any of them was given
 
   /** Has `frames` written, whether or not the caller is cancelled, and without waiting for the turn to write: whoever
     * has it writes them when it is done. What is said of a stream that is let go of, which is most often because
     * whoever asked for it was cancelled.
     */
-  private def owe(frames: Bytes)(using Async^): Unit =
-    synchronized { owed = owed ++ frames }
+  private def owe(frames: Bytes, within: FiniteDuration = Notice)(using Async^): Unit =
+    synchronized {
+      owed = owed ++ frames
+      if within > owedWithin then owedWithin = within
+    }
     settle()
 
   /** Writes what is owed, if nobody has the turn to write: whoever has it does this after. The peer has a time to take
@@ -700,15 +727,16 @@ private[http] final class Http2(
         case None        => trying = false
         case Some(guard) =>
           try
-            val frames = synchronized {
-              val taken = owed
+            val (frames, within) = synchronized {
+              val taken = (owed, owedWithin)
               owed = Bytes.empty
+              owedWithin = Notice
               taken
             }
             val stall = stallWithin
             if frames.nonEmpty then
               uninterruptible:
-                if stall == null then connection.writeWithin(Notice)
+                if stall == null then connection.writeWithin(within)
                 try writeInTime(frames)
                 finally if stall == null then connection.writeWithin(null)
           catch
@@ -792,9 +820,21 @@ private[http] final class Http2(
     while left.nonEmpty do
       // A head that was held for this is not kept waiting for room that the peer has yet to make.
       if flow.ahead != null && !synchronized(sendWindow > 0 && flow.sendWindow > 0) then put(ahead(flow))
-      val stall = stallWithin
+      val own = synchronized(flow.sendWithin)
+      val stall = if own != null then own else stallWithin
       val due = if stall == null then Long.MaxValue else System.nanoTime() + stall.toNanos
       if stall != null then synchronized { flow.sendDue = due }
+      // The stream's own time is told by a timer: a read of another's may be under way that began with no limit, and
+      // would not see that it is over.
+      val timer =
+        if own == null then null
+        else
+          summon[Async].scheduler.schedule(
+            own,
+            () =>
+              synchronized { if flow.sendDue == due then flow.sendLate = true }
+              told()
+          )
       try await(dead || flow.released || flow.reset != null || (sendWindow > 0 && flow.sendWindow > 0) || flow.sendLate)
       catch
         // Stopped as it waited: it is nobody's time any more, which whoever reads on would go by.
@@ -804,6 +844,7 @@ private[http] final class Http2(
             flow.sendLate = false
           }
           throw e
+      finally if timer != null then timer.cancel()
       val size = synchronized {
         val late = flow.sendLate
         flow.sendDue = Long.MaxValue
@@ -825,7 +866,7 @@ private[http] final class Http2(
       var frames = 0
       var begun = false
       try
-        put {
+        send(flow) {
           // Looked at again with the turn, which may have been waited for: nothing follows a stream's end.
           synchronized {
             if flow.released then throw new IOException("Nothing more is written of a stream that is over")
@@ -861,8 +902,16 @@ private[http] final class Http2(
         if flow.reset != null then throw flow.reset.nn
         if failure != null then throw failure.nn
       }
-      put(ahead(flow) ++ framed(Data, EndStream, flow.id, Bytes.empty))
+      send(flow)(ahead(flow) ++ framed(Data, EndStream, flow.id, Bytes.empty))
       synchronized(flow.sent = true)
+
+  /** Writes frames of `flow`'s data. Those of a stream that has a time of its own do not wait for the turn to write,
+    * which another may have for as long as the peer takes nothing: they are owed, and go out after what is being
+    * written. Such a stream has no head held, which would have to be made with the turn.
+    */
+  private def send(flow: Flow)(made: => Bytes)(using Async^): Unit =
+    val own = synchronized(flow.sendWithin)
+    if own == null || flow.ahead != null then put(made) else owe(made, own)
 
   /** The head that was held for the first of `flow`'s data, if one was, as its frames: held no more. With the turn to
     * write.
@@ -910,12 +959,18 @@ private[http] final class Http2(
     (if flow == null then Bytes.empty else update(flow.id, ofStream), update(0, ofAll))
 
   /** What the peer sends of a stream, as it comes. */
-  private final class Body(flow: Flow) extends ReceivedBody:
+  private final class Body(flow: Flow, tunnel: Boolean = false) extends ReceivedBody:
     def trailers: Seq[Header] =
       Http2.this.synchronized(if flow.inbound.isEmpty && flow.ended then flow.trailers else Nil)
 
     def readOrNull()(using Async^): Bytes | Null =
-      waitingUntil(flow, bodyWithin)
+      // A body has the time its client gives bodies, and a protocol's stream what it was given itself, if any.
+      if !tunnel then waitingUntil(flow, bodyWithin)
+      else
+        Http2.this.synchronized {
+          val limit = flow.within
+          flow.due = math.min(if limit == null then Long.MaxValue else System.nanoTime() + limit.toNanos, flow.until)
+        }
       await(!flow.inbound.isEmpty || flow.ended || flow.released || flow.reset != null || dead || flow.late)
       val bytes = Http2.this.synchronized {
         val late = overdue(flow)
@@ -923,6 +978,7 @@ private[http] final class Http2(
         else if flow.cut then
           throw new IOException("The body is read after its request is over, and before its own end")
         else if flow.ended then null
+        else if late && tunnel then throw new TimeoutException("Nothing of the stream in the time it was given")
         else if late then throw new TimeoutException(s"Nothing of the body within $bodyWithin")
         else if flow.reset != null then throw flow.reset.nn
         else throw failure.nn
@@ -954,6 +1010,39 @@ private[http] final class Http2(
     override def endWith(last: Bytes, trailers: Seq[Header])(using Async^): Unit =
       if plain(trailers).isEmpty then putData(flow, last, last = true) else super.endWith(last, trailers)
 
+  /** A stream as a connection, for the protocol it was asked for as: what is read is what the peer sends of it, and
+    * what is written is sent as the peer has room. Its ends are the stream's, and the connection's own are not touched:
+    * to give it up is to have the peer told so when the stream is let go of. A read waits as long as it takes unless
+    * told (`readWithin`, `readUntil`), and one that had nothing in time leaves the stream as it was. What is written
+    * has the time the connection's writes have, unless it is given its own (`writeWithin`): the peer then has that to
+    * make room for it, and it is written after what others are writing, without waiting for them.
+    */
+  private final class Tunnel(flow: Flow) extends Connection:
+    private val source = new Body(flow, tunnel = true)
+    def readOrNull()(using Async^): Bytes | Null = source.readOrNull()
+    def write(bytes: Bytes)(using Async^): Unit =
+      if Http2.this.synchronized(flow.sent) then
+        throw new IOException("Nothing more is written of a stream that was ended")
+      if bytes.nonEmpty then putData(flow, bytes, last = false)
+    def endOfOutput()(using Async^): Unit =
+      if !Http2.this.synchronized(flow.sent) then putData(flow, Bytes.empty, last = true)
+    def abandon(): Unit = Http2.this.synchronized { flow.dropped = true }
+    def reset(): Unit = Http2.this.synchronized { flow.dropped = true }
+    def localAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = connection.localAddress
+    def peerAddress: gears.async.io.IpSocketAddress | gears.async.io.UnixAddress = connection.peerAddress
+    def readWithin(limit: FiniteDuration | Null): Unit =
+      limited = true
+      Http2.this.synchronized { flow.within = limit }
+    def readUntil(nanoTime: Long): Unit =
+      limited = true
+      Http2.this.synchronized { flow.until = nanoTime }
+    def writeWithin(limit: FiniteDuration | Null): Unit =
+      limited = true // whoever reads as it waits is to stop in time
+      Http2.this.synchronized { flow.sendWithin = limit }
+    override private[async] def writeLimit: FiniteDuration | Null =
+      val own = Http2.this.synchronized(flow.sendWithin)
+      if own != null then own else stallWithin
+
   private def body(flow: Flow): ReceivedBody^{this} = new Body(flow)
 
   /** Lets go of a stream: the peer is told that it is over, if either end has not sent all of it, and what the peer had
@@ -971,7 +1060,7 @@ private[http] final class Http2(
         flow.inbound.forEach(bytes => left += bytes.size)
         flow.inbound.clear()
         // Told unless both ends have sent all they will: a stream one end has not ended is cut, and is said to be.
-        (!(flow.ended && flow.sent) && flow.reset == null && failure == null, left)
+        ((flow.dropped || !(flow.ended && flow.sent)) && flow.reset == null && failure == null, left)
     }
     val reset = if tell then framed(ResetStream, 0, flow.id, Bytes.fromInt(code)) else Bytes.empty
     val room = if left > 0 then credited(null, left)._2 else Bytes.empty
@@ -983,7 +1072,9 @@ private[http] final class Http2(
     def setting(id: Int, value: Int): Unit =
       settings = settings ++ Bytes.wrap(Array((id >>> 8).toByte, id.toByte)) ++ Bytes.fromInt(value)
     if client then setting(2, 0) // nothing is to be pushed
-    else setting(3, Streams)
+    else
+      setting(3, Streams)
+      if tunnelling then setting(8, 1) // a stream may be asked for as another protocol's
     setting(4, Window)
     setting(6, maxHead)
     val preface = if client then Bytes.wrap(Preface) else Bytes.empty
@@ -1044,6 +1135,51 @@ private[http] final class Http2(
         if !begun && synchronized(failure == null) then
           start()
           begun = true
+
+  /** Whether the server lets a stream be asked for as another protocol's, which it says with its settings: they are
+    * waited for, as long as the head of a response is (`within`), and it fails with a `TimeoutException` where they
+    * have not come by then.
+    */
+  def tunnels()(using Async^): Boolean =
+    begin()
+    val limit = headWithin
+    // Looked at after each read, which is over in a part of that time where nothing comes (`bound`).
+    val until = if limit == null then 0L else System.nanoTime() + limit.toNanos
+    def late: Boolean = limit != null && System.nanoTime() - until >= 0
+    await(peerSettled || dead || late)
+    synchronized {
+      if !peerSettled && failure == null && !finished then
+        throw new TimeoutException(s"The server did not say what its settings are within $limit")
+      peerSettled && peerTunnels && failure == null
+    }
+
+  /** Asks for a stream to be `protocol`'s (RFC 8441), as `request` says, which has no body: what the server answers,
+    * and the stream as a connection, which is the protocol's if the answer is that it is (2xx). It is let go of with
+    * `done`.
+    */
+  def tunnel(request: HttpRequest[?], protocol: String)(using Async^): Http2.Tunnelled^{this} =
+    begin()
+    val headers = Seq(
+      Header(":method", "CONNECT"),
+      Header(":protocol", protocol),
+      Header(":scheme", request.scheme.toLowerCase),
+      Header(":authority", request.authority),
+      Header(":path", if request.target.isEmpty then "/" else request.target)
+    ) ++ plain(request.headers)
+    val flow = open(headers, last = false)
+    try
+      val (status, head) = answer(flow)
+      new Tunnelled(status, head, new Tunnel(flow), flow.id)
+    catch
+      case e: Throwable =>
+        try release(flow, Cancel)
+        catch case NonFatal(_) => ()
+        throw e
+
+  /** Lets go of the stream that `tunnelled` is of. */
+  def done(tunnelled: Http2.Tunnelled^)(using Async^): Unit =
+    val flow = synchronized(streams.get(tunnelled.stream))
+    if flow != null then release(flow, Cancel)
 
   // The head of what a server answered with, once it has: its status, and its headers.
   private def answer(flow: Flow)(using Async^): (Int, Seq[Header]) =
@@ -1154,18 +1290,24 @@ private[http] final class Http2(
   ): Unit =
     val head = flow.head.nn
     def pseudo(name: String): Option[String] = head.find(_.name == name).map(_.value)
+    // What the stream is asked for as, if it is asked for as another protocol's: with CONNECT, and with nothing else.
+    val protocol = pseudo(":protocol")
     val request =
       for
-        method <- pseudo(":method")
+        // Where it may not be, a request that asks is not one, as it is to a server that never heard of asking.
+        method <- pseudo(":method") if protocol.isEmpty || (method == "CONNECT" && tunnelling)
         path <- pseudo(":path") if path.nonEmpty
         scheme <- pseudo(":scheme")
       yield
-        val whole = body(flow)
+        // What a stream that is to be another protocol's carries is that protocol's, and no body of the request.
+        val whole = if protocol.isEmpty then body(flow) else Http1.Empty
         val limited = if maxBody == Long.MaxValue then whole else ReceivedBody.limited(whole, maxBody)
         // A cookie may come in pieces, which are one header to whoever reads it.
         val cookies = head.filter(_.name == "cookie").map(_.value)
+        // And the protocol asked for is told as it is over HTTP/1.1, by the header that asks for it there.
         val headers = head.filterNot(h => h.name.startsWith(":") || h.name == "cookie" || OfConnection(h.name)) ++
-          (if cookies.isEmpty then Nil else Seq(Header("cookie", cookies.mkString("; "))))
+          (if cookies.isEmpty then Nil else Seq(Header("cookie", cookies.mkString("; ")))) ++
+          protocol.map(Header("upgrade", _))
         HttpRequest(
           method,
           scheme,
@@ -1181,7 +1323,8 @@ private[http] final class Http2(
       case Some((request, body)) =>
         // The request's own scope: its body is of it, and so may its answer be, which is written before it ends.
         Scope:
-          val declared = Http1.header(head, "content-length").flatMap(_.trim.toLongOption)
+          val declared =
+            if protocol.nonEmpty then None else Http1.header(head, "content-length").flatMap(_.trim.toLongOption)
           val incoming = Incoming(request, Lent(body), info, declared)
           val response =
             if declared.exists(_ > maxBody) then
@@ -1192,24 +1335,41 @@ private[http] final class Http2(
                 case e: CancellationException => throw e
                 case e: HttpException         => HttpResponse(e.status, Nil, HttpBody.text(e.getMessage))
                 case NonFatal(e)              => HttpResponse(500)
-          val answer =
-            if Http1.writable(response.headers) then response
-            else
+          val answer = response.body match
+            case HttpBody.Upgrade(run) if protocol.nonEmpty && response.status == 101 =>
+              // Agreed to: which HTTP/2 says with 200, and the stream is the other protocol's from here, to its end.
+              val agreed = Seq(Header(":status", "200")) ++
+                plain(response.headers).filterNot(_.name == "sec-websocket-accept")
+              putHeaders(flow.id, agreed, last = false)
+              val tunnel = new Tunnel(flow)
+              try run(tunnel, summon[Async])
+              finally tunnel.endOfOutput()
+              null
+            case HttpBody.Upgrade(_) =>
+              HttpResponse(501, Nil, HttpBody.text("A change of protocol is asked for with CONNECT over HTTP/2"))
+            // An answer that all is well, to a stream asked for as another protocol's, is HTTP/2's word that the stream
+            // is now that protocol's: so one that did not agree to it is not sent as such, whatever it meant to say.
+            case _ if protocol.nonEmpty && response.status / 100 == 2 =>
+              response.body.written(Success(()))
+              HttpResponse(501, Nil, HttpBody.text(s"Not something that speaks `${protocol.get.take(40)}`"))
+            case _ if !Http1.writable(response.headers) =>
               // What cannot be written as a head, as a header with a line's end in it: the handler's failure.
               response.body.written(scala.util.Failure(new IllegalArgumentException("A header that cannot be written")))
               HttpResponse(500)
-          val code = answer.status
-          val length = answer.body.length
-          val bodiless = request.method == "HEAD" || code < 200 || code == 204 || code == 304
-          val headers = Seq(Header(":status", code.toString)) ++ plain(HttpServer.dated(code, answer.headers)) ++
-            (if code < 200 || code == 204 then Nil
-             else HttpServer.lengthOf(request.method, answer).map(n => Header("content-length", n.toString)))
-          if bodiless || length.contains(0L) then
-            putHeaders(flow.id, headers, last = true)
-            answer.body.written(Success(()))
-          else
-            putHeaders(flow.id, headers, last = false, held = if answer.body.atHand != null then flow else null)
-            answer.body.writeTo(new Sink(flow))
+            case _ => response
+          if answer != null then
+            val code = answer.status
+            val length = answer.body.length
+            val bodiless = request.method == "HEAD" || code < 200 || code == 204 || code == 304
+            val headers = Seq(Header(":status", code.toString)) ++ plain(HttpServer.dated(code, answer.headers)) ++
+              (if code < 200 || code == 204 then Nil
+               else HttpServer.lengthOf(request.method, answer).map(n => Header("content-length", n.toString)))
+            if bodiless || length.contains(0L) then
+              putHeaders(flow.id, headers, last = true)
+              answer.body.written(Success(()))
+            else
+              putHeaders(flow.id, headers, last = false, held = if answer.body.atHand != null then flow else null)
+              answer.body.writeTo(new Sink(flow))
 
 private[http] object Http2:
 
@@ -1224,6 +1384,11 @@ private[http] object Http2:
   final class Answer(val status: Int, val headers: Seq[Header], lent: ReceivedBody^, val stream: Int):
     /** Its body, which is the answer's as the answer is the connection's. */
     def body: ReceivedBody^{this} = lent
+
+  /** What a server answered a request for a stream to be another protocol's with, and the stream. */
+  final class Tunnelled(val status: Int, val headers: Seq[Header], lent: Connection^, val stream: Int):
+    /** The stream, as a connection: the answer's, as the answer is the connection's. */
+    def connection: Connection^{this} = lent
 
   /** What a client sends first, before any frame. */
   val Preface: Array[Byte] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".getBytes(ISO_8859_1)
@@ -1310,7 +1475,7 @@ private[http] object Http2:
   private[http] inline val Response = 1
   private[http] inline val Trailers = 2
 
-  private val RequestPseudo = Set(":method", ":scheme", ":authority", ":path")
+  private val RequestPseudo = Set(":method", ":scheme", ":authority", ":path", ":protocol")
   private val Forbidden = Set("connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade")
 
   /** Whether a value can be a header's: no line's end and no zero in it, which would begin another header or end the

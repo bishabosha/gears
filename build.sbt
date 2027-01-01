@@ -357,8 +357,8 @@ lazy val tls =
     // Tested in memory, and over real sockets: a backend of the platform's, and the testkit's buffers.
     .dependsOn(root, ioPoller % Test, ioTestkit % Test)
 
-// HTTP over the streams' connections, plain or secured (`http`): messages, HTTP/1.1 and HTTP/2, a server and a client,
-// with nothing of another library's.
+// HTTP over the streams' connections, plain or secured (`http`): messages, HTTP/1.1 and HTTP/2, web sockets, a server
+// and a client, with nothing of another library's.
 lazy val http =
   crossProject(JSPlatform, JVMPlatform, NativePlatform)
     .crossType(CrossType.Full)
@@ -375,9 +375,9 @@ lazy val http =
     .nativeSettings(tlsNativeLinking)
     .dependsOn(tls % "compile->compile;test->test", ioPoller % Test, ioTestkit % Test)
 
-// A server of HTTP that runs until the process is told to end, and a client: `httpDemoJVM/run server [port]` and
-// `httpDemoJVM/run get <url>...`, the same of `httpDemoNative`, and for Node.js `httpDemoJS/fastLinkJS` and
-// `node <linked>/main.js <command>`.
+// A server of HTTP that runs until the process is told to end, and clients: `httpDemoJVM/run server [port]`,
+// `httpDemoJVM/run get <url>...` and `httpDemoJVM/run talk <url> [message]...`, of a web socket. The same of
+// `httpDemoNative`, and for Node.js `httpDemoJS/fastLinkJS` and `node <linked>/main.js <command>`.
 lazy val httpDemo =
   crossProject(JSPlatform, JVMPlatform, NativePlatform)
     .crossType(CrossType.Full)
