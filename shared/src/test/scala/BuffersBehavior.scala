@@ -2,6 +2,7 @@ package gears.async.streams
 
 import gears.async.Async
 import gears.async.AsyncOperations.sleep
+import gears.async.CancelSource
 import gears.async.Future
 import gears.async.default.given
 
@@ -122,17 +123,94 @@ class BuffersBehavior extends munit.FunSuite {
     })
   }
 
-  test("a set held for longer than the pool is there is given back as the pool ends, and is no one's to use then") {
-    Async.fromSync(Scope { (outer, _) ?=>
-      var freed = false
-      val held = Scope {
-        Scope.defer { freed = true }
-        val pool = Buffers.open(16, sets = 1, perSet = 1)(ByteBuffer.allocate)
-        Owned.borrowing(pool.scope)(using outer)(pool.hold())
+  /** Whether `body` is refused, as what it opens would outlive what it is opened with. */
+  private def refused(body: => Any): Boolean = scala.util.Try(body) match
+    case scala.util.Failure(e: IllegalStateException) => true
+    case other                                        => false
+
+  private def pool()(using Scope, Async): Buffers = Buffers.open(16, sets = 1, perSet = 1)(ByteBuffer.allocate)
+
+  test("a set is not held by a scope that may outlive the pool, wherever it is asked for, and the pool is as it was") {
+    Async.fromSync(Scope { (outer, going) ?=>
+      val left = Scope {
+        val own = pool()
+        val longer = refused(own.hold()(using outer))
+        // A future of the longer scope's, with a scope of its own.
+        val future = Future(refused(Scope(own.hold())))(using going, going).await
+        // Opened together in the longer scope, where the pool is not.
+        val together = refused(Scope.extend(own.hold())(using outer))
+        assertEquals((longer, future, together), (true, true, true))
+        assertEquals(Scope(own.hold()(0).capacity), 16)
+        own
       }
-      assert(freed)
-      val used = scala.util.Try(held(0))
-      assert(used.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"used: $used")
+      val late = refused(Scope(left.hold()))
+      assert(late, "held after the pool had ended")
+    })
+  }
+
+  test("a set is held by any scope within the pool's, however it is come by") {
+    Async.fromSync(Scope {
+      val own = pool()
+      def holds()(using Async): Int = Scope(own.hold()(0).capacity)
+      assertEquals(holds(), 16)
+      assertEquals(Future(Future(holds()).await).await, 16)
+      assertEquals(Async.group(Future(holds()).await), 16)
+      assertEquals(gears.async.uninterruptible(holds()), 16)
+      assertEquals(gears.async.uninterruptible(Async.group(Future(holds()).await)), 16)
+      assertEquals(CancelSource().signal.interrupts(holds()), Some(16))
+      assertEquals(Scope(Scope.extend(Scope.extend(own.hold()))(0).capacity), 16)
+      assertEquals(Stream(1, 2).parEvalMap(2)(_ => holds()).runToList, List(16, 16))
+    })
+  }
+
+  test("a pool opened with others in one scope's stead is that scope's, and not before") {
+    Async.fromSync(Scope { (outer, _) ?=>
+      var early = false
+      val own = Scope.extend {
+        Scope.extend {
+          val own = pool()
+          early = refused(own.hold()(using outer))
+          assertEquals(Scope(own.hold()(0).capacity), 16)
+          own
+        }
+      }
+      assert(early, "held for longer by the scope that the pool was not yet of")
+      assertEquals(own.hold()(0).capacity, 16)
+    })
+  }
+
+  test("what is done as a scope ends may hold a set of a pool that is there still") {
+    var held = 0
+    Async.fromSync(Scope {
+      val own = pool()
+      Scope.defer { held = held + Scope(own.hold()(0).capacity) }
+      Scope { Scope.defer { held = held + Scope(own.hold()(0).capacity) } }
+    })
+    assertEquals(held, 32)
+  }
+
+  test("a pool that ends waits for a set that is held by a future nothing else waits for") {
+    Async.fromSync(Scope {
+      val order = java.util.concurrent.ConcurrentLinkedQueue[String]()
+      val holding = Future.Promise[Unit]()
+      val left = Scope {
+        Scope.defer { order.add("freed"): Unit }
+        val own = pool()
+        val left = Future {
+          Scope {
+            val set = own.hold()
+            holding.complete(Success(()))
+            sleep(50)
+            set(0).put(1.toByte)
+            order.add("used"): Unit
+          }
+        }
+        left.unlink()
+        holding.asFuture.await
+        left
+      }
+      assertEquals(order.toArray.toList, List[AnyRef]("used", "freed"))
+      left.await
     })
   }
 
@@ -155,8 +233,6 @@ class BuffersBehavior extends munit.FunSuite {
       assertEquals(order.toArray.toList, List[AnyRef]("used", "freed"))
       val late = scala.util.Try(pool.lend(_(0).capacity))
       assert(late.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"lent: $late")
-      val held = scala.util.Try(Scope(pool.hold()(0).capacity))
-      assert(held.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"held: $held")
     })
   }
 }

@@ -2,6 +2,7 @@ package gears.async.streams
 
 import gears.async.Async
 import gears.async.CompletionGroup
+import gears.async.GearsCancellationException
 import gears.async.uninterruptible
 
 import scala.util.control.NonFatal
@@ -21,7 +22,7 @@ import caps.unsafe.{unsafeAssumePure, untrackedCaptures}
   * }}}
   * Under capture checking a resource is typed `A^{s}` for its scope `s`, and cannot escape it.
   */
-sealed abstract class Scope private[Scope] (group: CompletionGroup) extends caps.SharedCapability:
+sealed abstract class Scope private[Scope] (private[Scope] val group: CompletionGroup) extends caps.SharedCapability:
   self: Scope^ =>
 
   /** What the releases of this scope may use, besides what was opened in it: what whoever began the scope may use, and
@@ -73,13 +74,30 @@ sealed abstract class Scope private[Scope] (group: CompletionGroup) extends caps
   /** A scope within this one, whose releases may use `X`: what this one's may, and this one, or less. */
   private[Scope] def nested[X^ <: {C, this}](): Scope.Of[X]^{this} =
     // Unchecked: made of nothing, and released by this scope.
-    unsafeAssumePure(new Scope.Of[X](CompletionGroup()))
+    val own = CompletionGroup()
+    own.within = group
+    unsafeAssumePure(new Scope.Of[X](own))
 
   /** One whose releases may use all of that. */
   private[Scope] def inner(): Inner^{this} = nested[{C, this}]()
 
+  /** Refuses to open, in `s`, what uses something opened in this, where `s` may end after this does. */
+  private[async] def mustOutlast(s: Scope^): Unit =
+    if !s.group.endsBy(group) then
+      throw IllegalStateException("Opened in a scope that outlives what it is opened with, such as its client")
+
   /** What futures of this scope are spawned with: it has them over before it releases anything. */
   private[streams] def spawn(using a: Async^): Async.Spawn^{this, a} = Async.spawningIn(group)
+
+  /** Does `body` in this, for one who is to wait for it, and may be cancelled. */
+  private[Scope] def during[A](body: Async^ ?=> A)(using a: Async^): A =
+    group.link()
+    val it =
+      try body(using a.withGroup(group))
+      finally group.unlink()
+    // Cancelled as `body` ended: what it opened is no use to anyone, and is released.
+    if group.isCancelled then throw GearsCancellationException()
+    it
 
   /** Releases all of it, the last acquired first. */
   private[Scope] def close()(using Async^): Unit = group.end()
@@ -137,16 +155,22 @@ object Scope:
     *   Scope.open[{source}](new Decoded(source, reader)) // released before `reader`
     * }}}
     */
-  def extend[X^](using Async^)[A](body: (inner: Of[{}]^) ?=> A^{inner, X})(using outer: Scope^): A^{outer, X} =
+  def extend[X^](using a: Async^)[A](body: (inner: Of[{}]^, own: Async^) ?=> A^{inner, X})(using
+      outer: Scope^
+  ): A^{outer, X} =
     val own = outer.nested[{}]()
-    outer.opened[A, X](own.releasedIfFailing(body(using own)))(_ => own.close())
+    val it = outer.opened[A, X](own.releasedIfFailing(own.during(body(using own))))(_ => own.close())
+    own.group.handedOver = true
+    it
 
   /** As `extend`, where `body` names what `outer`'s releases may use, for what it opens to be told. */
   private[async] def extending[X^](using outer: Scope^, a: Async^)[A, B^](
-      body: (inner: outer.Inner^) ?->{B} A^{inner, X}
+      body: (inner: outer.Inner^, own: Async^) ?->{B} A^{inner, X}
   ): A^{outer, X} =
     val own = outer.inner()
-    outer.opened[A, X](own.releasedIfFailing(body(using own)))(_ => own.close())
+    val it = outer.opened[A, X](own.releasedIfFailing(own.during(body(using own))))(_ => own.close())
+    own.group.handedOver = true
+    it
 
   /** Acquires a resource with `make` and registers `close` as its release. The only way to register a release: the
     * result is typed `A^{s}`, so the scope cannot be dropped from the type of whatever is built on it. What `close` may

@@ -18,9 +18,9 @@ private object pages:
     extern
   def mprotect(address: Ptr[Byte], size: CSize, access: CInt): CInt = extern
 
-/** A connection secured in a scope that ends after its client's: ending it uses no memory that ended with the client.
-  * The backend's buffers here are pages that can't be touched once their scope has ended, so that using one then
-  * crashes the program each time, where freed memory may go on looking as it did.
+/** A connection uses none of its client's memory once that has ended with it. The backend's buffers here are pages that
+  * can't be touched once their scope has ended, so that using one then crashes the program each time, where freed
+  * memory may go on looking as it did.
   */
 class ClientScopeSuite extends OverBackend with TlsTestSupport:
 
@@ -40,18 +40,17 @@ class ClientScopeSuite extends OverBackend with TlsTestSupport:
         made.add((memory, capacity))
         PointerBuffer.wrap(memory, capacity)
 
-  test("a connection in a scope that ends after its client's is ended with TLS's notice") {
+  test("a connection that ends with its client, in one scope, is ended with TLS's notice, and fails from then on") {
     Io.run(using backend):
       val (near, far) = pair()
       Scope:
         val server = Tls.server(TlsFixtures.localhost)
         val serving = Future(Scope(server.secure(far).readOrNull()))
-        Scope: (outer, _) ?=>
-          val connection = Scope:
-            val client = Tls.client(TlsFixtures.trusting)(using summon, guarded)
-            client.secure(near, "localhost")(using outer)
-          val version = scala.util.Try(connection.version)
-          assert(version.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"asked its version: $version")
+        val connection = Scope:
+          val client = Scope.extend(Tls.client(TlsFixtures.trusting)(using summon, guarded))
+          client.secure(near, "localhost")
+        val version = scala.util.Try(connection.version)
+        assert(version.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"asked its version: $version")
         val heard = serving.awaitResult
         assertEquals(heard, scala.util.Success(null))
   }

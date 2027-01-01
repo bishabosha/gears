@@ -4,6 +4,8 @@ import gears.async.Async
 import gears.async.Future
 import gears.async.uninterruptible
 
+import gears.async.io.ClosedChannelException
+
 import java.util.HashMap
 import java.util.concurrent.CancellationException
 import scala.annotation.tailrec
@@ -39,7 +41,7 @@ sealed abstract class Pool[K, R] private (idle: FiniteDuration, kept: Int, capac
   import Pool.*
 
   /** Opens a resource for `key`, in a scope of its own, to be ended by the pool or with it. */
-  protected def open(key: K)(using Async^): Owned[R]
+  private[Pool] def open(key: K)(using Async^): Owned[R]
 
   /** A resource, open until it is ended. Guarded by the pool's lock. */
   private final class Entry(val resource: Owned[R]):
@@ -224,8 +226,55 @@ object Pool:
   ): Pool[K, R]^{s, C} =
     require(kept >= 0, "negative pool size")
     val opening = open
-    Scope.extend[{C}]: own ?=>
+    Scope.extend[{C}]: (own, _) ?=>
       new Pool[K, R](idle, kept, capacity) {
         // Unchecked: a resource stays in the scope it is opened in, and what it is made of outlasts the pool.
-        protected def open(key: K)(using Async^): Owned[R] = Owned.open[{C}, R](own)(unsafeAssumePure(opening(key)))
+        private[Pool] def open(key: K)(using Async^): Owned[R] = openIn[{C}, R](own)(unsafeAssumePure(opening(key)))
       }
+
+  /** What is open until it is ended, or its owner is: a scope, a future of which opened it, in a scope of its own, and
+    * holds that open.
+    */
+  private[Pool] final class Owned[+A](val value: A, life: Future[Unit]):
+
+    /** Has it closed, and waits until it is. */
+    def end()(using Async^): Unit =
+      life.cancel()
+      uninterruptible(life.awaitResult) match
+        case Failure(e) if !e.isInstanceOf[CancellationException] => throw e
+        case _                                                    => ()
+
+    /** Has it closed, without waiting. */
+    def cancel(): Unit = life.cancel()
+
+  /** Opens something in a future of `owner`'s, and so has it closed before anything opened in `owner` is released, if
+    * it is not ended earlier. Fails with an `IOException` if `owner` has ended.
+    */
+  private def openIn[X^, A](owner: Scope^)(using
+      a: Async^
+  )[B^](
+      body: (s: Scope.Of[X]^, own: Async^) ?->{B} A
+  ): Owned[A] =
+    // Unchecked: only spawned with, which waits for nothing of the caller's.
+    val spawn = unsafeAssumePure(owner.spawn)
+    def over = spawn.group.isCancelled
+    if over then throw new ClosedChannelException
+    val opened = Future.Promise[A]()
+    val life = Future {
+      try
+        Scope.run[X]:
+          opened.complete(Success(body))
+          try Future.Promise[Unit]().await
+          catch case _: CancellationException => () // so that what closing it fails with is the future's failure
+      catch
+        case e: Throwable =>
+          opened.complete(Failure(e)) // which does nothing if it was opened
+          throw e
+    }(using spawn, spawn)
+    try Owned(opened.await, life)
+    catch
+      case e: Throwable =>
+        life.cancel()
+        uninterruptible(life.awaitResult): Unit
+        val late = e.isInstanceOf[CancellationException] && over && !a.group.isCancelled
+        throw if late then new ClosedChannelException else e

@@ -2,6 +2,7 @@ package gears.async.streams
 
 import gears.async.Async
 import gears.async.AsyncOperations.sleep
+import gears.async.CancelSource
 import gears.async.Future
 import gears.async.default.given
 import gears.async.streams.Scope
@@ -189,6 +190,20 @@ class StreamScopeBehavior extends munit.FunSuite {
         assertEquals(made, "bc")
         assertEquals(log.entries.drop(2), Vector("open b", "open c"))
       assertEquals(log.entries.drop(4), Vector("close c", "close b"))
+  }
+
+  test("what is made of several things as its maker is cancelled is closed at once, and not handed over") {
+    Async.fromSync:
+      val log = Log()
+      Scope:
+        val source = CancelSource()
+        val made = source.signal.interrupts:
+          Scope.extend:
+            val a = log.open("a")
+            source.cancel() // and then it has no wait left that would tell it
+            a
+        assertEquals(made, None)
+        assertEquals(log.entries, Vector("open a", "close a"))
   }
 
   test(

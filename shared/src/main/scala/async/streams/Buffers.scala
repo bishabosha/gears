@@ -23,7 +23,7 @@ import caps.unsafe.untrackedCaptures
   * is left and wait for ever for the rest.
   */
 private[async] sealed abstract class Buffers private (val bufferSize: Int, val sets: Int, perSet: Int)(
-    private[async] val scope: Scope^
+    scope: Scope^
 ):
   self: Buffers^ =>
 
@@ -51,10 +51,13 @@ private[async] sealed abstract class Buffers private (val bufferSize: Int, val s
     val all = IndexedSeq.fill(sets)(permits.acquire())
     all.foreach(_.release())
 
-  /** A set, its buffers cleared, until the scope ends, which the pool's end waits for: so the scope is one within the
-    * pool's, or that of something borrowing of `scope`. Waits while all are out.
+  /** Refuses to open, in `s`, what is to hold a set, where `s` may end after the pool does. */
+  def mustOutlast(s: Scope^): Unit = scope.mustOutlast(s)
+
+  /** A set, its buffers cleared, until the scope ends, which is to be no later than the pool's. Waits while all are out.
     */
   def hold()(using s: Scope^, a: Async^): Buffers.Set^{s, this} =
+    mustOutlast(s)
     val free = this.free
     Scope.bracket(permits.acquire())(_.release()): Unit
     Scope.bracket[{this}](take())(set => free.synchronized(free.push(set.end())))
@@ -76,8 +79,8 @@ private[async] object Buffers:
   def open(bufferSize: Int, sets: Int, perSet: Int)(using
       s: Scope^,
       a: Async^
-  )(allocate: Int ->{s} ByteBuffer): Buffers^{s} = Scope.extend[{s}]: own ?=>
-    Scope.bracket[{s}](new Buffers(bufferSize, sets, perSet)(own) { def make() = allocate(this.bufferSize) })(_.end())
+  )(allocate: Int ->{s} ByteBuffer): Buffers^{s} =
+    Scope.bracket(new Buffers(bufferSize, sets, perSet)(s) { def make() = allocate(this.bufferSize) })(_.end())
 
   /** The buffers of a set, for one who has it: each is theirs for as long as the set is. Once it is given back they are
     * another's, and it fails whoever asks it for one with an `IOException`.

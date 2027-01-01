@@ -6,7 +6,6 @@ import gears.async.io.Io
 import gears.async.io.IpStreams
 import gears.async.io.Resolving
 import gears.async.streams.Buffers
-import gears.async.streams.Owned
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -166,20 +165,20 @@ object Tls:
   def client(context: TlsContext = TlsContext.system, connections: Int = 32)(using
       io: Io[Interface],
       support: StreamApp.IoSupport
-  )(using s: Scope^, a: Async^): TlsClient^{s} = Scope.extend: own ?=>
+  )(using s: Scope^, a: Async^): TlsClient^{s} = Scope.extend: (own, _) ?=>
     val made = Scope.open(Platform.clientContext(context))
     val opened = buffers(connections)
     new TlsClient:
       private val context: Context^{made} = made
       private val pool: (Buffers | Null)^{opened} = opened
-      private val scope: Scope^{own} = own // its connections are closed before what is opened in it
+      private val scope: Scope^{own} = own
       private[tls] def securing[X^ >: {this}](connection: Connection^, serverName: String)(using
           s: Scope.Of[X]^{connection, caps.any},
           a: Async^
       ): SecureConnection^{s, connection, this} =
         require(serverName.nonEmpty, "A server has a name, or an address")
-        Owned.borrowing[{connection, this}, {X, s}](this.scope):
-          this.context.secure[{X, s}](connection, serverName, this.pool)
+        this.scope.mustOutlast(s)
+        this.context.secure[X](connection, serverName, this.pool)
 
   /** A server set up with `context`, which says who it is. Its buffers are as a client's: `connections` of them can be
     * secured at once.
@@ -191,19 +190,19 @@ object Tls:
   def server(context: TlsContext, connections: Int = 32)(using
       io: Io[Interface],
       support: StreamApp.IoSupport
-  )(using s: Scope^, a: Async^): TlsServer^{s} = Scope.extend: own ?=>
+  )(using s: Scope^, a: Async^): TlsServer^{s} = Scope.extend: (own, _) ?=>
     val made = Scope.open(Platform.serverContext(context))
     val opened = buffers(connections)
     new TlsServer:
       private val context: Context^{made} = made
       private val pool: (Buffers | Null)^{opened} = opened
-      private val scope: Scope^{own} = own // its connections are closed before what is opened in it
+      private val scope: Scope^{own} = own
       private[tls] def securing[X^ >: {this}](connection: Connection^)(using
           s: Scope.Of[X]^{connection, caps.any},
           a: Async^
       ): SecureConnection^{s, connection, this} =
-        Owned.borrowing[{connection, this}, {X, s}](this.scope):
-          this.context.secure[{X, s}](connection, null, this.pool)
+        this.scope.mustOutlast(s)
+        this.context.secure[X](connection, null, this.pool)
 
   /** The buffers of `connections` connections, as many each and as large as the platform's library wants: none where it
     * keeps its own. They are opened after the context, and so closed before it is released: a connection that goes on

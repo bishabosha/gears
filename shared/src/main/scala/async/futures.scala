@@ -129,7 +129,8 @@ object Future:
       * `.await` operations within the future is cancelled *only if they link into this group*. The future body run with
       * this inner group by default, but it can always opt-out (e.g. with [[uninterruptible]]).
       */
-    private var innerGroup: CompletionGroup = CompletionGroup()
+    private val innerGroup: CompletionGroup = CompletionGroup()
+    innerGroup.within = ac.group // as it is waited for by that one
 
     private def checkCancellation(): Unit =
       if cancelRequest.get() then throw new GearsCancellationException()
@@ -611,12 +612,16 @@ end Task
   * In other words, `body` is never notified of the cancellation of the `ac` context; but `uninterruptible` would still
   * throw a [[CancellationException]] ''after `body` finishes running'' if `ac` was cancelled.
   */
-def uninterruptible[T](body: Async ?=> T)(using ac: Async): T =
+def uninterruptible[T](body: Async ?=> T)(using ac: Async): T = uninterruptibleIn(ac.group)(body)
+
+/** As `uninterruptible`, of what is done within `enclosing`. */
+private[async] def uninterruptibleIn[T](enclosing: CompletionGroup)(body: Async ?=> T)(using ac: Async): T =
   val tracker = Cancellable.Tracking().link()
 
   val r =
     try
       val group = CompletionGroup()
+      group.within = enclosing
       Async.withNewCompletionGroup(group)(body)(using ac.uninterrupted)
     finally tracker.unlink()
 

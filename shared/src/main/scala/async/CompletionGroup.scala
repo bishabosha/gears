@@ -18,6 +18,20 @@ class CompletionGroup extends Cancellable.Tracking:
   private var cancelWait: Promise[Unit] | Null = null // of whoever waits until there are no members
   @volatile private var canceled: Boolean = false // written with the monitor held, and read by any thread
 
+  /** The group this one ends before, as what is done in this is done within that; or `null`, where it is none's. */
+  @volatile private[async] var within: CompletionGroup | Null = null
+
+  /** Whether this ends with the one it is within, and not before: for a scope that gave what it has to another. */
+  @volatile private[async] var handedOver = false
+
+  /** Whether this has ended by the time `other` has: it is that, or within it. */
+  private[async] def endsBy(other: CompletionGroup): Boolean =
+    var last = other
+    while last.handedOver do last = last.within.nn
+    var group: CompletionGroup | Null = this
+    while group != null && (group ne last) do group = group.nn.within
+    group != null
+
   private def isEmpty: Boolean = members == null || members.nn.isEmpty
 
   /** Cancel all members: what was deferred is done as the group ends. */
@@ -58,7 +72,7 @@ class CompletionGroup extends Cancellable.Tracking:
           deferred = deferred.tail
           (last, true)
       if last != null then
-        try uninterruptible(last())
+        try uninterruptibleIn(this)(last()) // while what was deferred earlier is there still
         catch
           case e: Throwable => if failure == null then failure = e else if e ne failure then failure.addSuppressed(e)
       more
