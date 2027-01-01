@@ -42,12 +42,14 @@ import gears.async.tls.Tls
 import gears.async.tls.TlsContext
 
 import java.io.ByteArrayInputStream
+import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets.ISO_8859_1
 import java.util.concurrent.CancellationException
 import scala.util.Failure
+import scala.util.Success
 import scala.util.Try
 
 import sttp.capabilities.StreamMaxLengthExceededException
@@ -195,11 +197,11 @@ final case class GearsServer private (
   * A web socket is an endpoint whose output is `webSocketBody` of `GearsStreams`: a function of the stream of what is
   * received to the stream of what is sent, over HTTP/1.1 or as a stream of a connection that speaks HTTP/2. The socket
   * is read whether or not the function reads what it is given, so pings are answered and its closing is seen, and it is
-  * pinged as the endpoint says (`autoPing`). When the other end closes it, the function's stream is stopped; a message
-  * that the endpoint cannot read closes it (1007). Messages come whole, whether or not the endpoint asks for their
-  * pieces to be joined. Pings are answered and pongs passed over, unless the endpoint asks to be given them
-  * (`autoPongOnPing(false)`, `ignorePong(false)`). When the server is asked to stop, a socket is closed as one that is
-  * going away (1001) and served until the other end has closed it too.
+  * pinged as the endpoint says (`autoPing`). When the other end closes it, the function answers what it was sent before
+  * that, and its stream is then stopped; a message that the endpoint cannot read closes it (1007). Messages come whole,
+  * whether or not the endpoint asks for their pieces to be joined. Pings are answered and pongs passed over, unless the
+  * endpoint asks to be given them (`autoPongOnPing(false)`, `ignorePong(false)`). When the server is asked to stop, a
+  * socket is closed as one that is going away (1001) and served until the other end has closed it too.
   *
   * What tapir has no word for is asked of the request, by inputs of this server's own: `connection`, `requestTrailers`
   * and `responseTrailers`. Tapir's own `connectionInfo` says whether the connection is secured and no more, its
@@ -401,6 +403,10 @@ object GearsServer:
     * pipe where the endpoint answers them itself, and pongs where it does not pass them over. When `shutdown` is asked
     * for the socket is closed as one that is going away (1001), nothing more is sent, and it is served until the other
     * end has closed it too.
+    *
+    * When the other end closes the socket, the pipe first answers what came before that: the closing is answered once
+    * the pipe has read all there was, which one that takes a message at a time does when it has sent its answer to the
+    * last, or has ended. One that does neither is given as long as a write is (`writeTimeout`), and is then stopped.
     */
   private def piped[REQ, RESP](
       pipe: Stream[REQ] => Stream[RESP],
@@ -410,6 +416,8 @@ object GearsServer:
   )(using Async, AsyncOperations): Unit =
     // Of no buffer, so that the last message has been taken by the pipe when the reading is done.
     val received = SyncChannel[REQ]()
+    // Done when the pipe asks for more than there was.
+    val readAll = Future.Promise[Unit]()
     def read(frame: WebSocketFrame): REQ =
       o.requests.decode(frame) match
         case DecodeResult.Value(value)     => value
@@ -420,23 +428,22 @@ object GearsServer:
     Async.group:
       val reading = Future:
         var open = true
+        var took = false // whether the pipe has taken anything, and so may have something to answer
+        def give(message: REQ): Unit =
+          received.send(message)
+          took = true
         while open do
-          opened.receiveAny(answerPings = o.autoPongOnPing) match
-            case null =>
-              open = false
-              // An endpoint that reads the closing too is given it, as the last of what is received.
-              if o.decodeCloseRequests then
-                val (code, reason) = opened.closedWith.getOrElse((1005, ""))
-                received.send(read(WebSocketFrame.Close(code, reason)))
-            case WebSocketMessage.Text(text)    => received.send(read(WebSocketFrame.Text(text, true, None)))
-            case WebSocketMessage.Binary(bytes) => received.send(read(WebSocketFrame.Binary(bytes, true, None)))
+          opened.receiveAny(answerPings = o.autoPongOnPing, answerClose = false) match
+            case null                           => open = false
+            case WebSocketMessage.Text(text)    => give(read(WebSocketFrame.Text(text, true, None)))
+            case WebSocketMessage.Binary(bytes) => give(read(WebSocketFrame.Binary(bytes, true, None)))
             case WebSocketControl.Ping(payload) =>
-              if !o.autoPongOnPing then received.send(read(WebSocketFrame.Ping(payload)))
+              if !o.autoPongOnPing then give(read(WebSocketFrame.Ping(payload)))
             case WebSocketControl.Pong(payload) =>
-              if !o.ignorePong then received.send(read(WebSocketFrame.Pong(payload)))
-        received.close()
+              if !o.ignorePong then give(read(WebSocketFrame.Pong(payload)))
+        took
       val sending = Future:
-        pipe(Stream.fromChannel(received)).sink { sent =>
+        pipe(Stream.fromChannel(received) ++ Stream.evalSink(readAll.complete(Success(())))).sink { sent =>
           // What is to be sent after the socket was closed for a server that is stopping is dropped.
           if !shutdown.isCancelled then
             try
@@ -453,15 +460,40 @@ object GearsServer:
           while true do
             AsyncOperations.sleep(every.toMillis)
             opened.ping(ping.payload)
-      Future:
+      val stopping = Future:
         shutdown.join()
         opened.close(1001, "Endpoint unavailable")
       // Whichever is done first: the pipe, having sent all it had to, or the reading, the other end having closed the
       // socket. The rest is stopped as the group is left. A socket closed for a server that is stopping is read until
       // the other end has closed it.
       Async.either(reading, sending).awaitResult match
-        case Left(read)  => read.get
+        case Left(done) =>
+          val answering = done.get
+          // Nothing was asked that is still to be answered.
+          if !answering then opened.closeBack()
+          // An endpoint that reads the closing too is given it, as the last of what is received.
+          val closing =
+            if o.decodeCloseRequests then
+              val (code, reason) = opened.closedWith.getOrElse((1005, ""))
+              Some(read(WebSocketFrame.Close(code, reason)))
+            else None
+          val ending = Future:
+            closing.foreach(received.send)
+            received.close()
+          def ended(sent: Try[Unit]): Unit = sent match
+            case Failure(_: IOException) => () // the other end went without waiting for what it asked
+            case sent                    => sent.get
+          if answering then
+            val late = Future(AsyncOperations.sleep(opened.closingTime))
+            Async.select(
+              sending.handle(ended),
+              readAll.asFuture.handle(_ => ()),
+              stopping.handle(_ => ()),
+              late.handle(_ => ())
+            )
+          else Async.select(sending.handle(ended), ending.handle(_.get))
         case Right(sent) => if shutdown.isCancelled then reading.awaitResult.get else sent.get
+      opened.closeBack()
 
   /** Where `request` was sent, as its scheme, its authority and its target say. */
   private def uri(request: HttpRequest[ByteSource]): Uri =

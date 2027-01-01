@@ -118,7 +118,7 @@ class GearsServerSuite extends IoSuite:
           case Some(n) =>
             sum += n
             Some(s"so far $sum")
-          case None => Some(s"closed at $sum") // the closing, as it was received: there is nobody to read this
+          case None => Some(s"closed at $sum") // the closing, as it was received
         }
       }
 
@@ -392,12 +392,13 @@ class GearsServerSuite extends IoSuite:
           socket.sendText("0")
           assertEquals(socket.receive(), null)
           assert(socket.closedWith.isDefined, "the endpoint closed it")
-        // The client closes: the endpoint is given that as the last it receives, and ends.
+        // The client closes: the endpoint is given that as the last it receives, and what it says to that is sent.
         Scope:
           val socket = WebSocket.connect(client, at)
           socket.sendText("7")
           assertEquals(socket.receive(), Text("so far 7"))
           socket.close(1000, "enough")
+          assertEquals(socket.receive(), Text("closed at 7"))
           assertEquals(socket.receive(), null)
         // What is not a number is not a message of this endpoint's: the socket is closed for it.
         Scope:
@@ -485,6 +486,42 @@ class GearsServerSuite extends IoSuite:
         assertEquals(answers.await, List(Text("cba"), null))
         assertEquals(socket.closedWith, Some((1000, "enough")))
       }
+  }
+
+  test("a web socket that is closed waits for no more than the answers to what it was sent") {
+    Io.run(using backend):
+      def closed(socket: WebSocket)(using Async): Long =
+        val start = System.nanoTime()
+        socket.close()
+        while socket.receive() != null do ()
+        (System.nanoTime() - start) / 1_000_000
+      // An endpoint that has read all it was sent, and goes on sending: it is stopped at once.
+      val ticking: Stream[String] => Stream[String] =
+        asked => Stream.merge(Stream.ticks(5.millis).map(_ => "tick"), asked.filter(_ => false))
+      val stopped = socketOf(ticking) { socket =>
+        socket.sendText("abc")
+        assertEquals(socket.receive(), Text("tick"))
+        closed(socket)
+      }
+      assert(stopped < 10_000, s"closed after $stopped ms")
+      // One that asks to be given the closing and reads nothing, so that it is never given it.
+      val deaf = Scope:
+        val piped = endpoint.get
+          .in("piped")
+          .out(webSocketBodyRaw(GearsStreams))
+          .gearsLogicSuccess(_ => _ => Stream.ticks(5.millis).map(_ => sttp.ws.WebSocketFrame.text("tick")))
+        val binding = GearsServer().port(0).addEndpoint(piped).start()
+        closed(WebSocket.connect(HttpClient(), s"ws://localhost:${binding.port}/piped"))
+      assert(deaf < 10_000, s"closed after $deaf ms")
+      // One that never answers: for as long as a write may take.
+      val stuck: Stream[String] => Stream[String] = _.map { _ =>
+        Future.Promise[String]().asFuture.await
+      }
+      val waited = socketOf(stuck, HttpServer.Settings(writeTimeout = 200.millis)) { socket =>
+        socket.sendText("abc")
+        closed(socket)
+      }
+      assert(waited < 10_000, s"closed after $waited ms")
   }
 
   test("a body of several parts is read into its parts, and made of them") {
