@@ -46,8 +46,8 @@ import sttp.tapir.generic.auto.*
 import sttp.tapir.server.ServerEndpoint
 import sttp.ws.WebSocketFrame
 
-/** Tapir's endpoints served by `GearsServer`, and asked by this module's own client: what the suite of sttp's client
-  * does not ask, which is whatever tapir and sttp do not both have a word for.
+/** Tapir's endpoints served by `GearsServer`, and asked by this module's own client, on every platform: tapir's own
+  * suite for its servers (`http-tapir/server-tests`) is for the JVM alone.
   */
 class GearsServerSuite extends IoSuite:
   import sttp.tapir.*

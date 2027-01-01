@@ -510,7 +510,7 @@ lazy val httpTapirServerTests =
     .dependsOn(httpTapir.jvm % "test->test")
 
 // Tapir's example of a web socket beside a plain endpoint (`WebSocketNettySyncServer`), over gears, for each platform:
-// `httpTapirDemoJVM/run`.
+// `httpTapirDemoJVM/run [port]`.
 lazy val httpTapirDemo =
   crossProject(JSPlatform, JVMPlatform, NativePlatform)
     .crossType(CrossType.Full)

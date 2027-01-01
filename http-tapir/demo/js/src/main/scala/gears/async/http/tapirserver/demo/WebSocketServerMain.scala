@@ -31,7 +31,10 @@ object WebSocketServerMain:
 
   def main(args: Array[String]): Unit =
     val running = js.async {
-      try Io.run(using NodeBackend)(WebSocketServer.run()(using summon, support))
+      try
+        Io.run(using NodeBackend)(
+          WebSocketServer.run(process.argv.asInstanceOf[js.Array[String]].toSeq.drop(2))(using summon, support)
+        )
       catch
         case failure: Throwable =>
           failure.printStackTrace() // here, where it is still an exception of ours and says what it is

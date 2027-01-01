@@ -29,5 +29,5 @@ object WebSocketServerMain:
     override def temporaryFile()(using Scope, Async): String = gears.async.io.testkit.TemporaryFiles.make()
 
   def main(args: Array[String]): Unit =
-    Io.run(using NioBackend)(WebSocketServer.run()(using summon, support))
+    Io.run(using NioBackend)(WebSocketServer.run(args.toSeq)(using summon, support))
     System.exit(0) // whatever threads the backend still has
