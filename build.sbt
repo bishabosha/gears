@@ -743,7 +743,8 @@ lazy val httpBoard =
       Compile / sourceGenerators += boardPage.taskValue
     )
     .jsSettings(jsWasmSettings)
-    .jsSettings(jsFixedStacks)
+    // Of its own size: at that of `jsFixedStacks` its suite ends with "SuspendError" in every run.
+    .jsSettings(jsEnv := Def.uncached(nodeWith("--wasm-stack-switching-stack-size=6144")))
     .jsSettings(scalaJSUseMainModuleInitializer := true, Test / parallelExecution := false)
     .jvmSettings(scalacOptions += "-release:21", Compile / run / fork := true, Test / fork := true)
     .nativeSettings(scalacOptions += "-release:21", tlsNativeLinking)
