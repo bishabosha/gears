@@ -188,6 +188,31 @@ class HttpServerLimitsSuite extends IoSuite:
       }
   }
 
+  for asked <- Seq(true, false); inOrder <- Seq(true, false) do
+    val client = if asked then "has been answered" else "has asked for nothing yet"
+    val stopped = if inOrder then "asked to stop" else "cancelled"
+    test(s"a server that is $stopped does not wait for a client that $client") {
+      Io.run(using backend):
+        val took = Scope {
+          val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
+          val shutdown = CancelSource()
+          val handler: HttpHandler = HttpHandler(_ => HttpResponse(200, Nil, HttpBody.text("answered")))
+          val serving = Future(HttpServer.serve(listener, handler, shutdown = shutdown.signal))
+          val address = listener.address.asInstanceOf[IpSocketAddress]
+          Scope {
+            val waiting = tcp.connect(address)
+            if asked then get(new Http1(waiting), "/"): Unit
+            // Connected after it, and answered: so that the server has the other by now.
+            Scope(get(new Http1(tcp.connect(address)), "/")): Unit
+            val began = System.nanoTime()
+            if inOrder then shutdown.cancel() else serving.cancel()
+            serving.awaitResult: Unit
+            (System.nanoTime() - began).nanos
+          }
+        }
+        assert(took < 1.second, s"it took ${took.toMillis} ms")
+    }
+
   test("a handler is told the length a body said, and what its answer says for it is what can be said") {
     Io.run(using backend):
       Scope {
