@@ -27,6 +27,7 @@ import scala.concurrent.duration.*
   *   - `/slow` after a second
   *   - `/events` with an event every 100 ms, for as long as the server runs
   *   - `/echo` with the body it is sent, as it comes
+  *   - `/form` with what is in the form it is sent, a line to each field or file (`curl -F name=value -F file=@path`)
   *   - `/socket` is a web socket that sends back what it is sent, compressed for a client that offers to
   *   - anything else with the file it leads to in the directory, where one is named
   *
@@ -60,7 +61,10 @@ object Server:
             sent += 1
             ServerSentEvent(s"tick $sent")
           })
-        case "/echo"   => HttpResponse(200, Nil, HttpBody.Source(request.body))
+        case "/echo" => HttpResponse(200, Nil, HttpBody.Source(request.body))
+        case "/form" =>
+          val parts = Multipart.read(request.request, most = 16 * 1024 * 1024)
+          HttpResponse(200, Nil, HttpBody.text(parts.map(described).mkString))
         case "/socket" =>
           WebSocket.accept(request.head, compress = true)(socket => socket.messages.foreach(socket.send))
         case _ =>
@@ -76,6 +80,13 @@ object Server:
       val bound = listener.address.asInstanceOf[IpSocketAddress].port
       support.console.printLine(s"listening on $bound: ${if tls == null then "http" else "https"}://localhost:$bound/")
       HttpServer.serve(listener, ContentEncoding.handler(handler), tls)
+
+  /** What a field or a file of a form is, in a line: a field with its value, and a file with how long it is. */
+  private def described(part: MultipartPart): String =
+    val name = part.name.getOrElse("?")
+    part.fileName match
+      case Some(file) => s"$name: the file $file, of ${part.body.length} bytes\n"
+      case None       => s"$name: ${part.text}\n"
 
   /** What is in the file at `path`, as text. */
   private def text(path: String)(using Io[RegularFiles], StreamApp.IoSupport, Async): String = Scope:

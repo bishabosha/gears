@@ -15,7 +15,8 @@ import java.nio.charset.StandardCharsets
   * {{{
   * get <url>...
   * }}}
-  * One client asks for them all, so those of one server go over one connection, which is kept from one to the next.
+  * Where the answer is a server's events, what is printed is the data of each. One client asks for them all, so those
+  * of one server go over one connection, which is kept from one to the next.
   */
 object Get:
 
@@ -37,5 +38,8 @@ object Get:
         Scope:
           val response = client.send(request)
           printLine(s"--- $url: ${response.status}")
-          val lines = response.body.reads.through(Text.decoding(StandardCharsets.UTF_8)).through(Text.lines)
-          for line <- lines do printLine(line)
+          if response.header("Content-Type").exists(_.startsWith("text/event-stream")) then
+            for event <- ServerSentEvents.events(response) do printLine(event.data)
+          else
+            val lines = response.body.reads.through(Text.decoding(StandardCharsets.UTF_8)).through(Text.lines)
+            for line <- lines do printLine(line)
