@@ -122,10 +122,17 @@ object HttpServer:
       idle = true
       if shutdown.isCancelled then alarm.moveTo(System.nanoTime()) else within(limit)
 
+    /** Nothing has come of the connection yet: it is waited on for what it was given before, or not at all if the
+      * server is stopping.
+      */
+    def unasked(shutdown: CancelSignal): Unit =
+      idle = true
+      if shutdown.isCancelled then alarm.moveTo(System.nanoTime())
+
     /** The stage of a connection's requests, answered one at a time, that says what the connection waits for: idle
       * while the next is waited for, within `limit` of the one before it having been answered, and busy, for as long as
       * it takes, while downstream has one. The first is waited for within what the session was given before. When the
-      * stream is over, however it is, the session waits for nothing more.
+      * stream is over, the session waits for nothing more; where it was cancelled, `idle` still says what it was at.
       */
     def waits[A](limit: FiniteDuration)(upstream: Stream[A]^): Stream[A]^{upstream, this} =
       Stream.withEmitter[A] { emit =>
@@ -138,7 +145,12 @@ object HttpServer:
             idle = true
             within(limit)
           }
-        finally busy()
+        catch
+          case cancelled: CancellationException => throw cancelled
+          case failure: Throwable               =>
+            busy()
+            throw failure
+        busy()
       }
 
   /** The requests of one connection that are being answered at once: which of them is the newest, and how many. */
@@ -248,7 +260,12 @@ object HttpServer:
               session.within(settings.requestTimeout) // which securing the connection is within, too
               val served = Stream.evalSink {
                 val connection = if tls == null then accepted else tls.secure(accepted)
-                serveSession(connection, secure = tls != null, handler, settings, shutdown, session)
+                try serveSession(connection, secure = tls != null, handler, settings, shutdown, session)
+                catch
+                  // Nothing was being said to the client that it has to be given time to hear.
+                  case cancelled: CancellationException if session.idle =>
+                    accepted.abandon()
+                    throw cancelled
               }
               // The session's waits, each over when its time is out, or when the server is stopping.
               val watch = session.alarm.expiries.sink { _ =>
@@ -335,8 +352,10 @@ object HttpServer:
       case _                         => false
     var seen = Bytes.empty
     var matching = !secure && !agreed
+    if session != null then session.unasked(shutdown)
     while matching && seen.size < Http2.Preface.length do
       val chunk = connection.readOrNull()
+      if session != null then session.idle = false
       if chunk == null then matching = false
       else
         seen = seen ++ chunk
