@@ -283,7 +283,8 @@ class SttpAndTapirSuite extends IoSuite:
           val again = TestFiles.fresh()
           for sent <- Seq(large, content) do
             val kept = basicRequest.post(uri"$base/stream").body(sent).response(asFile(again)).send(backend)
-            assert(java.util.Arrays.equals(TestFiles.read(kept.body.toOption.get)(1), sent), "kept over another")
+            val (_, bytes) = TestFiles.read(kept.body.toOption.get)
+            assert(java.util.Arrays.equals(bytes, sent), "kept over another")
           // What is not well answered is not kept: its body is what the request makes of it.
           val unkept = basicRequest.get(uri"$base/nowhere").response(asFile(TestFiles.fresh())).send(backend)
           assert(unkept.body.isLeft, unkept.body)
