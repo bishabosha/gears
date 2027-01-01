@@ -128,7 +128,7 @@ class BuffersBehavior extends munit.FunSuite {
       val held = Scope {
         Scope.defer { freed = true }
         val pool = Buffers.open(16, sets = 1, perSet = 1)(ByteBuffer.allocate)
-        Kept.borrowing(pool.scope)(using outer)(pool.hold())
+        Owned.borrowing(pool.scope)(using outer)(pool.hold())
       }
       assert(freed)
       val used = scala.util.Try(held(0))

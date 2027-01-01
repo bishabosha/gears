@@ -39,10 +39,10 @@ sealed abstract class Pool[K, R] private (idle: FiniteDuration, kept: Int, capac
   import Pool.*
 
   /** Opens a resource for `key`, in a scope of its own, to be ended by the pool or with it. */
-  protected def open(key: K)(using Async^): Kept[R]
+  protected def open(key: K)(using Async^): Owned[R]
 
   /** A resource, open until it is ended. Guarded by the pool's lock. */
-  private final class Entry(val resource: Kept[R]):
+  private final class Entry(val resource: Owned[R]):
     def value: R = resource.value
     @untrackedCaptures var users = 1 // current leases
     @untrackedCaptures var since = 0L // nanoTime when it became idle
@@ -227,5 +227,5 @@ object Pool:
     Scope.extend[{C}]: own ?=>
       new Pool[K, R](idle, kept, capacity) {
         // Unchecked: a resource stays in the scope it is opened in, and what it is made of outlasts the pool.
-        protected def open(key: K)(using Async^): Kept[R] = Kept.open[{C}, R](own)(unsafeAssumePure(opening(key)))
+        protected def open(key: K)(using Async^): Owned[R] = Owned.open[{C}, R](own)(unsafeAssumePure(opening(key)))
       }

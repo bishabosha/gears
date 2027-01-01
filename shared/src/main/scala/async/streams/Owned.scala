@@ -13,8 +13,10 @@ import language.experimental.captureChecking
 import language.experimental.separationChecking
 import caps.unsafe.unsafeAssumePure
 
-/** What is open for as long as a future is, which opened it in a scope of the future's own. */
-private[async] final class Kept[+A] private (val value: A, life: Future[Unit]):
+/** What is open until it is ended, or its owner is: a scope, a future of which opened it, in a scope of its own, and
+  * holds that open.
+  */
+private[async] final class Owned[+A] private (val value: A, life: Future[Unit]):
 
   /** Has it closed, and waits until it is. */
   def end()(using Async^): Unit =
@@ -26,7 +28,7 @@ private[async] final class Kept[+A] private (val value: A, life: Future[Unit]):
   /** Has it closed, without waiting. */
   def cancel(): Unit = life.cancel()
 
-private[async] object Kept:
+private[async] object Owned:
 
   /** Opens something in a future of `owner`'s, and so has it closed before anything opened in `owner` is released, if
     * it is not ended earlier. Fails with an `IOException` if `owner` has ended.
@@ -35,7 +37,7 @@ private[async] object Kept:
       a: Async^
   )[B^](
       body: (s: Scope.Of[X]^, own: Async^) ?->{B} A
-  ): Kept[A] =
+  ): Owned[A] =
     // Unchecked: only spawned with, which waits for nothing of the caller's.
     val spawn = unsafeAssumePure(owner.spawn)
     def over = spawn.group.isCancelled
@@ -52,7 +54,7 @@ private[async] object Kept:
           opened.complete(Failure(e)) // which does nothing if it was opened
           throw e
     }(using spawn, spawn)
-    try Kept(opened.await, life)
+    try Owned(opened.await, life)
     catch
       case e: Throwable =>
         life.cancel()
@@ -68,6 +70,6 @@ private[async] object Kept:
       body: (inner: Scope.Of[Y]^, own: Async^) ?->{B} A^{inner, X}
   ): A^{s, X} =
     // Unchecked: what it is made of is said in the result's type, and it is closed no later than `s` is.
-    val kept = open[Y, A](owner)(unsafeAssumePure(body))
-    Scope.defer(kept.end())
-    kept.value
+    val owned = open[Y, A](owner)(unsafeAssumePure(body))
+    Scope.defer(owned.end())
+    owned.value

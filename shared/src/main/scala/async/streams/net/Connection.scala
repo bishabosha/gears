@@ -10,7 +10,7 @@ import gears.async.streams.Buffers
 import gears.async.streams.ByteSink
 import gears.async.streams.ByteSource
 import gears.async.streams.Bytes
-import gears.async.streams.Kept
+import gears.async.streams.Owned
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.acquireWithin
@@ -98,7 +98,7 @@ object Connection:
   private[net] def opened(using
       io: Io[StreamSockets]
   )(buffers: Buffers^)(open: Async^ ?=> io.ops.Connection)(using s: Scope^, a: Async^): Connection^{s, buffers} =
-    Kept.borrowing(buffers.scope):
+    Owned.borrowing(buffers.scope):
       // How it is to be closed: 0 as one whose peer is told its end and heard to its own, 1 at once, 2 with a reset.
       val leaving = AtomicInteger(0)
       val reads = Semaphore(1) // whose turn it is to read: closing it takes one too

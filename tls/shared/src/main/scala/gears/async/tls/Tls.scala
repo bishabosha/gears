@@ -6,7 +6,7 @@ import gears.async.io.Io
 import gears.async.io.IpStreams
 import gears.async.io.Resolving
 import gears.async.streams.Buffers
-import gears.async.streams.Kept
+import gears.async.streams.Owned
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -178,7 +178,7 @@ object Tls:
           a: Async^
       ): SecureConnection^{s, connection, this} =
         require(serverName.nonEmpty, "A server has a name, or an address")
-        Kept.borrowing[{connection, this}, {X, s}](this.scope):
+        Owned.borrowing[{connection, this}, {X, s}](this.scope):
           this.context.secure[{X, s}](connection, serverName, this.pool)
 
   /** A server set up with `context`, which says who it is. Its buffers are as a client's: `connections` of them can be
@@ -202,7 +202,7 @@ object Tls:
           s: Scope.Of[X]^{connection, caps.any},
           a: Async^
       ): SecureConnection^{s, connection, this} =
-        Kept.borrowing[{connection, this}, {X, s}](this.scope):
+        Owned.borrowing[{connection, this}, {X, s}](this.scope):
           this.context.secure[{X, s}](connection, null, this.pool)
 
   /** The buffers of `connections` connections, as many each and as large as the platform's library wants: none where it
