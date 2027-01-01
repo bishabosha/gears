@@ -1,7 +1,6 @@
 package gears.async.streams
 
 import gears.async.Async
-import gears.async.CompletionGroup
 import gears.async.Future
 import gears.async.uninterruptible
 
@@ -39,7 +38,7 @@ import caps.unsafe.{unsafeAssumePure, untrackedCaptures}
 sealed abstract class Pool[K, R] private (idle: FiniteDuration, kept: Int, capacity: R -> Int):
   import Pool.*
 
-  /** Opens a resource for `key`, in a scope of its own, which lives in a future of the pool's: see `Scope.living`. */
+  /** Opens a resource for `key`, in a scope of its own, which lives in a future of the pool's: see `Scope.keptIn`. */
   protected def open(key: K)(using Async^): (R, Future[Unit])
 
   /** A resource, and the future it lives in. Guarded by the pool's lock. */
@@ -73,8 +72,7 @@ sealed abstract class Pool[K, R] private (idle: FiniteDuration, kept: Int, capac
 
   /** Has the resources of `living` released, and waits until they are. */
   private def close(living: List[Future[Unit]])(using Async^): Unit =
-    living.foreach(_.cancel())
-    try uninterruptible(living.foreach(_.awaitResult))
+    try Scope.end(living)
     catch case NonFatal(_) => () // no user left to report it to
 
   /** Leases an entry there is, one leased already that has room, else the most recently returned idle one: or waits for
@@ -223,10 +221,10 @@ object Pool:
       a: Async^
   ): Pool[K, R]^{s, C} =
     require(kept >= 0, "negative pool size")
-    val living = Scope.bracket(CompletionGroup())(_.end())
     val opening = open
-    new Pool[K, R](idle, kept, capacity) {
-      protected def open(key: K)(using Async^): (R, Future[Unit]) =
-        // Unchecked: a resource stays in the scope it is opened in, and what it is made of outlasts the pool.
-        Scope.living[{C}, R](living)(unsafeAssumePure(opening(key)))
-    }
+    Scope.extend[{C}]: own ?=>
+      new Pool[K, R](idle, kept, capacity) {
+        protected def open(key: K)(using Async^): (R, Future[Unit]) = Scope.keptIn[R](own): keep =>
+          // Unchecked: a resource stays in the scope it is opened in, and what it is made of outlasts the pool.
+          Scope.run[{C}](keep(unsafeAssumePure(opening(key))))
+      }

@@ -1,7 +1,6 @@
 package gears.async.streams
 
 import gears.async.Async
-import gears.async.CompletionGroup
 import gears.async.Semaphore
 import gears.async.io.ClosedChannelException
 
@@ -23,7 +22,9 @@ import caps.unsafe.untrackedCaptures
   * Whoever needs several buffers together has them in one set: gathered one at a time, two could each have some of what
   * is left and wait for ever for the rest.
   */
-private[async] sealed abstract class Buffers private (val bufferSize: Int, val sets: Int, perSet: Int):
+private[async] sealed abstract class Buffers private (val bufferSize: Int, val sets: Int, perSet: Int)(
+    private[async] val scope: Scope^
+):
   self: Buffers^ =>
 
   require(bufferSize > 0, s"A buffer has room for something: $bufferSize")
@@ -37,9 +38,6 @@ private[async] sealed abstract class Buffers private (val bufferSize: Int, val s
   private val free = ArrayDeque[IndexedSeq[ByteBuffer]]() // under its own lock, as is `make`
   @untrackedCaptures private var ended = false // under the same
 
-  /** What is open and holds a set lives in this, so that it is closed before the buffers are freed. */
-  private[async] val lent = CompletionGroup()
-
   // With a permit: a set, its buffers cleared, until it is given back.
   private def take(): Buffers.Set = free.synchronized:
     if ended then throw new ClosedChannelException
@@ -47,16 +45,14 @@ private[async] sealed abstract class Buffers private (val bufferSize: Int, val s
     buffers.foreach(_.clear())
     new Buffers.Set(buffers)
 
-  /** Has what is open closed, and what is lent waited for. Those that wait for a set are told there is none. */
+  /** Has what is lent waited for. Those that wait for a set are told there is none. */
   private def end()(using Async^): Unit =
-    try lent.end()
-    finally
-      free.synchronized { ended = true }
-      val all = IndexedSeq.fill(sets)(permits.acquire())
-      all.foreach(_.release())
+    free.synchronized { ended = true }
+    val all = IndexedSeq.fill(sets)(permits.acquire())
+    all.foreach(_.release())
 
   /** A set, its buffers cleared, until the scope ends, which the pool's end waits for: so the scope is one within the
-    * pool's, or that of something that lives in `lent`. Waits while all are out.
+    * pool's, or that of something borrowing of `scope`. Waits while all are out.
     */
   def hold()(using s: Scope^, a: Async^): Buffers.Set^{s, this} =
     val free = this.free
@@ -80,8 +76,8 @@ private[async] object Buffers:
   def open(bufferSize: Int, sets: Int, perSet: Int)(using
       s: Scope^,
       a: Async^
-  )(allocate: Int ->{s} ByteBuffer): Buffers^{s} =
-    Scope.bracket(new Buffers(bufferSize, sets, perSet) { def make() = allocate(this.bufferSize) })(_.end())
+  )(allocate: Int ->{s} ByteBuffer): Buffers^{s} = Scope.extend[{s}]: own ?=>
+    Scope.bracket[{s}](new Buffers(bufferSize, sets, perSet)(own) { def make() = allocate(this.bufferSize) })(_.end())
 
   /** The buffers of a set, for one who has it: each is theirs for as long as the set is. Once it is given back they are
     * another's, and it fails whoever asks it for one with an `IOException`.

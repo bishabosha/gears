@@ -25,7 +25,7 @@ import caps.unsafe.{unsafeAssumePure, untrackedCaptures}
   * }}}
   * Under capture checking a resource is typed `A^{s}` for its scope `s`, and cannot escape it.
   */
-sealed abstract class Scope private[Scope] (group: CompletionGroup) extends caps.SharedCapability:
+sealed abstract class Scope private[Scope] (private[Scope] val group: CompletionGroup) extends caps.SharedCapability:
   self: Scope^ =>
 
   /** What the releases of this scope may use, besides what was opened in it: what whoever began the scope may use, and
@@ -81,11 +81,6 @@ sealed abstract class Scope private[Scope] (group: CompletionGroup) extends caps
 
   /** One whose releases may use all of that. */
   private[Scope] def inner(): Inner^{this} = nested[{C, this}]()
-
-  /** As `Scope.living`, of such a scope. */
-  private[Scope] def innerLiving[A](group: CompletionGroup^)(using a: Async^)[B^](
-      body: (s: Inner^, own: Async^) ?->{B} A
-  ): (A, Future[Unit]) = Scope.living[{C, this}, A](group)(body)
 
   /** Releases all of it, the last acquired first. */
   private[Scope] def close()(using Async^): Unit = group.end()
@@ -165,35 +160,36 @@ object Scope:
     val own = outer.inner()
     outer.opened[A, X](own.releasedIfFailing(body(using own)))(_ => own.close())
 
-  /** As `extending`, of what uses something of a lender's: it lives in a future of `lender`, and so is closed, and
-    * waited for, as the lender ends, before what it uses is freed, or as `outer` ends if that is first. Fails with an
-    * `IOException` if the lender has ended.
+  /** As `extending`, of what uses something opened in `lender`: it is closed when `outer` ends, or `lender`, whichever
+    * is first, and before anything opened in `lender` is released. Fails with an `IOException` if that has ended.
     */
-  private[async] def borrowing[X^](lender: CompletionGroup^)(using outer: Scope^, a: Async^)[A, B^](
+  private[async] def borrowing[X^](lender: Scope^)(using outer: Scope^, a: Async^)[A, B^](
       body: (inner: outer.Inner^, own: Async^) ?->{B} A^{inner, X}
   ): A^{outer, X} =
-    if lender.isCancelled then throw new ClosedChannelException
-    val (it, life) =
+    val own = outer.inner()
+    val (it, life) = keptIn[A](lender): keep =>
       // Unchecked: what it is made of is said in the result's type, and it is closed no later than `outer` is.
-      try outer.innerLiving[A](lender)(unsafeAssumePure(body))
-      catch case _: CancellationException if lender.isCancelled && !a.group.isCancelled => throw new ClosedChannelException
-    outer.opened[A, X](it)(_ => end(life))
+      own.releasedIfFailing(keep(unsafeAssumePure(body(using own))))
+      own.close()
+    outer.opened[A, X](it)(_ => end(life :: Nil))
 
-  /** Opens something in a scope that lives in a future of `group`, until that is cancelled. Gives it, and the future.
-    * The body is run in the future, with the future's own `Async`.
+  /** Runs `body` in a future of `scope`'s, which ends before anything opened there is released, until it gives `keep`
+    * what it has opened. That is the result, with the future, in which `keep` returns once it is cancelled.
     */
-  private[streams] def living[X^, A](group: CompletionGroup^)(using a: Async^)[B^](
-      body: (s: Of[X]^, own: Async^) ?->{B} A
+  private[streams] def keptIn[A](scope: Scope^)(using a: Async^)[B^](
+      body: (own: Async^) ?->{B} (keep: A => Unit) ->{B, own} Unit
   ): (A, Future[Unit]) =
+    if scope.group.isCancelled then throw new ClosedChannelException
     val opened = Future.Promise[A]()
     // Unchecked: only spawned with, which waits for nothing of the caller's.
-    val spawn = unsafeAssumePure(Async.spawningIn(group))
+    val spawn = unsafeAssumePure(Async.spawningIn(scope.group))
     val life = Future {
       try
-        run[X]:
-          opened.complete(Success(body))
+        body { it =>
+          opened.complete(Success(it))
           try Future.Promise[Unit]().await
-          catch case _: CancellationException => () // so that what closing it fails with is the future's failure
+          catch case _: CancellationException => ()
+        }
       catch
         case e: Throwable =>
           opened.complete(Failure(e)) // which does nothing if it was opened
@@ -202,14 +198,16 @@ object Scope:
     try (opened.await, life)
     catch
       case e: Throwable =>
-        life.cancel()
-        uninterruptible(life.awaitResult): Unit
-        throw e
+        try end(life :: Nil)
+        catch case NonFatal(_) => () // that is `e`
+        throw if e.isInstanceOf[CancellationException] && scope.group.isCancelled && !a.group.isCancelled
+        then new ClosedChannelException
+        else e
 
-  /** Has what lives in `life` closed, and waits until it is. */
-  private def end(life: Future[Unit])(using Async^): Unit =
-    life.cancel()
-    uninterruptible(life.awaitResult) match
+  /** Cancels futures of `keptIn`, and waits until all are over. The first failure is thrown then. */
+  private[streams] def end(lives: List[Future[Unit]])(using Async^): Unit =
+    lives.foreach(_.cancel())
+    uninterruptible(lives.map(_.awaitResult)).foreach:
       case Failure(e) if !e.isInstanceOf[CancellationException] => throw e
       case _                                                    => ()
 
