@@ -1,4 +1,3 @@
-import org.scalajs.jsenv.nodejs.*
 import org.scalajs.linker.interface.ESVersion
 import sbtcrossproject.CrossPlugin.autoImport.{CrossType, crossProject}
 
@@ -83,10 +82,7 @@ lazy val jsWasmSettings = Seq(
       .withESFeatures(_.withESVersion(ESVersion.ES2022).withUseWebAssembly(true))
       .withWasmFeatures(_.withUseJSPI(true)) // enable js.async/js.await
       .withModuleKind(ModuleKind.ESModule) // required by the Wasm backend
-  },
-  // Without it, Node 26 (26.0.0 and 26.15.0) ends some test runs with "SuspendError: trying to suspend JS frames", at
-  // a plain await on a stack that is all Wasm: which run depends on the layout of the code.
-  jsEnv := Def.uncached(nodeWith("--experimental-wasm-growable-stacks"))
+  }
 )
 
 // Turns each `src/main/js/<package>/<Name>.mjs` into a constant `<Name>Module.Address` in that package: the file as a
@@ -132,29 +128,6 @@ lazy val jsGlueModules = Seq(
     }
   }.taskValue
 )
-
-/** Node, as tests and programs are run on it, with `stacks` saying what the stacks that code suspends on are. */
-def nodeWith(stacks: String): NodeJSEnv =
-  new NodeJSEnv(NodeJSEnv.Config().withArgs(List("--stack-size=204800", stacks)))
-
-// Tapir's server is the one suite that stacks that grow do not do for: on Node 26.15.0 it ends with "RangeError:
-// Maximum call stack size exceeded", five frames into a future that has just begun, whatever the logic of the endpoint
-// asked is. With stacks that do not grow it passes or ends with "SuspendError" by their size and by what the suite is:
-// as it was first written it passed at 16 MB, and with a test more it does not at 16 MB and does at 4 MB and at 64 MB.
-// With a test more again it does not at 32 MB, 64 MB or 128 MB, and does at 4 MB and at 8 MB.
-// At 4 MB it then ended that way in two runs of ten with nothing of the suite changed; at 8 MB in none of ten.
-// With the server changed again (it stops listening when it stops, and more), 8 MB ended that way in six runs of ten
-// here and in two of ten for sttp's suite, which this server serves. Of ten runs each then, for this suite and for
-// sttp's: 0.5 MB, none and ten passed; 2 MB, six and eight; 6 MB, ten and twenty of twenty; 12 MB, none and none. So
-// it is 6 MB, and no size is known to be right for a reason.
-// `tlsJS` in turn does not pass at 16 MB, so the size is this project's only, and is one to change when the suite
-// starts to end that way again.
-// Since bodies are written 64 KB at a time (2026-12-18) the suite of `http` itself ends the same way with stacks that
-// grow ("RangeError", nine frames deep, in its HTTP/2 suite), and tapir's with "SuspendError" at 6 MB in six runs of
-// eight. At 12 MB `http` passed 14 of 14, tapir 8 of 8 and sttp 8 of 8; at 16 MB each 8 of 8.
-// Since 2026-12-24 `http` ends that way at 12 MB in about half its runs, at 10 MB in two of three and at 14 MB in two
-// of five. At 16 MB it passed eight of eight, and then one in six of the three projects' runs together did not.
-lazy val jsFixedStacks = Seq(jsEnv := Def.uncached(nodeWith("--wasm-stack-switching-stack-size=16384")))
 
 // gears' I/O interface lives in the core project, in `gears.async.io` (shared, so every platform has it), with what a
 // backend shares in `gears.async.io.internal` and the runner, `Io.run`, per platform. Backends live in projects of
@@ -398,7 +371,6 @@ lazy val http =
       testFrameworks += MUnitFramework
     )
     .jsSettings(jsWasmSettings)
-    .jsSettings(jsFixedStacks)
     .jsSettings(Test / parallelExecution := false) // one event loop runs every suite
     .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
     .nativeSettings(tlsNativeLinking)
@@ -429,7 +401,7 @@ lazy val httpAdapter = Seq(
 
 // What HTTP costs: a server and a client of `http` in one program, over the loopback, each scenario timed
 // (`http/bench`): `httpBenchJVM/run`, `httpBenchNative/run`, and for Node.js `httpBenchJS/fullLinkJS` and
-// `node --wasm-stack-switching-stack-size=6144 <linked>/main.js`.
+// `node <linked>/main.js`.
 lazy val httpBench =
   crossProject(JSPlatform, JVMPlatform, NativePlatform)
     .crossType(CrossType.Full)
@@ -486,7 +458,6 @@ lazy val httpTapir =
       libraryDependencies += "com.softwaremill.sttp.tapir" %% "tapir-server" % "1.14.2"
     )
     .jsSettings(jsWasmSettings)
-    .jsSettings(jsFixedStacks)
     .jsSettings(Test / parallelExecution := false)
     .jsSettings(adapterFiles("scala-js"))
     .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
@@ -520,7 +491,6 @@ lazy val httpTapirDemo =
       Compile / mainClass := Some("gears.async.http.tapirserver.demo.WebSocketServerMain")
     )
     .jsSettings(jsWasmSettings)
-    .jsSettings(jsFixedStacks)
     .jsSettings(scalaJSUseMainModuleInitializer := true)
     .jvmSettings(scalacOptions += "-release:21", Compile / run / fork := true)
     .nativeSettings(scalacOptions += "-release:21", tlsNativeLinking)
@@ -536,7 +506,6 @@ lazy val httpSttp =
       libraryDependencies += "com.softwaremill.sttp.client4" %% "core" % "4.1.5"
     )
     .jsSettings(jsWasmSettings)
-    .jsSettings(jsFixedStacks) // its suite is served by tapir's server, and ends as that one's does
     .jsSettings(Test / parallelExecution := false)
     .jsSettings(adapterFiles("scala-js"))
     .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
@@ -557,7 +526,6 @@ lazy val httpSttpDemo =
       Compile / mainClass := Some("gears.async.http.sttpclient.demo.GreetMain")
     )
     .jsSettings(jsWasmSettings)
-    .jsSettings(jsFixedStacks)
     .jsSettings(scalaJSUseMainModuleInitializer := true)
     .jvmSettings(scalacOptions += "-release:21", Compile / run / fork := true)
     .nativeSettings(scalacOptions += "-release:21", tlsNativeLinking)
@@ -652,7 +620,7 @@ lazy val ioCapBench =
       publish / skip := true,
       Compile / mainClass := Some("gears.async.io.bench.BenchMain")
     )
-    // Linked with `ioCapBenchJS/fullLinkJS` and run as `node --stack-size=204800 <linked>/main.js <arguments>`.
+    // Linked with `ioCapBenchJS/fullLinkJS` and run as `node <linked>/main.js <arguments>`.
     .jsSettings(jsWasmSettings)
     .jsSettings(scalaJSUseMainModuleInitializer := true)
     .jvmSettings(
@@ -743,7 +711,6 @@ lazy val httpBoard =
       Compile / sourceGenerators += boardPage.taskValue
     )
     .jsSettings(jsWasmSettings)
-    .jsSettings(jsFixedStacks)
     .jsSettings(scalaJSUseMainModuleInitializer := true, Test / parallelExecution := false)
     .jvmSettings(scalacOptions += "-release:21", Compile / run / fork := true, Test / fork := true)
     .nativeSettings(scalacOptions += "-release:21", tlsNativeLinking)

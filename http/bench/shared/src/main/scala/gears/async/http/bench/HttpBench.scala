@@ -19,7 +19,7 @@ import gears.async.streams.net.tcp
   * {{{
   * httpBenchJVM/run [--repeat 5] [--scale 1.0] [--scenarios h1-get,h2-get,...]
   * httpBenchNative/run ...                                  (linked for speed: release-fast)
-  * httpBenchJS/fullLinkJS, then node --wasm-stack-switching-stack-size=6144 <linked>/main.js ...
+  * httpBenchJS/fullLinkJS, then node <linked>/main.js ...
   * }}}
   * Each line says a scenario, how much it did and in how long: the last of `--repeat` runs is the one to read, the
   * earlier ones being what warms the program. `--scale` makes every scenario that much longer or shorter.

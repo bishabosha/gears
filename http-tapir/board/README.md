@@ -29,7 +29,7 @@ The other platforms run the same program:
 
 ```
 sbt "httpBoardNative/run serve"
-sbt httpBoardJS/fastLinkJS && node --wasm-stack-switching-stack-size=6144 \
+sbt httpBoardJS/fastLinkJS && node \
   target/out/sjs1/scala-3.10.1/httpboard/httpboard-fastopt/main.js serve
 ```
 

@@ -28,7 +28,7 @@ class InteropSuite extends munit.FunSuite:
       )
     ),
     "Native" -> (() => List(property("interop.native.binary"))),
-    "Node" -> (() => List(property("interop.node"), "--stack-size=204800", property("interop.js.main")))
+    "Node" -> (() => List(property("interop.node"), property("interop.js.main")))
   )
 
   private def start(command: List[String]): Process =
