@@ -1,6 +1,7 @@
 package gears.async.streams
 
 import gears.async.Async
+import gears.async.CompletionGroup
 import gears.async.Future
 import gears.async.uninterruptible
 
@@ -38,10 +39,8 @@ import caps.unsafe.{unsafeAssumePure, untrackedCaptures}
 sealed abstract class Pool[K, R] private (idle: FiniteDuration, kept: Int, capacity: R -> Int):
   import Pool.*
 
-  /** Begins a future that opens a resource for `key`, in a scope of its own, and completes `opened` with it or with
-    * what that failed with. It ends when it is cancelled, as it is, and waited for, as the pool's scope ends.
-    */
-  protected def open(key: K, opened: Future.Promise[R]): Future[Unit]
+  /** Opens a resource for `key`, in a scope of its own, which lives in a future of the pool's: see `Scope.living`. */
+  protected def open(key: K)(using Async^): (R, Future[Unit])
 
   /** A resource, and the future it lives in. Guarded by the pool's lock. */
   private final class Entry(val value: R, val living: Future[Unit]):
@@ -117,14 +116,7 @@ sealed abstract class Pool[K, R] private (idle: FiniteDuration, kept: Int, capac
 
   /** Leases a new entry. */
   private def make(slot: Slot)(using Async^): Entry =
-    val opened = Future.Promise[R]()
-    val life = open(slot.key, opened)
-    val value =
-      try opened.await
-      catch
-        case e: Throwable =>
-          close(List(life))
-          throw e
+    val (value, life) = open(slot.key)
     val entry = new Entry(value, life)
     synchronized {
       slot.single = capacity(entry.value) <= 1
@@ -231,16 +223,10 @@ object Pool:
       a: Async^
   ): Pool[K, R]^{s, C} =
     require(kept >= 0, "negative pool size")
-    // Unchecked: only spawned with, which waits for nothing of the caller's, and ended with `s`.
-    val spawn = unsafeAssumePure(Scope.spawning())
+    val living = Scope.bracket(CompletionGroup())(_.end())
     val opening = open
     new Pool[K, R](idle, kept, capacity) {
-      protected def open(key: K, opened: Future.Promise[R]): Future[Unit] = Future {
-        try
-          Scope.run[{C}]:
-            // Unchecked: a resource stays in the scope it is opened in, and what it is made of outlasts the pool.
-            opened.complete(Success(unsafeAssumePure(opening(key))))
-            Future.Promise[Unit]().await // until it is cancelled
-        catch case e: Throwable => opened.complete(Failure(e)) // which does nothing if it was opened
-      }(using spawn, spawn)
+      protected def open(key: K)(using Async^): (R, Future[Unit]) =
+        // Unchecked: a resource stays in the scope it is opened in, and what it is made of outlasts the pool.
+        Scope.living[{C}, R](living)(unsafeAssumePure(opening(key)))
     }

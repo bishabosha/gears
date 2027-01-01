@@ -96,8 +96,8 @@ object Connection:
     */
   private[net] def opened(using
       io: Io[StreamSockets]
-  )(buffers: Buffers^)(open: => io.ops.Connection)(using s: Scope^, a: Async^): Connection^{s, buffers} =
-    Scope.borrowing(buffers.borrowers):
+  )(buffers: Buffers^)(open: Async^ ?=> io.ops.Connection)(using s: Scope^, a: Async^): Connection^{s, buffers} =
+    Scope.borrowing(buffers.lent):
       // How it is to be closed: 0 as one whose peer is told its end and heard to its own, 1 at once, 2 with a reset.
       val leaving = AtomicInteger(0)
       val reads = Semaphore(1) // whose turn it is to read: closing it takes one too

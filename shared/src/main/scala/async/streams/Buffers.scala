@@ -1,6 +1,7 @@
 package gears.async.streams
 
 import gears.async.Async
+import gears.async.CompletionGroup
 import gears.async.Semaphore
 import gears.async.io.ClosedChannelException
 
@@ -36,8 +37,8 @@ private[async] sealed abstract class Buffers private (val bufferSize: Int, val s
   private val free = ArrayDeque[IndexedSeq[ByteBuffer]]() // under its own lock, as is `make`
   @untrackedCaptures private var ended = false // under the same
 
-  /** Whoever holds a set, or has something open that does. */
-  private[async] val borrowers = Borrowers()
+  /** What is open and holds a set lives in this, so that it is closed before the buffers are freed. */
+  private[async] val lent = CompletionGroup()
 
   // With a permit: a set, its buffers cleared, until it is given back.
   private def take(): Buffers.Set = free.synchronized:
@@ -46,16 +47,18 @@ private[async] sealed abstract class Buffers private (val bufferSize: Int, val s
     buffers.foreach(_.clear())
     new Buffers.Set(buffers)
 
-  /** Has its borrowers ended, and what is lent waited for. Those that wait for a set are told there is none. */
+  /** Has what is open closed, and what is lent waited for. Those that wait for a set are told there is none. */
   private def end()(using Async^): Unit =
-    try borrowers.end()
+    try lent.end()
     finally
       free.synchronized { ended = true }
       val all = IndexedSeq.fill(sets)(permits.acquire())
       all.foreach(_.release())
 
-  /** A set, its buffers cleared, until the scope ends, or the pool does. Waits while all are out. */
-  def hold()(using s: Scope^, a: Async^): Buffers.Set^{s, this} = Scope.borrowing[{this}](borrowers):
+  /** A set, its buffers cleared, until the scope ends, which the pool's end waits for: so the scope is one within the
+    * pool's, or that of something that lives in `lent`. Waits while all are out.
+    */
+  def hold()(using s: Scope^, a: Async^): Buffers.Set^{s, this} =
     val free = this.free
     Scope.bracket(permits.acquire())(_.release()): Unit
     Scope.bracket[{this}](take())(set => free.synchronized(free.push(set.end())))

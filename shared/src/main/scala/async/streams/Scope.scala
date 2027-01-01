@@ -2,8 +2,12 @@ package gears.async.streams
 
 import gears.async.Async
 import gears.async.CompletionGroup
+import gears.async.Future
+import gears.async.io.ClosedChannelException
 import gears.async.uninterruptible
 
+import java.util.concurrent.CancellationException
+import scala.util.{Failure, Success}
 import scala.util.control.NonFatal
 
 import language.experimental.captureChecking
@@ -78,17 +82,22 @@ sealed abstract class Scope private[Scope] (group: CompletionGroup) extends caps
   /** One whose releases may use all of that. */
   private[Scope] def inner(): Inner^{this} = nested[{C, this}]()
 
+  /** As `Scope.living`, of such a scope. */
+  private[Scope] def innerLiving[A](group: CompletionGroup^)(using a: Async^)[B^](
+      body: (s: Inner^, own: Async^) ?->{B} A
+  ): (A, Future[Unit]) = Scope.living[{C, this}, A](group)(body)
+
   /** Releases all of it, the last acquired first. */
   private[Scope] def close()(using Async^): Unit = group.end()
 
-  /** Does `body`, which opens things in this: if it fails they are released, by `close`, and what that fails with is
-    * suppressed in the failure.
+  /** Does `body`, which opens things in this: if it fails they are released, and what that fails with is suppressed in
+    * the failure.
     */
-  private[Scope] inline def releasedIfFailing[A](inline close: Unit)(inline body: A): A =
+  private[Scope] inline def releasedIfFailing[A](inline body: A)(using Async^): A =
     try body
     catch
       case e: Throwable if Scope.released(e) =>
-        try close
+        try close()
         catch case NonFatal(released) => if released ne e then e.addSuppressed(released)
         throw e
 
@@ -147,24 +156,62 @@ object Scope:
     */
   def extend[X^](using Async^)[A](body: (inner: Of[{}]^) ?=> A^{inner, X})(using outer: Scope^): A^{outer, X} =
     val own = outer.nested[{}]()
-    outer.opened[A, X](own.releasedIfFailing(own.close())(body(using own)))(_ => own.close())
+    outer.opened[A, X](own.releasedIfFailing(body(using own)))(_ => own.close())
 
   /** As `extend`, where `body` names what `outer`'s releases may use, for what it opens to be told. */
   private[async] def extending[X^](using outer: Scope^, a: Async^)[A, B^](
       body: (inner: outer.Inner^) ?->{B} A^{inner, X}
   ): A^{outer, X} =
     val own = outer.inner()
-    outer.opened[A, X](own.releasedIfFailing(own.close())(body(using own)))(_ => own.close())
+    outer.opened[A, X](own.releasedIfFailing(body(using own)))(_ => own.close())
 
-  /** As `extending`, of what uses something that ends with `from`: it is released with `outer`, or with that, whichever
-    * ends first. Fails with an `IOException` if that has ended.
+  /** As `extending`, of what uses something of a lender's: it lives in a future of `lender`, and so is closed, and
+    * waited for, as the lender ends, before what it uses is freed, or as `outer` ends if that is first. Fails with an
+    * `IOException` if the lender has ended.
     */
-  private[async] def borrowing[X^](from: Borrowers^)(using outer: Scope^, a: Async^)[A, B^](
-      body: (inner: outer.Inner^) ?->{B} A^{inner, X}
+  private[async] def borrowing[X^](lender: CompletionGroup^)(using outer: Scope^, a: Async^)[A, B^](
+      body: (inner: outer.Inner^, own: Async^) ?->{B} A^{inner, X}
   ): A^{outer, X} =
-    val own = outer.inner()
-    val borrower = from.add(own.close())
-    outer.opened[A, X](own.releasedIfFailing(borrower.end())(body(using own)))(_ => borrower.end())
+    if lender.isCancelled then throw new ClosedChannelException
+    val (it, life) =
+      // Unchecked: what it is made of is said in the result's type, and it is closed no later than `outer` is.
+      try outer.innerLiving[A](lender)(unsafeAssumePure(body))
+      catch case _: CancellationException if lender.isCancelled && !a.group.isCancelled => throw new ClosedChannelException
+    outer.opened[A, X](it)(_ => end(life))
+
+  /** Opens something in a scope that lives in a future of `group`, until that is cancelled. Gives it, and the future.
+    * The body is run in the future, with the future's own `Async`.
+    */
+  private[streams] def living[X^, A](group: CompletionGroup^)(using a: Async^)[B^](
+      body: (s: Of[X]^, own: Async^) ?->{B} A
+  ): (A, Future[Unit]) =
+    val opened = Future.Promise[A]()
+    // Unchecked: only spawned with, which waits for nothing of the caller's.
+    val spawn = unsafeAssumePure(Async.spawningIn(group))
+    val life = Future {
+      try
+        run[X]:
+          opened.complete(Success(body))
+          try Future.Promise[Unit]().await
+          catch case _: CancellationException => () // so that what closing it fails with is the future's failure
+      catch
+        case e: Throwable =>
+          opened.complete(Failure(e)) // which does nothing if it was opened
+          throw e
+    }(using spawn, spawn)
+    try (opened.await, life)
+    catch
+      case e: Throwable =>
+        life.cancel()
+        uninterruptible(life.awaitResult): Unit
+        throw e
+
+  /** Has what lives in `life` closed, and waits until it is. */
+  private def end(life: Future[Unit])(using Async^): Unit =
+    life.cancel()
+    uninterruptible(life.awaitResult) match
+      case Failure(e) if !e.isInstanceOf[CancellationException] => throw e
+      case _                                                    => ()
 
   /** Acquires a resource with `make` and registers `close` as its release. The only way to register a release: the
     * result is typed `A^{s}`, so the scope cannot be dropped from the type of whatever is built on it. What `close` may
