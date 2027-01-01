@@ -31,7 +31,8 @@ import scala.concurrent.duration.*
   *   - `/echo` with the body it is sent, as it comes
   *
   * With `--tls` it is asked over TLS (`https://`), as who the certificate says, by the key that is the certificate's:
-  * each a file of PEM text, the key unencrypted and as PKCS #8 writes one (`BEGIN PRIVATE KEY`).
+  * each a file of PEM text, the key unencrypted and as PKCS #8 writes one (`BEGIN PRIVATE KEY`). Over TLS it speaks
+  * HTTP/2 to a client that offers to, and HTTP/1.1 to the rest.
   */
 object Server:
 
@@ -69,7 +70,7 @@ object Server:
       Scope.defer(support.console.printLine("stopped"))
       val tls =
         if secured.isEmpty then null
-        else Tls.server(TlsContext.identity(text(secured(0)), text(secured(1))).protocols("http/1.1"))
+        else Tls.server(TlsContext.identity(text(secured(0)), text(secured(1))).protocols("h2", "http/1.1"))
       val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, port))
       val bound = listener.address.asInstanceOf[IpSocketAddress].port
       support.console.printLine(s"listening on $bound: ${if tls == null then "http" else "https"}://localhost:$bound/")

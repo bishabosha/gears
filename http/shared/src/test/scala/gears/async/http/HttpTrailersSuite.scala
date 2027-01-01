@@ -10,7 +10,8 @@ import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.tcp
 
-/** The headers that come after a body, each way: between this module's client and its server, over TCP on the loopback.
+/** The headers that come after a body, each way, over HTTP/1.1 and HTTP/2: between this module's client and its server,
+  * over TCP on the loopback.
   */
 class HttpTrailersSuite extends IoSuite:
 
@@ -41,27 +42,29 @@ class HttpTrailersSuite extends IoSuite:
         case _ => HttpResponse(404)
   )
 
-  /** A client, and where the server is. */
-  private def asking(body: (HttpClient, String) => (Scope, Async.Spawn) ?=> Unit)(using
+  /** For each version of HTTP, a client that speaks it, and where the server is. */
+  private def versions(body: (HttpClient, String) => (Scope, Async.Spawn) ?=> Unit)(using
       Io[backend.Interface],
       Async.Spawn
-  ): Unit = asking(HttpServer.Settings())(body)
+  ): Unit = versions(HttpServer.Settings())(body)
 
-  private def asking(served: HttpServer.Settings)(body: (HttpClient, String) => (Scope, Async.Spawn) ?=> Unit)(using
+  private def versions(served: HttpServer.Settings)(body: (HttpClient, String) => (Scope, Async.Spawn) ?=> Unit)(using
       Io[backend.Interface],
       Async.Spawn
   ): Unit = Scope:
     val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
     val serving = Future(HttpServer.serve(listener, handler, settings = served))
     val authority = s"localhost:${listener.address.asInstanceOf[IpSocketAddress].port}"
-    try body(HttpClient(), authority)
+    try
+      for settings <- Seq(HttpClient.Settings(), HttpClient.Settings(priorKnowledge = true)) do
+        body(HttpClient(settings = settings), authority)
     finally serving.cancel()
 
   private def named(trailers: Seq[Header]): Seq[(String, String)] = trailers.map(h => (h.name.toLowerCase, h.value))
 
   test("what a server sends after a body is read by the client once it has read the body, and not before") {
     Io.run(using backend):
-      asking { (client, authority) =>
+      versions { (client, authority) =>
         Scope:
           val response = client.send(HttpRequest("GET", "http", authority, "/counted", Nil, HttpBody.Empty))
           assertEquals(response.body.trailers, Nil)
@@ -72,7 +75,7 @@ class HttpTrailersSuite extends IoSuite:
 
   test("what a client sends after a body is read by the handler once it has read the body") {
     Io.run(using backend):
-      asking { (client, authority) =>
+      versions { (client, authority) =>
         val body =
           HttpBody.Trailed(HttpBody.Streamed(parts(2)), () => Seq(Header("X-Check", "abc"), Header("X-More", "1")))
         val told = Scope:
@@ -91,7 +94,7 @@ class HttpTrailersSuite extends IoSuite:
 
   test("a body that a server reads only so much of keeps what trails it") {
     Io.run(using backend):
-      asking(HttpServer.Settings(maxBody = 1000)) { (client, authority) =>
+      versions(HttpServer.Settings(maxBody = 1000)) { (client, authority) =>
         val body = HttpBody.Trailed(HttpBody.Streamed(parts(2)), () => Seq(Header("X-Check", "abc")))
         val told = Scope:
           new String(
@@ -104,7 +107,7 @@ class HttpTrailersSuite extends IoSuite:
 
   test("a body that is compressed on its way keeps what trails it") {
     Io.run(using backend):
-      asking { (client, authority) =>
+      versions { (client, authority) =>
         Scope:
           val response = client.send(HttpRequest("GET", "http", authority, "/large", Nil, HttpBody.Empty))
           assertEquals(Http1.all(response.body).length, 4000)

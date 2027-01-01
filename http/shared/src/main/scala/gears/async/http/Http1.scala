@@ -34,11 +34,12 @@ final case class ResponseHead(status: Int, headers: Seq[Header], version: String
   *
   * A head is of `maxHead` bytes at most, and one that is longer fails the read with an `HttpException`.
   */
-final class Http1(connection: Connection^, maxHead: Int = 64 * 1024):
+final class Http1(connection: Connection^, maxHead: Int = 64 * 1024, already: Bytes = Bytes.empty):
   import Http1.*
 
-  // What was read from the connection and not yet taken.
-  private val reader = ByteReader(connection)
+  // What was read from the connection and not yet taken: it begins with `already`, which was read from the connection
+  // before this was made of it.
+  private val reader = ByteReader(connection, already)
   // The body being read, if one is, until it is at its end.
   private var reading: (Body^{this}) | Null = null
 
@@ -98,7 +99,7 @@ final class Http1(connection: Connection^, maxHead: Int = 64 * 1024):
         // ways by two servers, and is refused.
         if colon <= 0 || !token(text, 0, colon) then throw new HttpException(s"Not a header: `${shown(text)}`")
         val value = text.substring(colon + 1).trim
-        // A value with a control character in it, as a CR that ends no line or a zero: refused.
+        // A value with a control character in it, as a CR that ends no line or a zero: refused, as over HTTP/2.
         if value.exists(c => (c < ' ' && c != '\t') || c == 127) then
           throw new HttpException(s"Not a header: `${shown(text)}`")
         read += Header(text.substring(0, colon), value)

@@ -13,6 +13,7 @@ import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.net.Connection
 import gears.async.streams.net.StreamServer
+import gears.async.tls.SecureConnection
 import gears.async.tls.TlsServer
 
 import java.io.IOException
@@ -42,28 +43,38 @@ object HttpServer:
     *   the most bytes of a request's body, beyond which it is refused (413)
     * @param grace
     *   how long the requests being answered when the server is asked to stop are given to be answered in
+    * @param keepAlive
+    *   how long a client that speaks HTTP/2 may say nothing, while a request of its is being answered, before it is
+    *   asked whether it is there (a ping), and how long it then has to say anything: after which the connection is
+    *   given up, and what was being answered over it is stopped. It is how a client that went without a word is found
+    *   out while a response goes on, as one of events does. With `null`, which is the default, it is not asked
     * @param writeTimeout
     *   how long a client has to take something of what it is sent, each time it is sent some: not how long a response
     *   may take, which is as long as the client goes on reading it. A connection that takes nothing in that time is
-    *   reset, and what was being answered over it stopped. With `null`, a client that stops reading is waited on
+    *   reset, and what was being answered over it stopped; over HTTP/2, a request whose client reads other requests'
+    *   responses and not its own is given up alone (`RST_STREAM`). With `null`, a client that stops reading is waited
+    *   on
     * @param stopWhenGone
     *   whether a request is given up when its client is found to have gone while it is being answered: what answers it
-    *   is cancelled, and nothing is sent. A client is found out by its end of the connection, which is looked for once
-    *   the request's body has been read, or there is none: so a client that ends what it sends and waits to read its
-    *   answer is taken to have gone. If the client disconnects before the server has read the request body, the server
-    *   only notices on its next read or write: read the body before doing slow work. To notice, the server reads the
-    *   client's next request while it answers the current one, but does not answer it early. It is off by default
-    *   because it costs time: each request is answered by a future of its own, which for a request answered at once
-    *   takes about 15% longer on the JVM and 8% longer on Scala Native
+    *   is cancelled, and nothing is sent. Over HTTP/1.1 a client is found out by its end of the connection, which is
+    *   looked for once the request's body has been read, or there is none: so a client that ends what it sends and
+    *   waits to read its answer is taken to have gone. If the client disconnects before the server has read the request
+    *   body, the server only notices on its next read or write: read the body before doing slow work. To notice, the
+    *   server reads the client's next request while it answers the current one, but does not answer it early. It is off
+    *   by default because it costs time: each request is answered by a future of its own, which for a request answered
+    *   at once takes about 15% longer on the JVM and 8% longer on Scala Native. Over HTTP/2 a client says that it gives
+    *   a request up, and that is always heeded
     * @param pipelining
-    *   how many requests of one connection are answered at once, where a client sends one after another without waiting
-    *   for the answers: they are written in the order the requests came in, whichever is ready first. With 1, which is
-    *   the default, they are answered in turn, and a request is not read before the one before it is answered (unless
-    *   `stopWhenGone` is on). A request is never read past the body of the one before it, which is read first; and one
-    *   that asks to be told before it sends its body is answered alone. Each request is then answered by a future of
-    *   its own, which costs time: for a request answered at once, about 15% more on the JVM and 10% more on Scala
-    *   Native when the client sends requests in turn, and about 25% more on both when it sends 16 at once. With it on,
-    *   `stopWhenGone` costs nothing more
+    *   how many requests of one connection that speaks HTTP/1.1 are answered at once, where a client sends one after
+    *   another without waiting for the answers: they are written in the order the requests came in, whichever is ready
+    *   first. With 1, which is the default, they are answered in turn, and a request is not read before the one before
+    *   it is answered (unless `stopWhenGone` is on). A request is never read past the body of the one before it, which
+    *   is read first; and one that asks to be told before it sends its body is answered alone. Each request is then
+    *   answered by a future of its own, which costs time: for a request answered at once, about 15% more on the JVM and
+    *   10% more on Scala Native when the client sends requests in turn, and about 25% more on both when it sends 16 at
+    *   once. With it on, `stopWhenGone` costs nothing more. Over HTTP/2 requests are always answered at once
+    * @param http2Limits
+    *   how much a client that speaks HTTP/2 may send of what asks for nothing, before its connection is ended
     */
   final case class Settings(
       requestTimeout: FiniteDuration = 30.seconds,
@@ -71,7 +82,9 @@ object HttpServer:
       maxHead: Int = 64 * 1024,
       maxBody: Long = Long.MaxValue,
       grace: FiniteDuration = 30.seconds,
+      keepAlive: FiniteDuration | Null = null,
       writeTimeout: FiniteDuration | Null = 60.seconds,
+      http2Limits: Http2Limits = Http2Limits(),
       stopWhenGone: Boolean = false,
       pipelining: Int = 1
   ):
@@ -102,6 +115,13 @@ object HttpServer:
     def quiet(limit: FiniteDuration, shutdown: CancelSignal): Unit =
       idle = true
       if shutdown.isCancelled then alarm.moveTo(System.nanoTime()) else within(limit)
+
+    /** Nothing has come of the connection yet: it is waited on for what it was given before, or not at all if the
+      * server is stopping.
+      */
+    def unasked(shutdown: CancelSignal): Unit =
+      idle = true
+      if shutdown.isCancelled then alarm.moveTo(System.nanoTime())
 
     /** The stage of a connection's requests, answered one at a time, that says what the connection waits for: idle
       * while the next is waited for, within `limit` of the one before it having been answered, and busy, for as long as
@@ -276,9 +296,9 @@ object HttpServer:
       .until(shutdown, settings.grace)
       .foreachDrop
 
-  /** Serves `connection` with `handler`: one request after another, until the client ends the connection or one of them
-    * says it is the last, and then ends its output. `secure` says whether the connection is a secured one, which a
-    * request's scheme is by.
+  /** Serves `connection` with `handler`, speaking HTTP/1.1: one request after another, until the client ends the
+    * connection or one of them says it is the last, and then ends its output. `secure` says whether the connection is a
+    * secured one, which a request's scheme is by.
     */
   private[http] def serveConnection[C^](
       connection: Connection^,
@@ -302,7 +322,7 @@ object HttpServer:
     connection.writeWithin(settings.writeTimeout)
     var served = false
     try
-      serveRequests(new Http1(connection, settings.maxHead), secure, handler, settings, shutdown, session, connection)
+      serveSpoken(connection, secure, handler, settings, shutdown, session)
       served = true
     finally
       // Stopped, or failed: the end of a secured connection is written as it is released, which nothing interrupts,
@@ -311,7 +331,57 @@ object HttpServer:
         val limit = settings.writeTimeout
         if limit == null || limit > Leaving then connection.writeWithin(Leaving)
 
-  private def serveRequests[C^](
+  private def serveSpoken[C^](
+      connection: Connection^,
+      secure: Boolean,
+      handler: HttpHandlerOf[C]^{C},
+      settings: Settings,
+      shutdown: CancelSignal,
+      session: (Session | Null)^
+  )(using Async^): Unit =
+    // HTTP/2 where the client asked for it: as the protocol agreed on as the connection was secured, or, on one that
+    // is not secured, by beginning as HTTP/2 does.
+    val agreed = connection match
+      case secured: SecureConnection => secured.protocol.contains("h2")
+      case _                         => false
+    var seen = Bytes.empty
+    var matching = !secure && !agreed
+    if session != null then session.unasked(shutdown)
+    while matching && seen.size < Http2.Preface.length do
+      val chunk = connection.readOrNull()
+      if session != null then session.idle = false
+      if chunk == null then matching = false
+      else
+        seen = seen ++ chunk
+        matching = Http2.prefaced(seen)
+    if agreed || (matching && seen.size >= Http2.Preface.length) then
+      val http2 = new Http2(connection, client = false, seen, settings.maxHead)
+      http2.pinging(settings.keepAlive)
+      http2.sendingWithin(settings.writeTimeout)
+      http2.limiting(settings.http2Limits)
+      if session != null then session.idle = true
+      http2.stoppable:
+        Async.group:
+          // Beside the serving of it: the client is told when the server is stopping, HTTP/2 having a way to say so
+          // while the connection is used, and goes on with nothing it began after that.
+          Future:
+            shutdown.join()
+            try http2.goAway()
+            catch case _: IOException => ()
+          served2(http2)
+      connection.endOfOutput()
+    else serve1(new Http1(connection, settings.maxHead, seen), secure, handler, settings, shutdown, session, connection)
+
+    def served2(http2: Http2^)(using Async^): Unit =
+      http2.serve(
+        secure,
+        ConnectionInfo.of(connection, "HTTP/2"),
+        handler,
+        settings.maxBody,
+        busy => if session != null then if busy then session.busy() else session.quiet(settings.idleTimeout, shutdown)
+      )
+
+  private def serve1[C^](
       http: Http1^,
       secure: Boolean,
       handler: HttpHandlerOf[C]^{C},
@@ -320,7 +390,7 @@ object HttpServer:
       session: (Session | Null)^,
       connection: Connection^
   )(using Async^): Unit =
-    val info = ConnectionInfo.of(connection)
+    val info = ConnectionInfo.of(connection, "HTTP/1.1")
     if settings.pipelining > 1 || settings.stopWhenGone then
       return pipelined(http, secure, handler, settings, shutdown, session, connection, info)
     // The requests of the connection, each as its head comes: no more once the client has ended it, or the server is
@@ -631,7 +701,7 @@ object HttpServer:
       else response.headers.find(_.name.equalsIgnoreCase("Content-Length")).flatMap(_.value.trim.toLongOption)
     said.filter(_ >= 0).orElse(response.body.length)
 
-  /** The headers that are for whoever speaks HTTP to read and write, and not a handler: how a body is framed, what
+  /** The headers that are for whoever speaks HTTP/1.1 to read and write, and not a handler: how a body is framed, what
     * becomes of the connection, and the host, which a request names as its authority.
     */
   private[http] val Own = Seq("Content-Length", "Transfer-Encoding", "Connection", "Host", "Expect")

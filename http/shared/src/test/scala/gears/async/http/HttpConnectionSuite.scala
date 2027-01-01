@@ -45,9 +45,10 @@ class HttpConnectionSuite extends IoSuite:
           Nil,
           HttpBody.text(s"${peer.address == IpAddress.IPv4Loopback} ${peer.port} ${local.port} $tls")
         )
-      case "/half"  => HttpResponse(200, Nil, failing)
-      case "/dated" => HttpResponse(200, Seq(Header("Date", "then")), HttpBody.text("ok"))
-      case _        => HttpResponse(200, Nil, HttpBody.text("ok"))
+      case "/version" => HttpResponse(200, Nil, HttpBody.text(request.connection.version))
+      case "/half"    => HttpResponse(200, Nil, failing)
+      case "/dated"   => HttpResponse(200, Seq(Header("Date", "then")), HttpBody.text("ok"))
+      case _          => HttpResponse(200, Nil, HttpBody.text("ok"))
 
   private def serving[T](context: TlsContext | Null = null)(
       body: IpSocketAddress => (Scope, Async.Spawn) ?=> T
@@ -61,16 +62,21 @@ class HttpConnectionSuite extends IoSuite:
   private def text(client: HttpClient, request: HttpRequest[HttpBody])(using Async): String = Scope:
     new String(Http1.all(client.send(request).body), "UTF-8")
 
-  test("a handler is told where its request came from, and to") {
+  test("a handler is told where its request came from, and to, whichever version of HTTP it came by") {
     Io.run(using backend):
       serving() { address =>
-        val told =
-          text(HttpClient(), HttpRequest("GET", "http", s"localhost:${address.port}", "/who", Nil, HttpBody.Empty))
-        val Array(loopback, from, to, tls) = told.split(" "): @unchecked
-        assertEquals(loopback, "true", told)
-        assert(from.toInt > 0 && from.toInt != address.port, told)
-        assertEquals(to.toInt, address.port, told)
-        assertEquals(tls, "plain", told)
+        for settings <- Seq(HttpClient.Settings(), HttpClient.Settings(priorKnowledge = true)) do
+          val client = HttpClient(settings = settings)
+          val told = text(client, HttpRequest("GET", "http", s"localhost:${address.port}", "/who", Nil, HttpBody.Empty))
+          val Array(loopback, from, to, tls) = told.split(" "): @unchecked
+          assertEquals(loopback, "true", told)
+          assert(from.toInt > 0 && from.toInt != address.port, told)
+          assertEquals(to.toInt, address.port, told)
+          assertEquals(tls, "plain", told)
+          // And which version that was, which nothing of a connection that is not secured says but how it began.
+          val version =
+            text(client, HttpRequest("GET", "http", s"localhost:${address.port}", "/version", Nil, HttpBody.Empty))
+          assertEquals(version, if settings.priorKnowledge then "HTTP/2" else "HTTP/1.1")
       }
   }
 
@@ -78,22 +84,21 @@ class HttpConnectionSuite extends IoSuite:
     "a handler is told how its request's connection is secured, and has the client's certificate if one was asked for"
   ) {
     Io.run(using backend):
-      def speaking(context: TlsContext): TlsContext = context.protocols("http/1.1")
       def told(server: TlsContext, client: TlsContext): String =
         serving(server) { address =>
           val http = HttpClient(client)
           val all = text(http, HttpRequest("GET", "https", s"localhost:${address.port}", "/who", Nil, HttpBody.Empty))
           all.split(" ").drop(3).mkString(" ")
         }
-      // A protocol is agreed on where both name it.
+      // A server that names no protocols is spoken to in HTTP/1.1, and has agreed on none.
       assertEquals(told(TlsFixtures.localhost, TlsFixtures.trusting), "TLS true - none")
-      assertEquals(told(speaking(TlsFixtures.localhost), speaking(TlsFixtures.trusting)), "TLS true http/1.1 none")
+      assertEquals(told(TlsFixtures.localhost.protocols("h2", "http/1.1"), TlsFixtures.trusting), "TLS true h2 none")
       val certified = told(
-        speaking(TlsFixtures.serverTrustingClients).requiringClientCertificate,
-        speaking(TlsFixtures.clientWithCertificate)
+        TlsFixtures.serverTrustingClients.protocols("h2", "http/1.1").requiringClientCertificate,
+        TlsFixtures.clientWithCertificate
       )
       val Array(version, cipher, protocol, certificate) = certified.split(" "): @unchecked
-      assertEquals((version, cipher, protocol), ("TLS", "true", "http/1.1"), certified)
+      assertEquals((version, cipher, protocol), ("TLS", "true", "h2"), certified)
       assert(certificate.toInt > 100, certified)
   }
 
@@ -191,6 +196,30 @@ class HttpConnectionSuite extends IoSuite:
         assert(over, "it is over")
   }
 
+  test(
+    "a server that is stopped as it answers over HTTP/2 does not wait `writeTimeout` for a client that takes nothing"
+  ) {
+    Io.run(using backend):
+      val (near, far) = pair()
+      val stuck = new Stuck(far)
+      val handler = HttpHandler: _ =>
+        stuck.stuck = true
+        HttpResponse(200, Nil, HttpBody.text("not taken"))
+      val serving = Future(HttpServer.serveConnection(stuck, secure = false, handler))
+      val client = new Http2(near, client = true, Bytes.empty, 64 * 1024)
+      val asking =
+        Future(client.exchange(HttpRequest("GET", "http", "localhost", "/", Nil, HttpBody.Empty)).status)
+      stuck.waits.asFuture.await
+      serving.cancel()
+      val until = System.nanoTime() + 5.seconds.toNanos
+      while serving.poll().isEmpty && System.nanoTime() < until do summon[gears.async.AsyncOperations].sleep(1)
+      val over = serving.poll().nonEmpty
+      stuck.gone.complete(scala.util.Success(())) // or this would wait for it
+      asking.cancel()
+      assert(over, "it is over")
+      assert(stuck.cut, "the client is told that it was cut")
+  }
+
   test("a server that is secured a little at a time, for longer than a connection has, is given up on in time") {
     Io.run(using backend):
       serving(TlsFixtures.localhost) { address =>
@@ -227,7 +256,7 @@ class HttpConnectionSuite extends IoSuite:
       }
   }
 
-  test("a response says when it was made, unless its handler does") {
+  test("a response says when it was made, unless its handler does, whichever version of HTTP it goes by") {
     assertEquals(HttpServer.date(784111777000L), "Sun, 06 Nov 1994 08:49:37 GMT")
     assertEquals(HttpServer.date(0L), "Thu, 01 Jan 1970 00:00:00 GMT")
     assertEquals(HttpServer.date(1709208000999L), "Thu, 29 Feb 2024 12:00:00 GMT")
@@ -235,19 +264,20 @@ class HttpConnectionSuite extends IoSuite:
     assertEquals(HttpServer.date(4102444800000L), "Fri, 01 Jan 2100 00:00:00 GMT")
     Io.run(using backend):
       serving() { address =>
-        val client = HttpClient()
-        def dates(target: String): Seq[String] = Scope:
-          val request = HttpRequest("GET", "http", s"localhost:${address.port}", target, Nil, HttpBody.Empty)
-          val response = client.send(request)
-          Http1.all(response.body)
-          response.headers.filter(_.name.equalsIgnoreCase("Date")).map(_.value)
-        val before = System.currentTimeMillis() / 1000 * 1000
-        val made = dates("/whole")
-        val after = System.currentTimeMillis()
-        assertEquals(made.size, 1)
-        val possible = (before to after by 1000L).map(HttpServer.date)
-        assert(possible.contains(made.head), s"${made.head} is none of $possible")
-        assertEquals(dates("/dated"), Seq("then"))
+        for settings <- Seq(HttpClient.Settings(), HttpClient.Settings(priorKnowledge = true)) do
+          val client = HttpClient(settings = settings)
+          def dates(target: String): Seq[String] = Scope:
+            val request = HttpRequest("GET", "http", s"localhost:${address.port}", target, Nil, HttpBody.Empty)
+            val response = client.send(request)
+            Http1.all(response.body)
+            response.headers.filter(_.name.equalsIgnoreCase("Date")).map(_.value)
+          val before = System.currentTimeMillis() / 1000 * 1000
+          val made = dates("/whole")
+          val after = System.currentTimeMillis()
+          assertEquals(made.size, 1)
+          val possible = (before to after by 1000L).map(HttpServer.date)
+          assert(possible.contains(made.head), s"${made.head} is none of $possible")
+          assertEquals(dates("/dated"), Seq("then"))
       }
   }
 
@@ -336,23 +366,26 @@ class HttpConnectionSuite extends IoSuite:
         serving.cancel()
   }
 
-  test("a server that stops reading a request is given up on by its client") {
+  test("a server that stops reading a request is given up on by its client, whichever version of HTTP it is sent by") {
     Io.run(using backend):
       Scope:
         val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))
-        // One that takes the connection and reads nothing of it.
+        // One that takes each connection and reads nothing of it.
         val silent = Future:
           Scope:
-            val connection = listener.accept()
+            val first = listener.accept()
+            val second = listener.accept()
             summon[gears.async.AsyncOperations].sleep(30000)
         val port = listener.address.asInstanceOf[IpSocketAddress].port
-        val client = HttpClient(settings = HttpClient.Settings(writeTimeout = 200.millis))
-        val body = HttpBody.Streamed(Stream((1 to 16 * 1024)*).map(_ => piece))
-        val began = System.nanoTime()
-        val asked = scala.util.Try(text(client, HttpRequest("POST", "http", s"localhost:$port", "/", Nil, body)))
-        val took = (System.nanoTime() - began).nanos
-        assert(asked.failed.toOption.exists(_.isInstanceOf[TimeoutException]), s"$asked")
-        assert(took >= 150.millis && took < 5.seconds, s"given up after $took")
+        for known <- Seq(false, true) do
+          val settings = HttpClient.Settings(priorKnowledge = known, writeTimeout = 200.millis)
+          val client = HttpClient(settings = settings)
+          val body = HttpBody.Streamed(Stream((1 to 16 * 1024)*).map(_ => piece))
+          val began = System.nanoTime()
+          val asked = scala.util.Try(text(client, HttpRequest("POST", "http", s"localhost:$port", "/", Nil, body)))
+          val took = (System.nanoTime() - began).nanos
+          assert(asked.failed.toOption.exists(_.isInstanceOf[TimeoutException]), s"HTTP/2 $known: $asked")
+          assert(took >= 150.millis && took < 5.seconds, s"HTTP/2 $known: given up after $took")
         silent.cancel()
   }
 
@@ -366,5 +399,21 @@ class HttpConnectionSuite extends IoSuite:
           ending(connection)(1)
         assertEquals(asked("/whole"), "end")
         assertEquals(asked("/half"), "reset")
+      }
+  }
+
+  test("a response that fails when part of it is sent, over HTTP/2, fails its reader, and the connection goes on") {
+    Io.run(using backend):
+      serving() { address =>
+        val client = HttpClient(settings = HttpClient.Settings(priorKnowledge = true))
+        def get(target: String) = HttpRequest("GET", "http", s"localhost:${address.port}", target, Nil, HttpBody.Empty)
+        val half =
+          try
+            text(client, get("/half"))
+            "read whole"
+          catch case e: IOException => "failed"
+        assertEquals(half, "failed")
+        assertEquals(text(client, get("/whole")), "ok")
+        assertEquals(client.opened, 1)
       }
   }

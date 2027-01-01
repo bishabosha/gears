@@ -86,11 +86,12 @@ sealed trait NoBody
 
 case object NoBody extends NoBody
 
-/** What is known of the connection a request came over: where from, and how it is secured, if it is. It is plain data,
-  * and may be kept; what it has not been asked for while the connection was open it can no longer say, and the asking
-  * fails with an `IOException`.
+/** What is known of the connection a request came over: where from, the version of HTTP spoken over it (`HTTP/1.1` or
+  * `HTTP/2`), which is the connection's and not a request's, and how it is secured, if it is. It is plain data, and may
+  * be kept; what it has not been asked for while the connection was open it can no longer say, and the asking fails
+  * with an `IOException`.
   */
-final class ConnectionInfo private[http] (connection: Connection):
+final class ConnectionInfo private[http] (connection: Connection, val version: String):
 
   /** The address the request came to. */
   lazy val localAddress: IpSocketAddress | UnixAddress = connection.localAddress
@@ -106,8 +107,8 @@ final class ConnectionInfo private[http] (connection: Connection):
 
 private[http] object ConnectionInfo:
   /** Of `connection`. Trusted: it is asked only what it is, and not read or written. */
-  def of(connection: Connection^): ConnectionInfo =
-    new ConnectionInfo(caps.unsafe.unsafeAssumePure(connection))
+  def of(connection: Connection^, version: String): ConnectionInfo =
+    new ConnectionInfo(caps.unsafe.unsafeAssumePure(connection), version)
 
 /** How a connection is secured: the version of TLS and the cipher suite, as the library names them, and the application
   * protocol agreed on (ALPN), if any was.
@@ -363,8 +364,8 @@ object HttpBody:
     override private[http] def trailing: Seq[Header] = body.trailing
 
   /** `body`, and after it the headers that `trailers` gives once `body` has been written: what is known only then, as
-    * how it went is, or a sum of it. They are sent in chunks, which a body with trailers always is over HTTP/1.1; to a
-    * client that speaks HTTP/1.0 they are dropped.
+    * how it went is, or a sum of it. They are sent where the message is one that can end with headers: over HTTP/2, and
+    * over HTTP/1.1 in chunks, which a body with trailers is always sent in. Elsewhere (HTTP/1.0) they are dropped.
     */
   final case class Trailed(body: HttpBody^, trailers: () => Seq[Header]) extends HttpBody:
     def length: Option[Long] = None // which is what has it sent in chunks

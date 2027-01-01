@@ -357,8 +357,8 @@ lazy val tls =
     // Tested in memory, and over real sockets: a backend of the platform's, and the testkit's buffers.
     .dependsOn(root, ioPoller % Test, ioTestkit % Test)
 
-// HTTP over the streams' connections, plain or secured (`http`): messages, HTTP/1.1, a server and a client, with
-// nothing of another library's.
+// HTTP over the streams' connections, plain or secured (`http`): messages, HTTP/1.1 and HTTP/2, a server and a client,
+// with nothing of another library's.
 lazy val http =
   crossProject(JSPlatform, JVMPlatform, NativePlatform)
     .crossType(CrossType.Full)
