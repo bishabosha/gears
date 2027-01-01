@@ -1087,10 +1087,10 @@ private[http] final class Http2(
 
   @volatile private var begun = false
 
-  /** Whether a request may be begun on it: it has not ended, nor has its peer said it is leaving. */
   /** How many requests the server takes at once over this connection. */
   def atOnce: Int = peerStreams
 
+  /** Whether a request may be begun on it: it has not ended, nor has its peer said it is leaving. */
   def usable: Boolean = synchronized(failure == null && !finished && peerLeft == Int.MaxValue && nextStream > 0)
 
   /** How many requests are under way on it. */

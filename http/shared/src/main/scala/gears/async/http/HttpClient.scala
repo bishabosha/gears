@@ -30,8 +30,9 @@ import caps.unsafe.unsafeAssumePure
   *   val request = HttpRequest("GET", "https", "example.org", "/", Nil, HttpBody.Empty)
   *   val page = Scope(Http1.all(client.send(request).body))
   * }}}
-  * It speaks HTTP/1.1, and keeps the connection of a request that was answered to its end for the next request to the
-  * same server (`HttpClient.Settings`), for as long as the scope the client was made in.
+  * It speaks HTTP/2 to a server that offers it as a connection is secured, with many requests at once over the one
+  * connection, and HTTP/1.1 to the rest, where it keeps the connection of a request that was answered to its end for
+  * the next request to the same server (`HttpClient.Settings`). It keeps them for as long as the scope it was made in.
   */
 final class HttpClient private (
     tls: TlsClient^,

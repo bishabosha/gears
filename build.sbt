@@ -404,9 +404,9 @@ lazy val http =
     .nativeSettings(tlsNativeLinking)
     .dependsOn(tls % "compile->compile;test->test", ioPoller % Test, ioTestkit % Test)
 
-// A server of HTTP that runs until the process is told to end, and a client: `httpDemoJVM/run server [port]` and
-// `httpDemoJVM/run get <url>...`, the same of `httpDemoNative`, and for Node.js `httpDemoJS/fastLinkJS` and
-// `node <linked>/main.js <command>`.
+// A server of HTTP that runs until the process is told to end, and clients: `httpDemoJVM/run server [port]`,
+// `httpDemoJVM/run get <url>...` and `httpDemoJVM/run talk <url> [message]...`, of a web socket. The same of
+// `httpDemoNative`, and for Node.js `httpDemoJS/fastLinkJS` and `node <linked>/main.js <command>`.
 lazy val httpDemo =
   crossProject(JSPlatform, JVMPlatform, NativePlatform)
     .crossType(CrossType.Full)

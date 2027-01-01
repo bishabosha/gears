@@ -25,14 +25,14 @@ enum WebSocketMessage:
   case Text(text: String)
   case Binary(bytes: Array[Byte])
 
-/** What went wrong with a web socket, with the code that says so to the other end (1002 for what is not the protocol,
-  * 1007 for text that is not text, 1009 for a message too long, 1006 for a connection that just ended).
-  */
 /** A ping or a pong, as a socket received it: what whoever asks to see them is given (`WebSocket.receiveAny`). */
 enum WebSocketControl:
   case Ping(payload: Array[Byte])
   case Pong(payload: Array[Byte])
 
+/** What went wrong with a web socket, with the code that says so to the other end (1002 for what is not the protocol,
+  * 1007 for text that is not text, 1009 for a message too long, 1006 for a connection that just ended).
+  */
 final class WebSocketException(message: String, val code: Int) extends IOException(message)
 
 /** A web socket (RFC 6455): messages each way over one connection, for as long as both ends want.
