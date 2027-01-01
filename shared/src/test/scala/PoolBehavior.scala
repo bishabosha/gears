@@ -327,4 +327,23 @@ class PoolBehavior extends munit.FunSuite {
       val refused = left.awaitResult.isFailure
       assert(refused)
   }
+
+  test("those released together are all waited for, though one of them fails to close") {
+    Async.fromSync:
+      val log = Log()
+      Scope:
+        val pool = Pool[String, String](idle = Duration.Zero, kept = 2): key =>
+          val name = log.open(key)
+          // The first fails at once, and the other takes its time.
+          Scope.defer(if name == "a1" then throw java.io.IOException("not closed") else AsyncOperations.sleep(50))
+          name
+        Scope:
+          // Given back the last first, and so the one that fails is the first of those to be closed.
+          pool.lease("a").keep()
+          pool.lease("a").keep()
+        assertEquals(log.entries, Vector("open a1", "open a2"))
+        // Idle for too long now, both of them.
+        Scope(pool.lease("a")): Unit
+        assertEquals(log.entries.take(4).toSet, Set("open a1", "open a2", "close a1", "close a2"))
+  }
 }
