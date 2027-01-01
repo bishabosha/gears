@@ -456,6 +456,37 @@ class GearsServerSuite extends IoSuite:
       }
   }
 
+  /** A server of the one web socket, and a client's end of it. */
+  private def socketOf[T](
+      pipe: Stream[String] => Stream[String],
+      settings: HttpServer.Settings = HttpServer.Settings()
+  )(body: WebSocket => Async.Spawn ?=> T)(using Io[backend.Interface], Async.Spawn): T = Scope:
+    val piped = endpoint.get
+      .in("piped")
+      .out(webSocketBody[String, CodecFormat.TextPlain, String, CodecFormat.TextPlain](GearsStreams))
+      .gearsLogicSuccess(_ => pipe)
+    val binding = GearsServer().port(0).settings(settings).addEndpoint(piped).start()
+    Scope(body(WebSocket.connect(HttpClient(), s"ws://localhost:${binding.port}/piped")))
+
+  test("what a web socket is sent before it is closed is answered before the closing is") {
+    Io.run(using backend):
+      val told = Future.Promise[Unit]()
+      // The endpoint has not answered when the client closes: it is told to only after that has come.
+      val slow: Stream[String] => Stream[String] = _.map { word =>
+        told.asFuture.await
+        word.reverse
+      }
+      socketOf(slow) { socket =>
+        socket.sendText("abc")
+        socket.close(1000, "enough")
+        val answers = Future(List(socket.receive(), socket.receive()))
+        AsyncOperations.sleep(200)
+        told.complete(scala.util.Success(()))
+        assertEquals(answers.await, List(Text("cba"), null))
+        assertEquals(socket.closedWith, Some((1000, "enough")))
+      }
+  }
+
   test("a body of several parts is read into its parts, and made of them") {
     Io.run(using backend):
       serving() { port =>
