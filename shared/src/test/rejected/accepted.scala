@@ -28,4 +28,4 @@ def test(using Async^): Unit =
   val reads: Stream[Int] = Stream.scoped { val c = open(); Stream(1, 2).map(i => c.read() + i) }
   println((Stream(0) ++ reads).runToList)
   // Futures that go on until the scope ends.
-  println(Scope { val spawn = Scope.spawning(); Future(1)(using spawn, spawn).await })
+  println(Scope(Future(1).await))

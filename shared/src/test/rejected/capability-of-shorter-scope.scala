@@ -12,6 +12,6 @@ class Over(under: Cap) extends caps.SharedCapability:
   def use(): Int = under.use()
 def cap()(using s: Scope^, a: Async^): Cap^{s} = Scope.bracket(new Cap(1))(_ => ())
 
-def test(using s: Scope^, a: Async^): Over^{s} = Scope.allowing[{s}]:
+def test(using s: Scope^, a: Async^): Over^{s} = Scope[{s, a}]:
   val short = cap()
   Scope.bracket(using s)(new Over(short))(_ => ())

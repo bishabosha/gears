@@ -15,5 +15,5 @@ class Server(val first: Connection^, val second: Connection^):
 def open()(using s: Scope^, a: Async^): Connection^{s} = Scope.bracket(Connection())(_.close())
 
 def test(using Async^): Unit =
-  val spawn = Scope(Scope.spawning())
+  val spawn = Scope { (_, spawn) ?=> spawn }
   println(Future(1)(using spawn, spawn).await)

@@ -7,6 +7,7 @@ import gears.async.io.Io
 import gears.async.io.Slot
 import gears.async.streams.Buffers
 import gears.async.streams.Bytes
+import gears.async.streams.Kept
 import gears.async.streams.Scope
 import gears.async.streams.Stream
 import gears.async.streams.StreamApp
@@ -188,7 +189,7 @@ private[net] object DatagramSocket:
       receiveOp: (H^, ByteBuffer^, Slot[Address]) -> io.Op,
       sendOp: (H^, ByteBuffer^, Address) -> io.Op
   )(using s: Scope^, a: Async^): DatagramSocket[Address]^{s, buffers} =
-    Scope.borrowing(buffers.scope):
+    Kept.borrowing(buffers.scope):
       val its = parts(buffers)(open, close)
       val sender = Slot[Address]() // each packet's, written alongside the packet
       val receiveNext = its.receiver(receiveOp(its.socket, _, sender))
@@ -211,7 +212,7 @@ private[net] object DatagramSocket:
       receiveOp: (H^, ByteBuffer^) -> io.Op,
       sendOp: (H^, ByteBuffer^) -> io.Op
   )(using s: Scope^, a: Async^): ConnectedDatagramSocket[Address]^{s, buffers} =
-    Scope.borrowing(buffers.scope):
+    Kept.borrowing(buffers.scope):
       val its = parts(buffers)(open, close)
       val receiveNext = its.receiver(receiveOp(its.socket, _))
       new ConnectedDatagramSocket[Address]:

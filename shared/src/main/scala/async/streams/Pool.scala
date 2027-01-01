@@ -38,11 +38,12 @@ import caps.unsafe.{unsafeAssumePure, untrackedCaptures}
 sealed abstract class Pool[K, R] private (idle: FiniteDuration, kept: Int, capacity: R -> Int):
   import Pool.*
 
-  /** Opens a resource for `key`, in a scope of its own, which lives in a future of the pool's: see `Scope.keptIn`. */
-  protected def open(key: K)(using Async^): (R, Future[Unit])
+  /** Opens a resource for `key`, in a scope of its own, to be ended by the pool or with it. */
+  protected def open(key: K)(using Async^): Kept[R]
 
-  /** A resource, and the future it lives in. Guarded by the pool's lock. */
-  private final class Entry(val value: R, val living: Future[Unit]):
+  /** A resource, open until it is ended. Guarded by the pool's lock. */
+  private final class Entry(val resource: Kept[R]):
+    def value: R = resource.value
     @untrackedCaptures var users = 1 // current leases
     @untrackedCaptures var since = 0L // nanoTime when it became idle
     @untrackedCaptures var broken = false // returned without `keep`: not leased again, released by its last user
@@ -70,10 +71,12 @@ sealed abstract class Pool[K, R] private (idle: FiniteDuration, kept: Int, capac
     if slot.leases == 0 && slot.entries.isEmpty then slots.remove(slot.key)
   }
 
-  /** Has the resources of `living` released, and waits until they are. */
-  private def close(living: List[Future[Unit]])(using Async^): Unit =
-    try Scope.end(living)
-    catch case NonFatal(_) => () // no user left to report it to
+  /** Has the resources of `entries` closed, and waits until they are. */
+  private def close(entries: List[Entry])(using Async^): Unit =
+    entries.foreach(_.resource.cancel())
+    entries.foreach: entry =>
+      try entry.resource.end()
+      catch case NonFatal(_) => () // no user left to report it to
 
   /** Leases an entry there is, one leased already that has room, else the most recently returned idle one: or waits for
     * the one being opened, and looks again. If there is neither it leases a new one, for others to wait for. Releases
@@ -98,7 +101,7 @@ sealed abstract class Pool[K, R] private (idle: FiniteDuration, kept: Int, capac
       if mine != null && !slot.single then slot.opening = mine
       (found, ahead, mine, stale)
     }
-    close(stale.map(_.living))
+    close(stale)
     if found != null then (found, true)
     else if mine != null then
       val made =
@@ -114,8 +117,7 @@ sealed abstract class Pool[K, R] private (idle: FiniteDuration, kept: Int, capac
 
   /** Leases a new entry. */
   private def make(slot: Slot)(using Async^): Entry =
-    val (value, life) = open(slot.key)
-    val entry = new Entry(value, life)
+    val entry = new Entry(open(slot.key))
     synchronized {
       slot.single = capacity(entry.value) <= 1
       if !slot.single then slot.entries = entry :: slot.entries
@@ -139,7 +141,7 @@ sealed abstract class Pool[K, R] private (idle: FiniteDuration, kept: Int, capac
         extra
     }
     leave(slot)
-    close(extra.map(_.living))
+    close(extra)
 
   /** Leases a resource for `key` until the scope ends: a leased one with spare capacity, else the most recently
     * returned idle one, else a new one. `fresh` forces a new one. On return it is kept if `keep` was called, and
@@ -224,7 +226,6 @@ object Pool:
     val opening = open
     Scope.extend[{C}]: own ?=>
       new Pool[K, R](idle, kept, capacity) {
-        protected def open(key: K)(using Async^): (R, Future[Unit]) = Scope.keptIn[R](own): keep =>
-          // Unchecked: a resource stays in the scope it is opened in, and what it is made of outlasts the pool.
-          Scope.run[{C}](keep(unsafeAssumePure(opening(key))))
+        // Unchecked: a resource stays in the scope it is opened in, and what it is made of outlasts the pool.
+        protected def open(key: K)(using Async^): Kept[R] = Kept.open[{C}, R](own)(unsafeAssumePure(opening(key)))
       }

@@ -1,3 +1,5 @@
+package gears.async.streams
+
 import gears.async.Async
 import gears.async.AsyncOperations.sleep
 import gears.async.Future
@@ -289,7 +291,7 @@ class StreamScopeBehavior extends munit.FunSuite {
       Scope:
         log.open("a")
         Async.group:
-          val spawn = Scope.spawning()
+          val spawn = summon[Scope].spawn
           Future {
             begun.complete(Success(()))
             go.await
@@ -310,7 +312,7 @@ class StreamScopeBehavior extends munit.FunSuite {
       val ended = AtomicBoolean()
       val user = Future:
         Scope:
-          val spawn = Scope.spawning()
+          val spawn = summon[Scope].spawn
           Future {
             begun.complete(Success(()))
             try sleep(60_000)

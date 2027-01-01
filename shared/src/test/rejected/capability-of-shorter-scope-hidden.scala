@@ -14,6 +14,6 @@ def cap()(using s: Scope^, a: Async^): Cap^{s} = Scope.bracket(new Cap(1))(_ => 
 
 def hide(c: Cap): Over^ = new Over(c)
 
-def test(using s: Scope^, a: Async^): Over^{s} = Scope.allowing[{s}]:
+def test(using s: Scope^, a: Async^): Over^{s} = Scope[{s, a}]:
   val short = cap()
   Scope.bracket(using s)(hide(short))(_ => ())
