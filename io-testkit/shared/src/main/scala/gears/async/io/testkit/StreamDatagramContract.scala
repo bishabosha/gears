@@ -227,18 +227,21 @@ trait StreamDatagramContract extends ContractSuite {
     }
   }
 
-  test("a client's socket is not opened in a scope that ends after the client's") {
+  test("a client's socket in a scope that ends after the client's is closed with that, and then fails") {
     running { io ?=>
       Scope { (outer, _) ?=>
         val peer = udp.bind(loopback)
-        Scope {
-          val client = udp.client(1)
-          val longer = scala.util.Try(client.connect(peer.address)(using outer))
-          assert(longer.failed.toOption.exists(_.isInstanceOf[IllegalStateException]), s"connected: $longer")
-          client.connect(peer.address).send(packet("its own")) // which has room for one
+        val socket = Scope {
+          val socket = udp.client(1).connect(peer.address)(using outer)
+          socket.send(packet("early"))
+          socket
         }
-        val heard = peer.receive()
-        assertEquals(message(heard.bytes), "its own")
+        val early = peer.receive()
+        assertEquals(message(early.bytes), "early")
+        val sent = scala.util.Try(socket.send(packet("late")))
+        assert(sent.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"sent: $sent")
+        val received = scala.util.Try(socket.receive())
+        assert(received.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"received: $received")
       }
     }
   }

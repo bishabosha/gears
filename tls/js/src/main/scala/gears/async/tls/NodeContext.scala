@@ -20,8 +20,10 @@ private[tls] abstract class NodeContext(using Opening^) extends Context:
       a: Async^
   ): SecureConnection^{s, under, this}
 
-  final def secure[X^ >: {this}](under: Connection^, serverName: String | Null, pool: (Buffers | Null)^{X})(using
+  final def secure[X^ >: {this}](under: Connection^, serverName: String | Null, pool: Buffers^{X})(using
       io: Io[Interface],
       s: Scope.Of[X]^,
       a: Async^
-  ): SecureConnection^{s, under, pool, this} = opened(under, serverName)
+  ): SecureConnection^{s, under, pool, this} = pool.extend[{under, pool, this}]:
+    pool.hold(): Unit // of no buffers: for how many there may be at once
+    opened(under, serverName)

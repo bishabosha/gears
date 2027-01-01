@@ -248,14 +248,15 @@ private[tls] object Secured:
     */
   private val Notice: FiniteDuration = 2.seconds
 
-  /** `under` secured by an engine over a set of the buffers of `pool`, held for as long as the connection is: the
-    * engine is the connection's own, released after it when the scope ends, or at once if the handshake fails.
+  /** `under` secured by an engine over a set of the buffers of `pool`, held for as long as the connection is, which
+    * ends with the pool where that is first: the engine is the connection's own, released after it when the scope ends,
+    * or at once if the handshake fails.
     */
   def opened[X^, Y^ <: {X}](under: Connection^, pool: Buffers^{Y})(
       make: (Buffers.Set^, Opening^) ->{Y} Engine
   )(using
       io: Io[Interface]
-  )(using s: Scope.Of[X]^, a: Async^): SecureConnection^{s, under, Y} = Scope.extending[{under, Y}]:
+  )(using s: Scope.Of[X]^, a: Async^): SecureConnection^{s, under, Y} = pool.extend[{under, Y}]:
     val set = pool.hold()
     val engine = Scope.open(make(set, summon))
     // Made of `under`, which may end before the scope: `release` bears that, a peer it cannot tell is not told.

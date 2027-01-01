@@ -91,14 +91,13 @@ trait Connection extends ByteSource with ByteSink:
 
 object Connection:
 
-  /** A connection over the socket `open` opens, closed gracefully when the scope ends, reading into and writing from a
-    * set of two of `buffers`, held until then.
+  /** A connection over the socket `open` opens, closed gracefully when the scope ends, or `buffers` do, reading into
+    * and writing from a set of two of them, held until then.
     */
   private[net] def opened(using
       io: Io[StreamSockets]
   )(buffers: Buffers^)(open: Async^ ?=> io.ops.Connection)(using s: Scope^, a: Async^): Connection^{s, buffers} =
-    buffers.mustOutlast(s) // before there is a socket
-    Scope.extend:
+    buffers.extend:
       // How it is to be closed: 0 as one whose peer is told its end and heard to its own, 1 at once, 2 with a reset.
       val leaving = AtomicInteger(0)
       val reads = Semaphore(1) // whose turn it is to read: closing it takes one too

@@ -177,7 +177,6 @@ object Async extends AsyncImpl:
   private[async] def withNewCompletionGroup[T](group: CompletionGroup)(body: Async.Spawn ?=> T)(using
       async: Async
   ): T =
-    if group.within == null then group.within = async.group
     val result =
       try body(using async.withGroup(group))
       catch

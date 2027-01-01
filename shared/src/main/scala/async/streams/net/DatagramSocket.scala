@@ -188,7 +188,7 @@ private[net] object DatagramSocket:
       receiveOp: (H^, ByteBuffer^, Slot[Address]) -> io.Op,
       sendOp: (H^, ByteBuffer^, Address) -> io.Op
   )(using s: Scope^, a: Async^): DatagramSocket[Address]^{s, buffers} =
-    Scope.extend:
+    buffers.extend:
       val its = parts(buffers)(open, close)
       val sender = Slot[Address]() // each packet's, written alongside the packet
       val receiveNext = its.receiver(receiveOp(its.socket, _, sender))
@@ -211,7 +211,7 @@ private[net] object DatagramSocket:
       receiveOp: (H^, ByteBuffer^) -> io.Op,
       sendOp: (H^, ByteBuffer^) -> io.Op
   )(using s: Scope^, a: Async^): ConnectedDatagramSocket[Address]^{s, buffers} =
-    Scope.extend:
+    buffers.extend:
       val its = parts(buffers)(open, close)
       val receiveNext = its.receiver(receiveOp(its.socket, _))
       new ConnectedDatagramSocket[Address]:

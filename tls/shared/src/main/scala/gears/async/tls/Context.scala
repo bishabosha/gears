@@ -16,10 +16,10 @@ import language.experimental.captureChecking
 private[tls] abstract class Context(using Opening^) extends Resource:
 
   /** `under` secured: a client's connection to the server `serverName`, a server's with none. The handshake is done
-    * here, and the connection ended with the scope. `pool` is what it has its buffers of, which is closed before this
-    * is released: `null` where the platform's library keeps its own.
+    * here, and the connection ended with the scope. `pool` is what it has its buffers of, which ends before this is
+    * released, and closes the connection as it does.
     */
-  def secure[X^ >: {this}](under: Connection^, serverName: String | Null, pool: (Buffers | Null)^{X})(using
+  def secure[X^ >: {this}](under: Connection^, serverName: String | Null, pool: Buffers^{X})(using
       io: Io[Interface],
       s: Scope.Of[X]^,
       a: Async^

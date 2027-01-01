@@ -123,30 +123,7 @@ class BuffersBehavior extends munit.FunSuite {
     })
   }
 
-  /** Whether `body` is refused, as what it opens would outlive what it is opened with. */
-  private def refused(body: => Any): Boolean = scala.util.Try(body) match
-    case scala.util.Failure(e: IllegalStateException) => true
-    case other                                        => false
-
   private def pool()(using Scope, Async): Buffers = Buffers.open(16, sets = 1, perSet = 1)(ByteBuffer.allocate)
-
-  test("a set is not held by a scope that may outlive the pool, wherever it is asked for, and the pool is as it was") {
-    Async.fromSync(Scope { (outer, going) ?=>
-      val left = Scope {
-        val own = pool()
-        val longer = refused(own.hold()(using outer))
-        // A future of the longer scope's, with a scope of its own.
-        val future = Future(refused(Scope(own.hold())))(using going, going).await
-        // Opened together in the longer scope, where the pool is not.
-        val together = refused(Scope.extend(own.hold())(using outer))
-        assertEquals((longer, future, together), (true, true, true))
-        assertEquals(Scope(own.hold()(0).capacity), 16)
-        own
-      }
-      val late = refused(Scope(left.hold()))
-      assert(late, "held after the pool had ended")
-    })
-  }
 
   test("a set is held by any scope within the pool's, however it is come by") {
     Async.fromSync(Scope {
@@ -163,22 +140,6 @@ class BuffersBehavior extends munit.FunSuite {
     })
   }
 
-  test("a pool opened with others in one scope's stead is that scope's, and not before") {
-    Async.fromSync(Scope { (outer, _) ?=>
-      var early = false
-      val own = Scope.extend {
-        Scope.extend {
-          val own = pool()
-          early = refused(own.hold()(using outer))
-          assertEquals(Scope(own.hold()(0).capacity), 16)
-          own
-        }
-      }
-      assert(early, "held for longer by the scope that the pool was not yet of")
-      assertEquals(own.hold()(0).capacity, 16)
-    })
-  }
-
   test("what is done as a scope ends may hold a set of a pool that is there still") {
     var held = 0
     Async.fromSync(Scope {
@@ -187,6 +148,95 @@ class BuffersBehavior extends munit.FunSuite {
       Scope { Scope.defer { held = held + Scope(own.hold()(0).capacity) } }
     })
     assertEquals(held, 32)
+  }
+
+  test("what is open over a set in a scope that ends later is closed as the pool ends, before its memory is freed") {
+    Async.fromSync:
+      val order = java.util.concurrent.ConcurrentLinkedQueue[String]()
+      Scope { (outer, _) ?=>
+        val (left, set) = Scope {
+          Scope.defer { order.add("freed"): Unit }
+          val left = pool()
+          val set = left.extend {
+            val set = left.hold()
+            Scope.defer { set(0).put(1.toByte); order.add("closed"): Unit }
+            set
+          }(using outer)
+          assertEquals(set(0).capacity, 16)
+          (left, set)
+        }
+        assertEquals(order.toArray.toList, List[AnyRef]("closed", "freed"))
+        val used = scala.util.Try(set(0))
+        assert(used.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"used: $used")
+        val late = scala.util.Try(left.extend(left.hold()))
+        assert(late.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"held: $late")
+      }
+      assertEquals(order.size, 2) // and is not closed again
+  }
+
+  test("a pool that ends closes all that is open over its sets, also where closing some of it fails") {
+    Async.fromSync:
+      val order = java.util.concurrent.ConcurrentLinkedQueue[String]()
+      Scope { (outer, _) ?=>
+        val ended = scala.util.Try(Scope {
+          Scope.defer { order.add("freed"): Unit }
+          val own = Buffers.open(16, sets = 3, perSet = 1)(ByteBuffer.allocate)
+          for _ <- 1 to 3 do
+            own.extend {
+              own.hold(): Unit
+              Scope.defer { order.add("closed"); throw new IllegalStateException("its own") }
+            }(using outer)
+        })
+        assertEquals(order.toArray.toList, List[AnyRef]("closed", "closed", "closed", "freed"))
+        assertEquals(ended.failed.map(_.getMessage), Success("its own"))
+      }
+  }
+
+  test("a pool that ends closes what is open over its sets all at once: a slow one keeps no other waiting") {
+    Async.fromSync:
+      Scope { (outer, _) ?=>
+        val closing = List.fill(2)(Future.Promise[Unit]())
+        val late = new java.util.concurrent.atomic.AtomicInteger
+        Scope {
+          val own = Buffers.open(16, sets = 2, perSet = 1)(ByteBuffer.allocate)
+          for (mine, other) <- closing.zip(closing.reverse) do
+            own.extend {
+              own.hold(): Unit
+              Scope.defer {
+                mine.complete(Success(()))
+                // The other's close, which is to have begun too.
+                for _ <- 1 to 200 if other.poll().isEmpty do sleep(10)
+                if other.poll().isEmpty then late.incrementAndGet(): Unit
+              }
+            }(using outer)
+        }
+        assertEquals(late.get, 0)
+      }
+  }
+
+  test("what is being opened over a set as the pool ends is stopped, and its set given back before memory is freed") {
+    Async.fromSync:
+      val order = java.util.concurrent.ConcurrentLinkedQueue[String]()
+      Scope { (_, going) ?=>
+        val opening = Scope {
+          Scope.defer { order.add("freed"): Unit }
+          val own = pool()
+          val held = Future.Promise[Unit]()
+          val opening = Future(Scope {
+            own.extend {
+              val set = own.hold()
+              Scope.defer { set(0).put(1.toByte); order.add("closed"): Unit }
+              held.complete(Success(()))
+              sleep(60000)
+            }
+          })(using going, going)
+          held.asFuture.await
+          opening
+        }
+        assertEquals(order.toArray.toList, List[AnyRef]("closed", "freed"))
+        val stopped = opening.awaitResult.isFailure
+        assert(stopped)
+      }
   }
 
   test("a pool that ends waits for a set that is held by a future nothing else waits for") {

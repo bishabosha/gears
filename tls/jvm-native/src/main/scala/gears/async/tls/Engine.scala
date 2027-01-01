@@ -94,11 +94,9 @@ private[tls] abstract class EngineContext(using Opening^) extends Context:
     */
   def engine(serverName: String | Null, buffers: Buffers.Set^)(using Opening^): Engine
 
-  final def secure[X^ >: {this}](under: Connection^, serverName: String | Null, pool: (Buffers | Null)^{X})(using
+  final def secure[X^ >: {this}](under: Connection^, serverName: String | Null, pool: Buffers^{X})(using
       io: Io[Interface],
       s: Scope.Of[X]^,
       a: Async^
   ): SecureConnection^{s, under, pool, this} =
-    pool match
-      case buffers: Buffers => Secured.opened[X, {this, pool}](under, buffers)(engine(serverName, _)(using _))
-      case null             => throw new IllegalStateException("An engine has buffers")
+    Secured.opened[X, {this, pool}](under, pool)(engine(serverName, _)(using _))
