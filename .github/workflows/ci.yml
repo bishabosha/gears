@@ -38,7 +38,7 @@ jobs:
         java-version: 21
     - uses: sbt/setup-sbt@v1
     - name: Test
-      run: sbt rootJVM/test
+      run: sbt 'rootJVM/test; streamsOxJVM/test; streamsReactive/test'
   # The I/O interface's contracts over the reference backend on the JVM; the testkit, which a backend on any platform
   # runs, compiled for the other two.
   test-io:
@@ -120,7 +120,7 @@ jobs:
       run: sudo apt-get install clang libstdc++-12-dev libgc-dev
     - name: Test
       # Restart the server so the next invocation picks up GC_MAXIMUM_HEAP_SIZE.
-      run: sbt 'rootNative/test; shutdown'
+      run: sbt 'rootNative/test; streamsOxNative/test; shutdown'
     - name: Stress Test with Lower Memory
       run: env GC_MAXIMUM_HEAP_SIZE=256M sbt 'rootNative/testOnly StressTest'
   test-js:
