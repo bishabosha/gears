@@ -150,28 +150,79 @@ class BuffersBehavior extends munit.FunSuite {
     assertEquals(held, 32)
   }
 
-  test("a pool that ends waits for a set that is held by a future nothing else waits for") {
-    Async.fromSync(Scope {
+  test("a pool that ends with a set held still stops its holder, takes the set back, and says so") {
+    Async.fromSync:
       val order = java.util.concurrent.ConcurrentLinkedQueue[String]()
+      Scope { (longer, _) ?=>
+        var stray: Buffers.Set | Null = null
+        val ended = scala.util.Try(Scope {
+          Scope.defer { order.add("freed"): Unit }
+          val set = pool().hold()(using longer)
+          set.stoppedBy { order.add("stopped"): Unit }
+          assertEquals(set(0).capacity, 16)
+          stray = set
+        })
+        assert(ended.failed.toOption.exists(_.isInstanceOf[IllegalStateException]), s"the pool's end: $ended")
+        assertEquals(order.toArray.toList, List[AnyRef]("stopped", "freed"))
+        val used = scala.util.Try(stray.nn(0))
+        assert(used.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"used: $used")
+      }
+      assertEquals(order.size, 2) // and its own scope gives nothing back again
+  }
+
+  test("a pool that ends with sets held still stops each holder, also where stopping one fails") {
+    Async.fromSync:
+      val order = java.util.concurrent.ConcurrentLinkedQueue[String]()
+      Scope { (longer, _) ?=>
+        val ended = scala.util.Try(Scope {
+          Scope.defer { order.add("freed"): Unit }
+          val own = Buffers.open(16, sets = 3, perSet = 1)(ByteBuffer.allocate)
+          for at <- 1 to 3 do
+            own
+              .hold()(using longer)
+              .stoppedBy:
+                order.add("stopped")
+                if at == 2 then throw new java.io.IOException("not this one")
+        })
+        val failure = ended.failed.toOption
+        assert(failure.exists(_.isInstanceOf[IllegalStateException]), s"the pool's end: $ended")
+        assertEquals(failure.toList.flatMap(_.getSuppressed.toList.map(_.getMessage)), List("not this one"))
+        assertEquals(order.toArray.toList, List[AnyRef]("stopped", "stopped", "stopped", "freed"))
+      }
+  }
+
+  test("whoever says how it is stopped once its pool has ended is told there is nothing to stop") {
+    Async.fromSync:
+      Scope { (longer, _) ?=>
+        var stray: Buffers.Set | Null = null
+        val ended = scala.util.Try(Scope { stray = pool().hold()(using longer) })
+        assert(ended.failed.toOption.exists(_.isInstanceOf[IllegalStateException]), s"the pool's end: $ended")
+        val late = scala.util.Try(stray.nn.stoppedBy(()))
+        assert(late.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"late: $late")
+      }
+  }
+
+  test("a pool that ends takes back a set that is held by a future nothing else waits for, which then fails") {
+    Async.fromSync(Scope {
       val holding = Future.Promise[Unit]()
-      val left = Scope {
-        Scope.defer { order.add("freed"): Unit }
+      var left: Future[Unit] | Null = null
+      val ended = scala.util.Try(Scope {
         val own = pool()
-        val left = Future {
+        val using = Future {
           Scope {
             val set = own.hold()
             holding.complete(Success(()))
             sleep(50)
-            set(0).put(1.toByte)
-            order.add("used"): Unit
+            set(0).put(1.toByte): Unit
           }
         }
-        left.unlink()
+        using.unlink()
+        left = using
         holding.asFuture.await
-        left
-      }
-      assertEquals(order.toArray.toList, List[AnyRef]("used", "freed"))
-      left.await
+      })
+      assert(ended.failed.toOption.exists(_.isInstanceOf[IllegalStateException]), s"the pool's end: $ended")
+      val used = left.nn.awaitResult
+      assert(used.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"used: $used")
     })
   }
 

@@ -115,8 +115,12 @@ private[tls] object Platform:
   def clientContext(context: TlsContext)(using Opening): Context =
     val nodeContext = secured(context)
     new NodeContext:
-      def opened(under: Connection, serverName: String | Null)(using Io[Interface], Scope, Async): SecureConnection =
-        NodeSecured.opened(under, client = true, verifying = false) { stream =>
+      def opened(under: Connection, serverName: String | Null, set: Buffers.Set)(using
+          Io[Interface],
+          Scope,
+          Async
+      ): SecureConnection =
+        NodeSecured.opened(under, client = true, verifying = false, set) { stream =>
           val connecting = options(context.offered, nodeContext)
           connecting.socket = stream
           // The name is what the server's certificate is checked against, and what the server is asked for (SNI),
@@ -136,8 +140,12 @@ private[tls] object Platform:
     val byName: Map[String, js.Object] =
       context.named.map((name, identity) => name -> secureContext(context.trusted, Some(identity), context.older))
     new NodeContext:
-      def opened(under: Connection, serverName: String | Null)(using Io[Interface], Scope, Async): SecureConnection =
-        NodeSecured.opened(under, client = false, verifying = context.certified) { stream =>
+      def opened(under: Connection, serverName: String | Null, set: Buffers.Set)(using
+          Io[Interface],
+          Scope,
+          Async
+      ): SecureConnection =
+        NodeSecured.opened(under, client = false, verifying = context.certified, set) { stream =>
           val accepting = options(context.offered, nodeContext)
           accepting.isServer = true
           if byName.nonEmpty then
@@ -191,6 +199,7 @@ private final class NodeSecured(
   private var endedWithPeer = false // the output was ended by the peer's end, as TLS before 1.3 has it
   private var underOutputEnded = false
   private var released = false
+  private var cutting = false // released, or being released
 
   private val stream: js.Dynamic = js.Dynamic.newInstance(NodeStreams.Duplex)(
     js.Dynamic.literal(
@@ -406,8 +415,12 @@ private final class NodeSecured(
   /** Ends the output, if that was not done, and gives Node's socket back. The peer is waited for as on the other
     * platforms: see `Secured`.
     */
-  def release()(using Ending, Async): Unit =
-    if !released then
+  def release()(using Ending, Async): Unit = cut()
+
+  /** Releases it, once: as its scope ends, or before, if the pool that counts it ends first. */
+  def cut()(using Async): Unit =
+    if !cutting then
+      cutting = true
       try
         // Its notice only: the connection underneath is its opener's to end.
         if secured && !outputEnded && failure == null then
@@ -486,11 +499,13 @@ private object NodeSecured:
   /** How long a peer has to take the notice of the end as the connection is released, and what is written before it. */
   private val Notice = scala.concurrent.duration.FiniteDuration(2, "s")
 
-  def opened(under: Connection, client: Boolean, verifying: Boolean)(
+  def opened(under: Connection, client: Boolean, verifying: Boolean, set: Buffers.Set)(
       start: js.Dynamic => js.Dynamic
   )(using Io[Interface], Scope, Async): SecureConnection =
     Scope.extend:
       val secured = Scope.open(new NodeSecured(under, client, verifying, start))
+      // The set is of no buffers, and counts the connections: its pool ending first is a mistake all the same.
+      set.stoppedBy(secured.cut())
       secured.handshake()
       secured
 

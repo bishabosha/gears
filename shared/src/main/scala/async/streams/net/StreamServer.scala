@@ -91,7 +91,7 @@ object StreamServer:
       * Scope(serve(server.accept())) // serves one client
       * }}}
       * The scope is the server's or one within it, and is the one it is called in: the connection reads into the
-      * server's buffers, so it is closed before the server is.
+      * server's buffers, so it is closed before the server is: see `StreamClient.connect`.
       */
     def accept[X^ >: Y]()(using s: (Scope { type C = X })^, a: Async^): Connection^{s, server} = server.take()
 

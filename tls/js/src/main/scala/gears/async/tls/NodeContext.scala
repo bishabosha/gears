@@ -14,7 +14,7 @@ import language.experimental.captureChecking
 private[tls] abstract class NodeContext(using Opening^) extends Context:
 
   /** `under` secured: a client's to the server `serverName`, a server's with none. */
-  def opened(under: Connection^, serverName: String | Null)(using
+  def opened(under: Connection^, serverName: String | Null, set: Buffers.Set^)(using
       io: Io[Interface],
       s: Scope^,
       a: Async^
@@ -25,5 +25,5 @@ private[tls] abstract class NodeContext(using Opening^) extends Context:
       s: (Scope { type C = X })^,
       a: Async^
   ): SecureConnection^{s, under, pool, this} = Scope.extend[{under, pool, this}]:
-    pool.hold(): Unit // of no buffers: for how many there may be at once
-    opened(under, serverName)
+    val set = pool.hold() // of no buffers: for how many there may be at once
+    opened(under, serverName, set)

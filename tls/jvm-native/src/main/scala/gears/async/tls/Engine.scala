@@ -32,9 +32,13 @@ private[tls] abstract class Engine(using Opening^) extends Resource:
   /** Fails with an `IOException` once it has been released: what it was made of is gone, or another's. */
   final def check(): Unit = if released then throw new IOException("The connection has been released")
 
-  final def release()(using Ending^, Async^): Unit = synchronized:
-    released = true
-    free()
+  final def release()(using Ending^, Async^): Unit = cut()
+
+  /** Releases it, once: as its scope ends, or before, if the buffers it is over end first. */
+  final def cut(): Unit = synchronized:
+    if !released then
+      released = true
+      free()
 
   /** Frees what the library holds for it. */
   protected def free(): Unit

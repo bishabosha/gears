@@ -201,31 +201,39 @@ private[tls] final class Secured(engine: Engine^, under: Connection^)(using io: 
     * is being written before it, as long as writes have been given (`writeWithin`), and not for long where they have
     * not: one that takes nothing meanwhile is told by a reset that it was cut.
     */
-  def release()(using Ending^, Async^): Unit =
-    try
-      // Its notice only: the connection underneath is its opener's to end.
-      if locked(!outputEnded) then
-        val had = under.writeLimit
-        val limit = if had == null then Secured.Notice else had
-        under.writeWithin(limit)
-        val mine = sending.acquireWithin(limit)
-        if mine == null then under.reset()
-        else
-          try
-            locked {
-              outputEnded = true
-              engine.end()
-            }
-            flushing()
-          catch
-            case _: IOException      => () // a peer that has gone is not told
-            case _: TimeoutException => under.reset()
-          finally mine.release()
-    finally
-      // Whoever still sends does not end with the scope: it is stopped, and by its turn's end has done with the
-      // engine's buffers.
-      over.cancel()
-      sending.withPermit(())
+  def release()(using Ending^, Async^): Unit = cut()
+
+  private val cutting = Semaphore(1) // it is released once
+  private var wasCut = false // under `cutting`
+
+  /** Releases it, once: as its scope ends, or before, if the buffers its engine is over end first. */
+  def cut()(using Async^): Unit = cutting.withPermit:
+    if !wasCut then
+      wasCut = true
+      try
+        // Its notice only: the connection underneath is its opener's to end.
+        if locked(!outputEnded) then
+          val had = under.writeLimit
+          val limit = if had == null then Secured.Notice else had
+          under.writeWithin(limit)
+          val mine = sending.acquireWithin(limit)
+          if mine == null then under.reset()
+          else
+            try
+              locked {
+                outputEnded = true
+                engine.end()
+              }
+              flushing()
+            catch
+              case _: IOException      => () // a peer that has gone is not told
+              case _: TimeoutException => under.reset()
+            finally mine.release()
+      finally
+        // Whoever still sends does not end with the scope: it is stopped, and by its turn's end has done with the
+        // engine's buffers.
+        over.cancel()
+        sending.withPermit(())
 
   /** For the tests: has the engine do `what`, which nothing of a connection's asks of it, and sends what comes of it.
     */
@@ -260,5 +268,9 @@ private[tls] object Secured:
     val engine = Scope.open(make(set, summon))
     // Made of `under`, which may end before the scope: `release` bears that, a peer it cannot tell is not told.
     val secured = Scope.open[{under}](new Secured(engine, under))
+    // Its buffers ending first is a mistake: it is ended, and its engine released, which then asks nothing of them.
+    set.stoppedBy:
+      try secured.cut()
+      finally engine.cut()
     secured.handshake()
     secured
