@@ -310,6 +310,22 @@ def linkedDemos(linked: Def.Initialize[Task[File]]) =
     Seq(out)
   }.taskValue
 
+// Gears' streams as publishers of Reactive Streams' own interfaces, and those as streams (`streams-reactive`). The
+// interfaces are the JDK's `java.util.concurrent.Flow` under another name, which the core has: so this is only the
+// adapters between the two, for the JVM, where the library is.
+lazy val streamsReactive =
+  project
+    .in(file("streams-reactive"))
+    .settings(
+      name := "gears-streams-reactive",
+      publish / skip := true,
+      scalacOptions += "-release:21",
+      Test / fork := true,
+      libraryDependencies ++= Seq("org.reactivestreams" % "reactive-streams" % "1.0.4", munit % Test),
+      testFrameworks += MUnitFramework
+    )
+    .dependsOn(root.jvm)
+
 // The bench: scenarios over every capability (`io-bench/shared`), run over this branch's backends, the JVM's
 // (`ioCapBenchJVM/run`) and the native one (`ioCapBenchNative/nativeLink`), and by `io-bench/compare` over another branch's too.
 // With `SCALA_NATIVE_NIGHTLY=1` the native one is linked with a Scala Native nightly (see project/plugins.sbt).
