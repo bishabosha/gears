@@ -583,6 +583,33 @@ class TlsSuite extends OverBackend with TlsTestSupport:
     val written = scala.util.Try(connection.write(text("late")))
     assert(written.failed.toOption.exists(_.isInstanceOf[IOException]), s"written: $written")
 
+  test("a client that ends with a connection of its own open in a scope that ends later ends it, and says so") {
+    Io.run(using backend):
+      val io = summon[Io[Interface]]
+      val (near, far) = pair()
+      Scope: (_, going) ?=>
+        val server = Tls.server(localhost)
+        val serving = Future(scala.util.Try(Scope(string(Bytes.wrap(all(server.secure(far)))))))
+        val ended = Scope: (longer, _) ?=>
+          var stray: Connection | Null = null
+          val ending = Future(Scope {
+            val connection = Tls.client(trusting).secure(near, "localhost")(using longer)
+            connection.write(text("early"))
+            stray = connection
+          })(using going, going)
+          val until = System.nanoTime() + 5_000_000_000L
+          while ending.poll().isEmpty && System.nanoTime() < until do io.sleep(10)
+          val ended = ending.poll()
+          if ended.isDefined then fails(stray.nn)
+          ended
+        assert(
+          ended.exists(_.failed.toOption.exists(_.isInstanceOf[IllegalStateException])),
+          s"the client's end: $ended"
+        )
+        val heard = serving.await
+        assertEquals(heard, scala.util.Success("early")) // its peer was told the end
+  }
+
   test("a connection whose scope has ended fails whoever still uses it") {
     Io.run(using backend):
       val (near, far) = pair()

@@ -227,4 +227,34 @@ trait StreamDatagramContract extends ContractSuite {
     }
   }
 
+  test("a client that ends with a socket of its own open in a scope that ends later closes it, and says so") {
+    running { io ?=>
+      Scope { (_, going) ?=>
+        val peer = udp.bind(loopback)(using io)
+        val (ended, sent) = Scope { (longer, _) ?=>
+          var stray: gears.async.streams.net.ConnectedDatagramSocket[IpSocketAddress] | Null = null
+          val ending = Future(Scope {
+            val socket = udp.client(1).connect(peer.address)(using longer)
+            socket.send(packet("early"))
+            stray = socket
+          })(using going, going)
+          val until = System.nanoTime() + 5.seconds.toNanos
+          while ending.poll().isEmpty && System.nanoTime() < until do io.sleep(10)
+          val ended = ending.poll()
+          // Only then: a client that waits for the socket has taken what a send would wait for.
+          val sent = if ended.isEmpty then Failure(new AssertionError("not tried"))
+          else scala.util.Try(stray.nn.send(packet("late")))
+          (ended, sent)
+        }
+        assert(
+          ended.exists(_.failed.toOption.exists(_.isInstanceOf[IllegalStateException])),
+          s"the client's end: $ended"
+        )
+        assert(sent.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"sent: $sent")
+        val early = peer.receive()
+        assertEquals(message(early.bytes), "early")
+      }
+    }
+  }
+
 }

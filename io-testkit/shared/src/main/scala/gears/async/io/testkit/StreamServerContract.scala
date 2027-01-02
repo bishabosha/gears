@@ -882,6 +882,61 @@ trait StreamServerContract extends ContractSuite {
     reading.poll().getOrElse(Failure(new AssertionError(s"nothing came of it in $Limit")))
   }
 
+  test("a client that ends with a connection of its own open in a scope that ends later closes it, and says so") {
+    running { io ?=>
+      Scope { (_, going) ?=>
+        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))(using io)
+        val address = listener.address.asInstanceOf[IpSocketAddress]
+        val peer = Future(scala.util.Try(Scope(listener.accept().readOrNull())))
+        // The scope that ends later, within the one of the futures: so that it ends, and lets go, whatever comes.
+        val (ended, read, written) = Scope { (longer, _) ?=>
+          var stray: Connection | Null = null
+          var reading: Future[Any] | Null = null
+          val ending = Future(Scope {
+            val connection = tcp.client(1).connect(address)(using longer)
+            stray = connection
+            reading = Future(connection.readOrNull(): Any)(using going, going) // under way as the client ends
+            io.sleep(100)
+          })(using going, going)
+          val ended = settled(io, ending)
+          val read = settled(io, reading.nn)
+          val written = scala.util.Try(stray.nn.write(Bytes.encode("late", StandardCharsets.UTF_8)))
+          (ended, read, written)
+        }
+        assert(ended.failed.toOption.exists(_.isInstanceOf[IllegalStateException]), s"the client's end: $ended")
+        read match {
+          case Success(null) | Failure(_: IOException) => ()
+          case other                                   => fail(s"the read: $other")
+        }
+        assert(written.failed.toOption.exists(_.isInstanceOf[IOException]), s"written: $written")
+        val heard = settled(io, peer)
+        assert(heard.isSuccess, s"the peer: $heard")
+      }
+    }
+  }
+
+  test("a server that ends with a connection of its own open in a scope that ends later closes it, and says so") {
+    running { io ?=>
+      Scope { (_, going) ?=>
+        val (ended, read) = Scope { (longer, _) ?=>
+          var stray: Connection | Null = null
+          val ending = Future(Scope {
+            val server = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), 1)(using io)
+            val accepting = Future(server.accept()(using longer))
+            val connected = tcp.connect(server.address.asInstanceOf[IpSocketAddress])
+            stray = accepting.await
+            connected.write(Bytes.encode("early", StandardCharsets.UTF_8))
+          })(using going, going)
+          val ended = settled(io, ending)
+          val read = scala.util.Try(stray.nn.readOrNull())
+          (ended, read)
+        }
+        assert(ended.failed.toOption.exists(_.isInstanceOf[IllegalStateException]), s"the server's end: $ended")
+        assert(read.failed.toOption.exists(_.isInstanceOf[IOException]), s"read: $read")
+      }
+    }
+  }
+
   test("a connection that is being read as its scope ends is closed as any other") {
     running { io ?=>
       Scope {
