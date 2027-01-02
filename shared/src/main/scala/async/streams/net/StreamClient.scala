@@ -27,26 +27,14 @@ import language.experimental.separationChecking
   */
 sealed trait StreamClient[-Address]:
 
-  /** A connection to `address`. It is closed gracefully when the scope ends: its output is ended, and what the peer
-    * still sends is read to its end, so that the peer reads all that was written.
-    */
-  def connect(address: Address)(using s: Scope^, a: Async^): Connection^{s, this}
+  /** As `connect`, in any scope: for who has it that the scope ends no later than the client's. */
+  private[net] def open(address: Address)(using s: Scope^, a: Async^): Connection^{s, this}
 
-  /** A connection to whichever of `addresses` answers first, as Happy Eyeballs has it (RFC 8305 §5): they are tried in
-    * the order given, each begun when the one before it has failed, or has gone `attemptDelay` without connecting,
-    * whichever is first, and when one connects the others are cancelled. Only the one that connects takes buffers, so
-    * the attempts need no room of the client's.
-    *
-    * Fails with the last attempt's `IOException` if none connects, the others' suppressed in it. The whole has
-    * `timeout` to connect in, from when the first attempt is begun: addresses that neither answer nor refuse are given
-    * up on then, the attempts still under way are cancelled, and it fails with an `IOException` that says so, the
-    * failures there were suppressed in it.
-    */
-  def connectFirst(
-      addresses: Seq[Address],
-      attemptDelay: FiniteDuration = StreamClient.AttemptDelay,
-      timeout: FiniteDuration = StreamClient.ConnectTimeout
-  )(using s: Scope^, a: Async^): Connection^{s, this}
+  /** As `connectFirst`, in any scope: as `open` is. */
+  private[net] def openFirst(addresses: Seq[Address], attemptDelay: FiniteDuration, timeout: FiniteDuration)(using
+      s: Scope^,
+      a: Async^
+  ): Connection^{s, this}
 
 object StreamClient:
 
@@ -58,18 +46,54 @@ object StreamClient:
     */
   val ConnectTimeout: FiniteDuration = 30.seconds
 
-  extension (client: StreamClient[IpSocketAddress]^)
-    /** A connection to `port` at `host`, a name or an address: at whichever of its addresses answers first
-      * (`connectFirst`), tried in the order `tcp.resolve` gives them. The name is resolved each time, and its failure
-      * to resolve is the connection's.
+  extension [Address, Y^](client: StreamClient[Address]^{Y})
+
+    /** A connection to `address`. It is closed gracefully when the scope ends: its output is ended, and what the peer
+      * still sends is read to its end, so that the peer reads all that was written.
+      *
+      * The scope is the client's or one within it, and is the one it is called in: the connection reads into the
+      * client's buffers, so it is closed before the client is. A method that is given both says so:
+      * {{{
+      * def dial[X^](client: StreamClient[IpSocketAddress]^{X})(using s: Scope.Of[X]^, a: Async^) =
+      *   client.connect(address) // a Connection^{s, client}
+      * }}}
       */
-    def connect(
+    def connect[X^ >: Y](address: Address)(using s: (Scope { type C = X })^, a: Async^): Connection^{s, client} =
+      client.open(address)
+
+    /** A connection to whichever of `addresses` answers first, as Happy Eyeballs has it (RFC 8305 §5): they are tried
+      * in the order given, each begun when the one before it has failed, or has gone `attemptDelay` without connecting,
+      * whichever is first, and when one connects the others are cancelled. Only the one that connects takes buffers, so
+      * the attempts need no room of the client's.
+      *
+      * Fails with the last attempt's `IOException` if none connects, the others' suppressed in it. The whole has
+      * `timeout` to connect in, from when the first attempt is begun: addresses that neither answer nor refuse are
+      * given up on then, the attempts still under way are cancelled, and it fails with an `IOException` that says so,
+      * the failures there were suppressed in it.
+      */
+    def connectFirst[X^ >: Y](
+        addresses: Seq[Address],
+        attemptDelay: FiniteDuration = AttemptDelay,
+        timeout: FiniteDuration = ConnectTimeout
+    )(using s: (Scope { type C = X })^, a: Async^): Connection^{s, client} =
+      client.openFirst(addresses, attemptDelay, timeout)
+
+    /** For a client of IP addresses, a connection to `port` at `host`, a name or an address: at whichever of its
+      * addresses answers first (`connectFirst`), tried in the order `tcp.resolve` gives them. The name is resolved each
+      * time, and its failure to resolve is the connection's.
+      */
+    def connect[X^ >: Y](
         host: String,
         port: Int,
         attemptDelay: FiniteDuration = AttemptDelay,
         timeout: FiniteDuration = ConnectTimeout
-    )(using io: Io[Resolving], s: Scope^, a: Async^): Connection^{s, client} =
-      client.connectFirst(tcp.resolve(host, port), attemptDelay, timeout)
+    )(using
+        io: Io[Resolving],
+        s: (Scope { type C = X })^,
+        a: Async^,
+        ip: IpSocketAddress <:< Address
+    ): Connection^{s, client} =
+      client.openFirst(tcp.resolve(host, port).map(ip), attemptDelay, timeout)
 
   /** A client whose connections are opened by the op `connect` makes of an address and the slot the socket is put in:
     * what differs between one kind of stream socket and another.
@@ -152,9 +176,9 @@ object StreamClient:
 
       new StreamClient[Address]:
         private val buffers: Buffers^{pool} = pool
-        def connect(address: Address)(using s: Scope^, a: Async^): Connection^{s, this} =
+        private[net] def open(address: Address)(using s: Scope^, a: Async^): Connection^{s, this} =
           Connection.opened(buffers)(socket(address))
-        def connectFirst(
+        private[net] def openFirst(
             addresses: Seq[Address],
             attemptDelay: FiniteDuration,
             timeout: FiniteDuration

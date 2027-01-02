@@ -825,10 +825,10 @@ trait StreamServerContract extends ContractSuite {
 
   test("whoever waits for a connection as the server ends is told at once") {
     running { io ?=>
-      Scope { (outer: Scope, _: Async.Spawn) ?=>
+      Scope {
         val waiting = Scope {
           val server = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))(using io, summon[StreamApp.IoSupport])
-          val waiting = List.fill(2)(Future(server.accept()(using outer)))
+          val waiting = List.fill(2)(Future(Scope(server.accept()): Unit))
           settle(io)
           waiting
         }
@@ -906,32 +906,6 @@ trait StreamServerContract extends ContractSuite {
     }
   }
 
-  test("a connection that is being read as its client ends is closed as any other, and the read fails") {
-    running { io ?=>
-      Scope {
-        val listener = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0))(using io)
-        val address = listener.address.asInstanceOf[IpSocketAddress]
-        val peer = Future(Scope(listener.accept().readOrNull() == null)) // waits for the end that closing tells it of
-        val (longer, spawn) = (summon[Scope], summon[Async.Spawn])
-        var reading: Future[Any] | Null = null
-        val outcome = scala.util.Try(Scope {
-          val connection = tcp.client().connect(address)(using longer)
-          reading = Future(connection.readOrNull(): Any)(using spawn, spawn)
-          io.sleep(100)
-          "ended"
-        })
-        assertEquals(outcome, Success("ended"))
-        val heard = settled(io, peer)
-        assertEquals(heard, Success(true))
-        val read = settled(io, reading.nn)
-        read match {
-          case Success(null) | Failure(_: IOException) => ()
-          case other                                   => fail(s"the read: $other")
-        }
-      }
-    }
-  }
-
   /** `io`, which does `before` ahead of each op it performs, with the op: what comes as an op is about to begin. */
   private def meddled(io: Io[backend.Interface])(before: () => Unit): Io[backend.Interface] { val ops: io.ops.type } =
     new Io[backend.Interface] {
@@ -1001,39 +975,4 @@ trait StreamServerContract extends ContractSuite {
     }
   }
 
-  test(
-    "connections in a scope that ends after their client's, or their server's, are closed with that, and then fail"
-  ) {
-    running { io ?=>
-      // What each does that is asked something of it once its buffers' owner has ended.
-      def ended(connection: Connection)(using Async): Unit = {
-        val read = scala.util.Try(connection.readOrNull())
-        assert(read.failed.toOption.exists(_.isInstanceOf[IOException]), s"read: $read")
-        val written = scala.util.Try(connection.write(Bytes.encode("late", StandardCharsets.UTF_8)))
-        assert(written.failed.toOption.exists(_.isInstanceOf[IOException]), s"written: $written")
-      }
-      Scope { (outer, going) ?=>
-        val (accepted, connected, reading) = Scope {
-          val server = tcp.bind(IpSocketAddress(IpAddress.IPv4Loopback, 0), 1)
-          Scope {
-            val client = tcp.client(1)
-            val accepting = Future(server.accept()(using outer))
-            val connected = client.connect(server.address.asInstanceOf[IpSocketAddress])(using outer)
-            val accepted = accepting.await
-            connected.write(Bytes.encode("early", StandardCharsets.UTF_8))
-            val early = accepted.readOrNull()
-            assertEquals(early.nn.decode(StandardCharsets.UTF_8), "early")
-            // One that is reading as the client ends, and does not end with it.
-            val reading = Future(connected.readOrNull())(using going, going)
-            io.sleep(50)
-            (accepted, connected, reading)
-          }
-        }
-        val read = reading.awaitResult // it had no more to read: the end, or a failure, and not a wait
-        assert(read.isFailure || read == Success(null), s"reading: $read")
-        ended(accepted)
-        ended(connected)
-      }
-    }
-  }
 }

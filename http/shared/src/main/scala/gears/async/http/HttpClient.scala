@@ -51,7 +51,10 @@ final class HttpClient private (
   private[http] def opened: Int = connections.get()
 
   /** A connection to where `request` is to be sent, secured if its scheme is `https`. */
-  private def connect[X^ >: {this}](request: HttpRequest[?])(using s: Scope.Of[X]^, a: Async^): Connection^{s, this} =
+  private def connect[X^ >: {this}](request: HttpRequest[?])(using
+      s: (Scope { type C = X })^,
+      a: Async^
+  ): Connection^{s, this} =
     val secure = HttpClient.secure(request)
     val (host, port) = HttpClient.hostAndPort(request.authority, if secure then 443 else 80)
     connections.incrementAndGet()
@@ -68,7 +71,7 @@ final class HttpClient private (
     * find out which the server speaks, and it speaks HTTP/1.1, that connection is the one.
     */
   private def upgrading[X^ >: {this}](request: HttpRequest[?], protocol: String, keyed: Seq[Header])(using
-      s: Scope.Of[X]^,
+      s: (Scope { type C = X })^,
       a: Async^
   ): HttpClient.Upgraded^{s, this} =
     val secure = HttpClient.secure(request)
@@ -100,10 +103,10 @@ final class HttpClient private (
     else upgradeConnection[X](request, protocol, keyed)
 
   private def upgradeConnection[X^ >: {this}](request: HttpRequest[?], protocol: String, keyed: Seq[Header])(using
-      s: Scope.Of[X]^,
+      s: (Scope { type C = X })^,
       a: Async^
   ): HttpClient.Upgraded^{s, this} =
-    Scope.extending[{this}]:
+    Scope.extend[{this}]:
       val connection = connect[{X, s}](request)
       connection.writeWithin(settings.writeTimeout)
       upgradeOver(new Http1(connection), connection, request, protocol, keyed)
@@ -244,7 +247,7 @@ object HttpClient:
   extension [Y^](client: HttpClient^{Y})
     /** As `upgrading`, in the client's scope or one within it. */
     private[http] def upgrade[X^ >: Y](request: HttpRequest[?], protocol: String, keyed: Seq[Header] = Nil)(using
-        s: Scope.Of[X]^,
+        s: (Scope { type C = X })^,
         a: Async^
     ): Upgraded^{s, client} = client.upgrading[X](request, protocol, keyed)
 

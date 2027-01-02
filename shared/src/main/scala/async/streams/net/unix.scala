@@ -38,7 +38,7 @@ object unix:
       io: Io[UnixStreams],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): Connection^{s} = Scope.extend:
-    client(connections = 1, bufferSize).connect(address)
+    client(connections = 1, bufferSize).open(address)
 
   /** A datagram socket bound to the socket file at `address`, as `udp.bind` is to an IP address. */
   def bindDatagram(address: UnixAddress, maxPacketSize: Int = DatagramSocket.MaxPacketSize, senders: Int = 1)(using
@@ -66,7 +66,7 @@ object unix:
       io: Io[UnixDatagrams],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): ConnectedDatagramSocket[UnixAddress]^{s} =
-    datagramClient(sockets = 1, maxPacketSize).connect(remote, local)
+    datagramClient(sockets = 1, maxPacketSize).open(remote, local)
 
   /** A client: what an application makes its connected sockets with, however many, which share buffers that are the
     * client's, freed when the scope ends. `sockets` of them can be open at once, each for packets of up to

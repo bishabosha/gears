@@ -57,7 +57,7 @@ sealed abstract class TlsClient:
   self: TlsClient^ =>
 
   private[tls] def securing[X^ >: {this}](connection: Connection^, serverName: String)(using
-      s: Scope.Of[X]^{connection, caps.any},
+      s: (Scope { type C = X })^{connection, caps.any},
       a: Async^
   ): SecureConnection^{s, connection, this}
 
@@ -85,7 +85,7 @@ object TlsClient:
       * }}}
       */
     def secure[X^ >: Y](connection: Connection^, serverName: String)(using
-        s: Scope.Of[X]^{connection, caps.any},
+        s: (Scope { type C = X })^{connection, caps.any},
         a: Async^
     ): SecureConnection^{s, connection, client} = client.securing[X](connection, serverName)
 
@@ -95,8 +95,8 @@ object TlsClient:
     def connect[X^ >: Y](host: String, port: Int)(using
         io: Io[IpStreams & Resolving],
         support: StreamApp.IoSupport
-    )(using s: Scope.Of[X]^, a: Async^): SecureConnection^{s, client} =
-      Scope.extending[{client}](client.securing[{X, s}](tcp.connect(host, port), host))
+    )(using s: (Scope { type C = X })^, a: Async^): SecureConnection^{s, client} =
+      Scope.extend[{client}](client.securing[{X, s}](tcp.connect(host, port), host))
 
     /** A connection as `connect(host, port)` makes it, whose socket opens with `options`, and which has `timeout` to be
       * made in, connected and secured: a server that takes the connection and then says nothing, or too little at a
@@ -110,8 +110,8 @@ object TlsClient:
     )(using
         io: Io[IpStreams & Resolving],
         support: StreamApp.IoSupport
-    )(using s: Scope.Of[X]^, a: Async^): SecureConnection^{s, client} =
-      Scope.extending[{client}]:
+    )(using s: (Scope { type C = X })^, a: Async^): SecureConnection^{s, client} =
+      Scope.extend[{client}]:
         val began = System.nanoTime()
         val plain = tcp.connect(host, port, options, timeout)
         plain.readUntil(began + timeout.toNanos)
@@ -125,7 +125,7 @@ sealed abstract class TlsServer:
 
   private[tls] def securing[X^ >: {this}](
       connection: Connection^
-  )(using s: Scope.Of[X]^{connection, caps.any}, a: Async^): SecureConnection^{s, connection, this}
+  )(using s: (Scope { type C = X })^{connection, caps.any}, a: Async^): SecureConnection^{s, connection, this}
 
 object TlsServer:
 
@@ -143,7 +143,7 @@ object TlsServer:
       */
     def secure[X^ >: Y](
         connection: Connection^
-    )(using s: Scope.Of[X]^{connection, caps.any}, a: Async^): SecureConnection^{s, connection, server} =
+    )(using s: (Scope { type C = X })^{connection, caps.any}, a: Async^): SecureConnection^{s, connection, server} =
       server.securing[X](connection)
 
 /** TLS over the streams' connections. What a client or a server is set up with is a `TlsContext`, made of PEM text the
@@ -172,7 +172,7 @@ object Tls:
       private val context: Context^{made} = made
       private val pool: Buffers^{opened} = opened
       private[tls] def securing[X^ >: {this}](connection: Connection^, serverName: String)(using
-          s: Scope.Of[X]^{connection, caps.any},
+          s: (Scope { type C = X })^{connection, caps.any},
           a: Async^
       ): SecureConnection^{s, connection, this} =
         require(serverName.nonEmpty, "A server has a name, or an address")
@@ -195,7 +195,7 @@ object Tls:
       private val context: Context^{made} = made
       private val pool: Buffers^{opened} = opened
       private[tls] def securing[X^ >: {this}](connection: Connection^)(using
-          s: Scope.Of[X]^{connection, caps.any},
+          s: (Scope { type C = X })^{connection, caps.any},
           a: Async^
       ): SecureConnection^{s, connection, this} =
         this.context.secure[X](connection, null, this.pool)

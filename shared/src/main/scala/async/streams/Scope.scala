@@ -3,7 +3,6 @@ package gears.async.streams
 import gears.async.Async
 import gears.async.CompletionGroup
 import gears.async.GearsCancellationException
-import gears.async.Semaphore
 import gears.async.uninterruptible
 
 import scala.util.control.NonFatal
@@ -72,13 +71,10 @@ sealed abstract class Scope private[Scope] (group: CompletionGroup) extends caps
     add(closing(made))
     made
 
-  /** A scope within this one, whose releases may use `X`: what this one's may, and this one, or less. */
-  private[Scope] def nested[X^ <: {C, this}](): Scope.Of[X]^{this} =
+  /** Such a scope, released by this one. */
+  private[Scope] def inner(): Inner^{this} =
     // Unchecked: made of nothing, and released by this scope.
-    unsafeAssumePure(new Scope.Of[X](CompletionGroup()))
-
-  /** One whose releases may use all of that. */
-  private[Scope] def inner(): Inner^{this} = nested[{C, this}]()
+    unsafeAssumePure(new Scope.Of[{C, this}](CompletionGroup()))
 
   /** What futures of this scope are spawned with: it has them over before it releases anything. */
   private[streams] def spawn(using a: Async^): Async.Spawn^{this, a} = Async.spawningIn(group)
@@ -141,6 +137,7 @@ object Scope:
 
   /** Runs `body` in an inner scope and transfers its resources to the outer scope on success. If `body` throws, the
     * inner scope is released immediately. For acquiring several resources atomically.
+    * The inner scope's releases may use what the outer one's may, and what was opened in the outer one.
     *
     * What the value is made of besides, from outside of `body`, may be said, and is worked out where it is not:
     * {{{
@@ -149,32 +146,7 @@ object Scope:
     *   Scope.open[{source}](new Decoded(source, reader)) // released before `reader`
     * }}}
     */
-  def extend[X^](using a: Async^)[A](body: (inner: Of[{}]^, own: Async^) ?=> A^{inner, X})(using
-      outer: Scope^
-  ): A^{outer, X} =
-    val own = outer.nested[{}]()
-    outer.opened[A, X](own.releasedIfFailing(own.during(body(using own))))(_ => own.close())
-
-  /** As `extend`, of what someone else may close before `outer` ends, by ending `group`, with the one permit of `turn`:
-    * whichever is second waits for the first. `over` is done once it is closed, or was not opened.
-    */
-  private[streams] def extendIn[X^](group: CompletionGroup, turn: Semaphore, over: () -> Unit)(using
-      a: Async^
-  )[A, B^](body: (inner: Of[X]^, own: Async^) ?->{B} A^{inner, X})(using outer: Scope^): A^{outer, X} =
-    val own = new Of[X](group)
-    outer.opened[A, X] {
-      try turn.withPermit(own.releasedIfFailing(own.during(body(using own))))
-      catch
-        case e: Throwable =>
-          over()
-          throw e
-    } { _ =>
-      try turn.withPermit(group.end())
-      finally over()
-    }
-
-  /** As `extend`, where `body` names what `outer`'s releases may use, for what it opens to be told. */
-  private[async] def extending[X^](using outer: Scope^, a: Async^)[A, B^](
+  def extend[X^](using outer: Scope^, a: Async^)[A, B^](
       body: (inner: outer.Inner^, own: Async^) ?->{B} A^{inner, X}
   ): A^{outer, X} =
     val own = outer.inner()

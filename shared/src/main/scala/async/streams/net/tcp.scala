@@ -52,7 +52,7 @@ object tcp:
       io: Io[IpStreams],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): Connection^{s} = Scope.extend:
-    client(connections = 1, bufferSize, options).connect(address)
+    client(connections = 1, bufferSize, options).open(address)
 
   /** One connection to `port` at `host`, a name or an address, of a client of its own: at whichever of the host's
     * addresses answers first (`StreamClient.connectFirst`). One that makes several, or sets the attempts' delay, makes
@@ -62,7 +62,8 @@ object tcp:
       io: Io[IpStreams & Resolving],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): Connection^{s} = Scope.extend:
-    client(connections = 1).connect(host, port)
+    client(connections = 1)
+      .openFirst(resolve(host, port), StreamClient.AttemptDelay, StreamClient.ConnectTimeout)
 
   /** One connection to `port` at `host`, as `connect(host, port)` makes it, that opens with `options`. */
   def connect(host: String, port: Int, options: SocketOptions)(using
@@ -82,7 +83,8 @@ object tcp:
       io: Io[IpStreams & Resolving],
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): Connection^{s} = Scope.extend:
-    client(connections = 1, options = options).connect(host, port, timeout = timeout)
+    client(connections = 1, options = options)
+      .openFirst(resolve(host, port), StreamClient.AttemptDelay, timeout)
 
   /** The addresses of `host`, a name or an address, at `port`, in the order they are to be tried (`candidates`). Fails
     * with an `IOException` if the name cannot be resolved.

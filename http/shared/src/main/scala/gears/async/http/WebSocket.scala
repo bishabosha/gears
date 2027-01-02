@@ -690,7 +690,7 @@ object WebSocket:
       headers: Seq[Header] = Nil,
       maxMessage: Int = MaxMessage,
       compress: Boolean = false
-  )(using s: Scope.Of[X]^, a: Async^): WebSocket^{s, client} =
+  )(using s: (Scope { type C = X })^, a: Async^): WebSocket^{s, client} =
     val colon = url.indexOf("://")
     val scheme = (if colon < 0 then "" else url.substring(0, colon).toLowerCase) match
       case "ws" | "http"   => "http"

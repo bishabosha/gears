@@ -18,8 +18,9 @@ def exchange(using Io[IpDatagrams & Fifos], StreamApp.IoSupport, Async^): Unit =
     println(size + server.receive().bytes.size)
     server.receives.take(1).through(server.sends).foreachDrop
     // An opener made of one: typed by the scope, and by the client it is of.
-    def paired()(using s: Scope^, a: Async^): Pair^{s, clients} =
-      Scope.extend(Pair(clients.connect(server.address), clients.connect(server.address)))
+    def paired[X^ >: {clients}]()(using s: Scope.Of[X]^, a: Async^): Pair^{s, clients} =
+      Scope.extend[{clients}]:
+        Pair(clients.connect[{X, s}](server.address), clients.connect[{X, s}](server.address))
     Scope { val pair = paired(); println(pair.first.peer) }
     println(Scope(fifo.reader("/tmp/fifo").read().fold(0)(_.size)))
 

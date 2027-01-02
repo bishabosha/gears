@@ -96,7 +96,7 @@ private[tls] abstract class EngineContext(using Opening^) extends Context:
 
   final def secure[X^ >: {this}](under: Connection^, serverName: String | Null, pool: Buffers^{X})(using
       io: Io[Interface],
-      s: Scope.Of[X]^,
+      s: (Scope { type C = X })^,
       a: Async^
   ): SecureConnection^{s, under, pool, this} =
     Secured.opened[X, {this, pool}](under, pool)(engine(serverName, _)(using _))

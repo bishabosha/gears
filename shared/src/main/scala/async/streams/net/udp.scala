@@ -48,7 +48,7 @@ object udp:
       support: StreamApp.IoSupport
   )(using s: Scope^, a: Async^): ConnectedDatagramSocket[IpSocketAddress]^{s} =
     Scope.extend:
-      client(sockets = 1, maxPacketSize).connect(remote, local)
+      client(sockets = 1, maxPacketSize).open(remote, local)
 
   /** A client: what an application makes its connected sockets with, however many, which share buffers that are the
     * client's, freed when the scope ends. `sockets` of them can be open at once, each for packets of up to

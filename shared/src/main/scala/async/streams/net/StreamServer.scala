@@ -33,14 +33,8 @@ sealed trait StreamServer:
   /** Where the server listens: with the port it got, if it asked for port 0. */
   def address: IpSocketAddress | UnixAddress
 
-  /** The next connection of the server's: accepted now, waiting for a client if none has connected, and closed when the
-    * scope it is accepted in ends. What clients connect while nobody accepts waits with the system. Any number of
-    * futures may accept at once: they take the connections in turn.
-    * {{{
-    * Scope(serve(server.accept())) // serves one client
-    * }}}
-    */
-  def accept()(using s: Scope^, a: Async^): Connection^{s, this}
+  /** As `accept`, in any scope: for who has it that the scope ends no later than the server's. */
+  private[net] def take()(using s: Scope^, a: Async^): Connection^{s, this}
 
   /** Listens no more, from here on: a client that connects then is refused, where it would have waited with the system
     * for an accept that was never to come. The connections that were accepted are not touched, nor what they read into;
@@ -59,7 +53,7 @@ sealed trait StreamServer:
   final def sessions[B, C^](
       serve: (c: Connection^) ->{C} Stream[B]^{c, C}
   ): Stream[Stream[B]^{this, C}]^{this, C} =
-    Stream(Stream.scoped(serve(accept()))).repeat
+    Stream(Stream.scoped(serve(take()))).repeat
 
   /** The server's work until `shutdown` is cancelled, and then what is left of it: no more connections are accepted
     * from there, those that wait to accept one end with none, and the streams of the connections that were accepted run
@@ -77,7 +71,7 @@ sealed trait StreamServer:
     val session: Stream[B]^{this, C} = Stream.scoped {
       // The accept alone is what the request stops. A connection accepted as it came is closed with the scope.
       val accepted =
-        try shutdown.interrupts(accept())
+        try shutdown.interrupts(take())
         // A server that is stopping may have stopped listening (`unlisten`) as this went to accept.
         catch case _: IOException if shutdown.isCancelled => None
       accepted match
@@ -87,6 +81,19 @@ sealed trait StreamServer:
     Stream(session).repeat.takeWhile(_ => !shutdown.isCancelled)
 
 object StreamServer:
+
+  extension [Y^](server: StreamServer^{Y})
+
+    /** The next connection of the server's: accepted now, waiting for a client if none has connected, and closed when
+      * the scope it is accepted in ends. What clients connect while nobody accepts waits with the system. Any number of
+      * futures may accept at once: they take the connections in turn.
+      * {{{
+      * Scope(serve(server.accept())) // serves one client
+      * }}}
+      * The scope is the server's or one within it, and is the one it is called in: the connection reads into the
+      * server's buffers, so it is closed before the server is.
+      */
+    def accept[X^ >: Y]()(using s: (Scope { type C = X })^, a: Async^): Connection^{s, server} = server.take()
 
   /** A server on the listener the op `listen` makes, given the slot the listener is put in, which is what differs
     * between one kind of stream socket and another: with buffers of its own for `connections` connections at once.
@@ -98,8 +105,8 @@ object StreamServer:
       connections: Int,
       bufferSize: Int
   )(listen: Slot[io.ops.Listener] -> io.Op)(using s: Scope^, a: Async^): StreamServer^{s} = Scope.extend:
-    // First, so freed last: once the listener is closed and no connection holds a buffer of them. A connection holds one
-    // for each direction.
+    // First, so freed last: once the listener is closed and no connection holds a buffer of them. A connection holds
+    // one for each direction.
     val pool = Buffers.open(bufferSize, sets = connections, perSet = 2)(support.buffers())
     // Whether it still listens, and where it did when it stopped: both the turn's. It is closed when the server is told
     // to listen no more, or else with the scope.
@@ -179,7 +186,7 @@ object StreamServer:
             listening = false
             // Whoever is cancelled as they ask for it has it closed all the same: it is the only one who will.
             uninterruptible(io.perform(io.ops.close(listener)))
-      def accept()(using s: Scope^, a: Async^): Connection^{s, this} = Connection.opened(buffers)(next())
+      private[net] def take()(using s: Scope^, a: Async^): Connection^{s, this} = Connection.opened(buffers)(next())
 
   /** What an accept of a server that was told to listen no more fails with. */
   private final class ListensNoMore extends IOException("The server listens no more")

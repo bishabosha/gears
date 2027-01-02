@@ -207,7 +207,7 @@ object Pool:
   )[C^ <: {caps.any.only[caps.SharedCapability]}, X^ >: C](
       open: K ->{C} (s: Scope.Of[C]^, a: Async^) ?->{C} R^{s, C}
   )(using
-      s: Scope.Of[X]^,
+      s: (Scope { type C = X })^,
       a: Async^
   ): Pool[K, R]^{s, C} = trusted(idle, kept, capacity)(open)
 

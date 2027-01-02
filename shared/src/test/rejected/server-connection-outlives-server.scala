@@ -3,12 +3,11 @@
 import language.experimental.captureChecking
 
 import gears.async.*
-import gears.async.io.IpSocketAddress
-import gears.async.streams.Scope
-import gears.async.streams.net.{StreamClient, StreamServer}
+import gears.async.io.*
+import gears.async.streams.{Scope, StreamApp}
+import gears.async.streams.net.{tcp, udp}
 
-def outer(serve: (s: Scope^) => Async^ ?=> StreamServer^{s})(using Async^): Unit =
-  Scope { (outer: Scope^, _: Async.Spawn^) ?=>
-    val connection = Scope { (inner: Scope^, _: Async.Spawn^) ?=> serve(inner).accept()(using outer) }
+def served(at: IpSocketAddress)(using Io[IpStreams], StreamApp.IoSupport, Async^): Unit =
+  Scope:
+    val connection = Scope(tcp.bind(at).accept())
     connection.readOrNull(): Unit
-  }

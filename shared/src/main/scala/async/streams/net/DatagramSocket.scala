@@ -85,13 +85,24 @@ trait ConnectedDatagramSocket[Address]:
   */
 sealed trait DatagramClient[Address]:
 
-  /** A socket connected to `remote`, bound to `local` if given, else as the system chooses. It is closed when the scope
-    * ends, and its buffers are another's to use.
-    */
-  def connect(remote: Address, local: Address | Null = null)(using
+  /** As `connect`, in any scope: for who has it that the scope ends no later than the client's. */
+  private[net] def open(remote: Address, local: Address | Null)(using
       s: Scope^,
       a: Async^
   ): ConnectedDatagramSocket[Address]^{s, this}
+
+object DatagramClient:
+
+  extension [Address, Y^](client: DatagramClient[Address]^{Y})
+
+    /** A socket connected to `remote`, bound to `local` if given, else as the system chooses. It is closed when the
+      * scope ends, and its buffers are another's to use. The scope is the client's or one within it, and is the one it
+      * is called in: the socket receives into the client's buffers, so it is closed before the client is.
+      */
+    def connect[X^ >: Y](remote: Address, local: Address | Null = null)(using
+        s: (Scope { type C = X })^,
+        a: Async^
+    ): ConnectedDatagramSocket[Address]^{s, client} = client.open(remote, local)
 
 private[net] object DatagramSocket:
 
@@ -124,15 +135,15 @@ private[net] object DatagramSocket:
     val shared = pool(sockets, maxPacketSize)
     // A socket holds one buffer, to receive into, and borrows another for each packet it sends. So how many are open is
     // counted: with a buffer for each of the pool's, none would be left that any of them could send from.
-    val open = Semaphore(sockets)
+    val room = Semaphore(sockets)
     new DatagramClient[Address]:
       private val buffers: Buffers^{shared} = shared
-      def connect(remote: Address, local: Address | Null)(using
+      private[net] def open(remote: Address, local: Address | Null)(using
           s: Scope^,
           a: Async^
       ): ConnectedDatagramSocket[Address]^{s, this} =
-        Scope.extend:
-          Scope.bracket(open.acquire())(_.release()): Unit
+        Scope.extend[{this}]:
+          Scope.bracket(room.acquire())(_.release()): Unit
           connecting(this.buffers, remote, local)
 
   /** What both kinds of socket are made of: the socket, opened by `open` and closed by `close`, and one of a pool's
@@ -188,7 +199,7 @@ private[net] object DatagramSocket:
       receiveOp: (H^, ByteBuffer^, Slot[Address]) -> io.Op,
       sendOp: (H^, ByteBuffer^, Address) -> io.Op
   )(using s: Scope^, a: Async^): DatagramSocket[Address]^{s, buffers} =
-    buffers.extend:
+    Scope.extend:
       val its = parts(buffers)(open, close)
       val sender = Slot[Address]() // each packet's, written alongside the packet
       val receiveNext = its.receiver(receiveOp(its.socket, _, sender))
@@ -211,7 +222,7 @@ private[net] object DatagramSocket:
       receiveOp: (H^, ByteBuffer^) -> io.Op,
       sendOp: (H^, ByteBuffer^) -> io.Op
   )(using s: Scope^, a: Async^): ConnectedDatagramSocket[Address]^{s, buffers} =
-    buffers.extend:
+    Scope.extend:
       val its = parts(buffers)(open, close)
       val receiveNext = its.receiver(receiveOp(its.socket, _))
       new ConnectedDatagramSocket[Address]:

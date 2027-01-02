@@ -21,6 +21,6 @@ private[tls] abstract class Context(using Opening^) extends Resource:
     */
   def secure[X^ >: {this}](under: Connection^, serverName: String | Null, pool: Buffers^{X})(using
       io: Io[Interface],
-      s: Scope.Of[X]^,
+      s: (Scope { type C = X })^,
       a: Async^
   ): SecureConnection^{s, under, pool, this}
