@@ -310,6 +310,21 @@ def linkedDemos(linked: Def.Initialize[Task[File]]) =
     Seq(out)
   }.taskValue
 
+// Gears' streams and Ox's flows, each as the other (`streams-ox`): for the platforms Ox is on, which have threads.
+lazy val streamsOx =
+  crossProject(JVMPlatform, NativePlatform)
+    .crossType(CrossType.Pure)
+    .in(file("streams-ox"))
+    .settings(
+      name := "gears-streams-ox",
+      publish / skip := true,
+      libraryDependencies ++= Seq("com.softwaremill.ox" %% "core" % "1.1.2", munit % Test),
+      testFrameworks += MUnitFramework
+    )
+    .jvmSettings(scalacOptions += "-release:21", Test / fork := true)
+    .nativeSettings(nativeConfig ~= { _.withMultithreading(true) })
+    .dependsOn(root)
+
 // The bench: scenarios over every capability (`io-bench/shared`), run over this branch's backends, the JVM's
 // (`ioCapBenchJVM/run`) and the native one (`ioCapBenchNative/nativeLink`), and by `io-bench/compare` over another branch's too.
 // With `SCALA_NATIVE_NIGHTLY=1` the native one is linked with a Scala Native nightly (see project/plugins.sbt).
