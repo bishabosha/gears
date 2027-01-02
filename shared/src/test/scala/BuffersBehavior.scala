@@ -158,7 +158,7 @@ class BuffersBehavior extends munit.FunSuite {
         val ended = scala.util.Try(Scope {
           Scope.defer { order.add("freed"): Unit }
           val set = pool().hold()(using longer)
-          set.stoppedBy { order.add("stopped"): Unit }
+          set.closedBy(using longer) { order.add("stopped"): Unit }
           assertEquals(set(0).capacity, 16)
           stray = set
         })
@@ -180,7 +180,7 @@ class BuffersBehavior extends munit.FunSuite {
           for at <- 1 to 3 do
             own
               .hold()(using longer)
-              .stoppedBy:
+              .closedBy(using longer):
                 order.add("stopped")
                 if at == 2 then throw new java.io.IOException("not this one")
         })
@@ -197,7 +197,7 @@ class BuffersBehavior extends munit.FunSuite {
         var stray: Buffers.Set | Null = null
         val ended = scala.util.Try(Scope { stray = pool().hold()(using longer) })
         assert(ended.failed.toOption.exists(_.isInstanceOf[IllegalStateException]), s"the pool's end: $ended")
-        val late = scala.util.Try(stray.nn.stoppedBy(()))
+        val late = scala.util.Try(stray.nn.closedBy(()))
         assert(late.failed.toOption.exists(_.isInstanceOf[java.io.IOException]), s"late: $late")
       }
   }

@@ -13,7 +13,6 @@ import gears.async.streams.StreamApp
 import gears.async.streams.made
 
 import java.nio.ByteBuffer
-import java.util.concurrent.atomic.AtomicBoolean
 
 import language.experimental.captureChecking
 
@@ -187,14 +186,11 @@ private[net] object DatagramSocket:
     // The buffer first, so that it is given back after the socket is closed, and what was receiving has failed.
     val set = buffers.hold()
     val receivers = Semaphore(1)
-    val closing = Semaphore(1) // it is closed once: by its scope, or by its buffers if they end first
-    val closed = AtomicBoolean(false)
-    def shut(socket: H^)(using Async^): Unit = closing.withPermit:
-      if closed.compareAndSet(false, true) then
-        try io.perform(close(socket))
-        finally receivers.withPermit(()) // what still receives has failed, and is done with the buffer
-    val socket = Scope.bracket(made(open))(shut)
-    set.stoppedBy(shut(socket)) // its buffers ending first is a mistake: it is closed, and not waited for
+    val socket = made(open)
+    // Once: by its scope, or by its buffers, if they end first.
+    set.closedBy:
+      try io.perform(close(socket))
+      finally receivers.joinAll() // what still receives has failed, and is done with the buffer
     Parts(socket, set, buffers, receivers)
 
   /** A bound socket, of the ops that differ between one kind of datagram socket and another. */

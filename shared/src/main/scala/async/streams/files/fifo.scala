@@ -28,7 +28,7 @@ object fifo:
     val pool = Buffers.open(bufferSize, sets = 1, perSet = 1)(support.buffers()) // first, so that it is freed last
     val set = pool.hold()
     val reads = Semaphore(1)
-    Scope.defer(reads.withPermit(())) // whatever still reads fails as the end is closed, and is waited for
+    Scope.defer(reads.joinAll()) // whatever still reads fails as the end is closed, and is waited for
     val end = handle[io.ops.Readable](io.ops.openFifoForReading(path, _), io.ops.close(_))
     ByteSource.reading(end, set, at = 0, reads, endsOnce = false)
 
@@ -42,6 +42,6 @@ object fifo:
     val pool = Buffers.open(bufferSize, sets = 1, perSet = 1)(support.buffers())
     val set = pool.hold()
     val writes = Semaphore(1)
-    Scope.defer(writes.withPermit(())) // as for a reader
+    Scope.defer(writes.joinAll()) // as for a reader
     val end = handle[io.ops.Writable](io.ops.openFifoForWriting(path, _), io.ops.close(_))
     ByteSink.writing(end, set, at = 0, writes)

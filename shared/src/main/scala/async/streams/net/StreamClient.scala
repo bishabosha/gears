@@ -53,8 +53,8 @@ object StreamClient:
       *
       * The scope is the client's or one within it, and is the one it is called in: the connection reads into the
       * client's buffers, so it is closed before the client is. Where captures are not checked, and it is not, the
-      * client closes it as it ends, with a reset, and its own end fails with an `IllegalStateException`. A method that
-      * is given both says so:
+      * client closes it as it ends, and its own end fails with an `IllegalStateException`. A method that is given both
+      * says so:
       * {{{
       * def dial[X^](client: StreamClient[IpSocketAddress]^{X})(using s: Scope.Of[X]^, a: Async^) =
       *   client.connect(address) // a Connection^{s, client}

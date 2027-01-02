@@ -17,7 +17,6 @@ import gears.async.streams.acquireWithin
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.TimeoutException
 import scala.concurrent.duration.*
@@ -106,28 +105,22 @@ object Connection:
       // for each direction: an op is of one buffer, and each direction has one op.
       val set = buffers.hold()
       val opened = open
-      val closing = Semaphore(1) // it is closed once: by its scope, or by its buffers if they end first
-      val closed = AtomicBoolean(false)
-      def close(sock: io.ops.Connection^)(using Async^): Unit = closing.withPermit:
-        if closed.compareAndSet(false, true) then
-          try
-            leaving.get() match
-              case 0 => closeGracefully(sock, reads)
-              case 1 => io.perform(io.ops.close(sock))
-              case _ =>
-                try io.ops.resetOnClose(sock)
-                catch case _: IOException => () // gone already: closed all the same
-                io.perform(io.ops.close(sock))
-          finally
-            // What still reads or writes, and does not end with the scope, has failed, and is done with the buffers.
-            reads.withPermit(())
-            writes.withPermit(())
-      val sock = Scope.bracket(opened)(close)
+      val sock = opened
+      // Once: by its scope, or by its buffers, if they end first.
+      set.closedBy:
+        try
+          leaving.get() match
+            case 0 => closeGracefully(sock, reads)
+            case 1 => io.perform(io.ops.close(sock))
+            case _ =>
+              try io.ops.resetOnClose(sock)
+              catch case _: IOException => () // gone already: closed all the same
+              io.perform(io.ops.close(sock))
+        finally
+          // What still reads or writes, and does not end with the scope, has failed, and is done with the buffers.
+          reads.joinAll()
+          writes.joinAll()
       def leave(how: Int): Unit = leaving.accumulateAndGet(how, math.max(_, _)): Unit
-      // Its buffers ending first is a mistake: it is cut, as what reads or writes still is not to be waited for.
-      set.stoppedBy:
-        leave(2)
-        close(sock)
       val reader = ByteSource.reading(sock, set, at = 0, reads, endsOnce = true)
       val writer = ByteSink.writing(sock, set, at = 1, writes)
 

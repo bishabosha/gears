@@ -6,6 +6,7 @@ import gears.async.io.ClosedChannelException
 
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.jdk.CollectionConverters.*
 import scala.language.experimental.captureChecking
 import scala.language.experimental.separationChecking
@@ -65,8 +66,7 @@ private[async] sealed abstract class Buffers private (val bufferSize: Int, val s
         None
       catch case e: Exception => Some(e)
       finally Buffers.giveBack(free, held, set)
-    val all = IndexedSeq.fill(sets)(permits.acquire())
-    all.foreach(_.release())
+    permits.joinAll()
     if left.nonEmpty then
       val mistake = new IllegalStateException(
         s"${left.size} of these buffers' sets were held still as the buffers ended, by what was opened in a scope " +
@@ -144,6 +144,18 @@ private[async] object Buffers:
     def stoppedBy(stop: Async^ ?=> Unit): Unit = synchronized:
       if over then throw new ClosedChannelException
       this.stop = unsafeAssumePure((a: Async^) => stop(using a))
+
+    /** Has whatever reads into these buffers and writes from them closed by `close`, once: when the scope ends, or
+      * when the pool does, if that is first, which is a mistake (`Buffers.end`). Whoever asks second waits for the
+      * first. `close` returns once no read or write is under way, and none begins. Fails with an `IOException` if the
+      * pool has ended already, and the scope then closes it.
+      */
+    def closedBy(using s: Scope^, a: Async^)(close: s.Deferred): Unit =
+      val turn = Semaphore(1)
+      val closed = AtomicBoolean(false)
+      val once: s.Deferred = turn.withPermit(if closed.compareAndSet(false, true) then close)
+      Scope.defer(once)
+      stoppedBy(once)
 
     /** The pool has ended: whatever uses the buffers is stopped. */
     private[Buffers] def stopped()(using Async^): Unit =

@@ -233,7 +233,7 @@ private[tls] final class Secured(engine: Engine^, under: Connection^)(using io: 
         // Whoever still sends does not end with the scope: it is stopped, and by its turn's end has done with the
         // engine's buffers.
         over.cancel()
-        sending.withPermit(())
+        sending.joinAll()
 
   /** For the tests: has the engine do `what`, which nothing of a connection's asks of it, and sends what comes of it.
     */
