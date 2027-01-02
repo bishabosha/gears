@@ -65,6 +65,17 @@ object Future:
     def addListener(k: Listener[Try[T]]): Unit = synchronized:
       waiting += k
 
+    // Whether it has completed is found out with its monitor held, and the listener is told with it let go: a
+    // listener that is told may ask for other locks, and for the monitors of other sources, as that of a race does.
+    // Nothing is asked for with this monitor held, so that it is one that may be waited for with any other.
+    override def onComplete(k: Listener[Try[T]]): Unit =
+      val completed = synchronized:
+        if hasCompleted then true
+        else
+          waiting += k
+          false
+      if completed then k.completeNow(result, this): Unit
+
     def dropListener(k: Listener[Try[T]]): Unit = synchronized:
       waiting -= k
 
@@ -76,9 +87,13 @@ object Future:
     override def link(group: CompletionGroup): this.type =
       // though hasCompleted is accessible without "synchronized",
       // we want it not to be run while the future was trying to complete.
-      synchronized:
-        if !hasCompleted || group == CompletionGroup.Unlinked then super.link(group)
-        else this
+      val late = synchronized:
+        if !hasCompleted || group == CompletionGroup.Unlinked then linkOnly(group)
+        else false
+      // A group that was cancelled already cancels what joins it: with the monitor let go, since cancelling goes on to
+      // whatever this future has begun.
+      if late then cancel()
+      this
 
     /** Sets the cancellation state and returns `true` if the future has not been completed and cancelled before. */
     protected final def setCancelled(): Boolean =
@@ -117,7 +132,7 @@ object Future:
     private var innerGroup: CompletionGroup = CompletionGroup()
 
     private def checkCancellation(): Unit =
-      if cancelRequest.get() then throw new CancellationException()
+      if cancelRequest.get() then throw new GearsCancellationException()
 
     private class FutureAsync(val group: CompletionGroup)(using label: ac.support.Label[Unit])
         extends Async(using ac.support, ac.scheduler):
@@ -144,9 +159,13 @@ object Future:
         // == Cancellable, to be registered with Async's CompletionGroup (see apply)
         def cancel(): Unit =
           cancelRequest = true // set before tryLock -> other thread will see after releasing lock (if I fail)
-          if numberedLock.tryLock() && state == stateUnused
-          then // if lock is held -> will handle cancellation in complete or release
-            cancelLocked()
+          if numberedLock.tryLock() then
+            // if lock is held -> will handle cancellation in complete or release
+            if state == stateUnused then cancelLocked()
+            else
+              // Taken, and nothing to do with it: completed or cancelled already, or held by this very thread, which
+              // looks at `cancelRequest` as it lets go. It is given back, or whoever next asks for it waits for ever.
+              numberedLock.unlock()
 
         private def cancelLocked(): Unit =
           val cancelledNow =
@@ -186,10 +205,12 @@ object Future:
         val lock: Listener.ListenerLock | Null = this
         def complete(data: T, source: Async.Source[T]): Unit =
           // might have missed the cancelled -> but we ignore it -> still cancelled = false
-          ac.support.resumeAsync(sus.asInstanceOf[ac.support.Suspension[T | Null, Unit]])(data)
-          sus = null
-          state = stateDone
-          numberedLock.unlock()
+          try ac.support.resumeAsync(sus.asInstanceOf[ac.support.Suspension[T | Null, Unit]])(data)
+          finally
+            // Whatever resuming made of it: the lock is not kept.
+            sus = null
+            state = stateDone
+            numberedLock.unlock()
 
         inline def cancelled = state == stateCancelled
       end AwaitListener
@@ -203,7 +224,7 @@ object Future:
       /** Await a source first by polling it, and, if that fails, by suspending in a onComplete call.
         */
       override def await[U](src: Async.Source[U]): U =
-        if group.isCancelled then throw new CancellationException()
+        if group.isCancelled then throw new GearsCancellationException()
 
         src
           .poll()
@@ -211,7 +232,7 @@ object Future:
             val listener = AwaitListener[U](src)
             val res = ac.support.suspend(listener) // linking and src.onComplete happen in listener
             listener.unlink()
-            if listener.cancelled then throw CancellationException()
+            if listener.cancelled then throw new GearsCancellationException()
             else
               res.asInstanceOf[U] // not cancelled -> result from Source -> type U (not U | Null, still could be null)
 
@@ -221,13 +242,17 @@ object Future:
 
     link()
     ac.support.scheduleBoundary:
-      val result = Async.withNewCompletionGroup(innerGroup)(Try({
-        val r = body
-        checkCancellation()
-        r
-      }).recoverWith { case _: InterruptedException | _: CancellationException =>
-        Failure(new CancellationException())
-      })(using FutureAsync(CompletionGroup.Unlinked))
+      val result: Try[T] = Async.withNewCompletionGroup(innerGroup) {
+        // not `Try(...)`: it leaves an `InterruptedException` to be thrown, as it is not `NonFatal`, and the future
+        // would never complete.
+        try
+          val r = body
+          checkCancellation()
+          Success(r)
+        catch
+          case _: InterruptedException | _: CancellationException => Failure(new GearsCancellationException())
+          case NonFatal(e)                                        => Failure(e)
+      }(using FutureAsync(CompletionGroup.Unlinked))
       complete(result)
 
   end RunnableFuture
@@ -328,7 +353,7 @@ object Future:
     def apply[T](): Promise[T] =
       new CoreFuture[T] with Promise[T]:
         override def cancel(): Unit =
-          if setCancelled() then complete(Failure(new CancellationException()))
+          if setCancelled() then complete(Failure(new GearsCancellationException()))
 
         /** Define the result value of `future`. However, if `future` was cancelled in the meantime complete with a
           * `CancellationException` failure instead.
@@ -347,7 +372,7 @@ object Future:
     def reject(exc: Throwable): Unit = complete(Failure(exc))
 
     /** Complete the future with a [[CancellationException]] */
-    def rejectAsCancelled(): Unit = complete(Failure(new CancellationException()))
+    def rejectAsCancelled(): Unit = complete(Failure(new GearsCancellationException()))
 
     /** Complete the future with the result, be it Success or Failure */
     def complete(result: Try[T]): Unit
@@ -592,10 +617,10 @@ def uninterruptible[T](body: Async ?=> T)(using ac: Async): T =
   val r =
     try
       val group = CompletionGroup()
-      Async.withNewCompletionGroup(group)(body)
+      Async.withNewCompletionGroup(group)(body)(using ac.uninterrupted)
     finally tracker.unlink()
 
-  if tracker.isCancelled then throw new CancellationException()
+  if tracker.isCancelled then throw new GearsCancellationException()
   r
 
 /** Link `cancellable` to the completion group of the current [[Async]] context during `fn`.

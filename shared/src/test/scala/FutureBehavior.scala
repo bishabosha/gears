@@ -89,7 +89,8 @@ class FutureBehavior extends munit.FunSuite {
       val fail1 = Future.now(Failure(error))
       val succeed = Future.now(Success(13))
 
-      assert(Set(10, 20).contains(Future { 10 }.or(Future { 20 }).await))
+      val held1 = Set(10, 20).contains(Future { 10 }.or(Future { 20 }).await)
+      assert(held1)
       assertEquals(fail.or(succeed).await, 13)
       assertEquals(succeed.or(fail).await, 13)
       assertEquals(fail.or(fail1).awaitResult, Failure(error))
@@ -271,6 +272,20 @@ class FutureBehavior extends munit.FunSuite {
       assertEquals(exceptionSet.size, 1)
   }
 
+  test("a cancelled future fails with gears' own CancellationException, which has no stack trace unless asked for") {
+    Async.fromSync:
+      val running = Future { sleep(10_000); 1 }
+      val promised = Future.Promise[Int]()
+      running.cancel()
+      promised.asFuture.cancel()
+      for future <- List(running, promised.asFuture) do
+        future.awaitResult match
+          case Failure(e: GearsCancellationException) =>
+            assert(e.isInstanceOf[CancellationException])
+            assertEquals(e.getStackTrace.nonEmpty, GearsCancellationException.debugTraces)
+          case other => fail(s"not cancelled by gears: $other")
+  }
+
   test("noninterruptible future immediate return") {
     Async.fromSync:
       for (i <- -5 to 5)
@@ -419,11 +434,13 @@ class FutureBehavior extends munit.FunSuite {
     Async.fromSync:
       val range = (0 to 10)
       def futs = range.map(i => Future { sleep(i * 100); i })
-      assert(range contains futs.awaitFirst)
+      val held2 = range contains futs.awaitFirst
+      assert(held2)
 
       val exc = new Exception("a")
       def futsWithFail = futs ++ Seq(Future { throw exc })
-      assert(range contains futsWithFail.awaitFirst)
+      val held3 = range contains futsWithFail.awaitFirst
+      assert(held3)
 
       val excs = range.map(i => new Exception(i.toString()))
       def futsAllFail = range.zip(excs).map((i, exc) => Future { sleep(i * 100); throw exc })
@@ -431,7 +448,8 @@ class FutureBehavior extends munit.FunSuite {
 
       var lastFutureFinished = false
       def futsWithSleepy = futsWithFail ++ Seq(Future { sleep(200000); lastFutureFinished = true; 0 })
-      assert(range contains futsWithSleepy.awaitFirst)
+      val held4 = range contains futsWithSleepy.awaitFirst
+      assert(held4)
       assert(!lastFutureFinished)
   }
 

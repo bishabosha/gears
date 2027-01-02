@@ -44,6 +44,36 @@ class Semaphore(initialValue: Int) extends Async.Source[Semaphore.Guard]:
   inline def acquire()(using Async): Semaphore.Guard =
     this.awaitResult // do not short-circuit because cancellation should be considered first
 
+  /** Runs `body` with a grant, which is returned when `body` completes or throws. Waits until one is available.
+    * {{{
+    * val writing = Semaphore(1)
+    * writing.withPermit:
+    *   connection.write(frame) // one at a time
+    * }}}
+    */
+  inline def withPermit[T](inline body: T)(using Async): T =
+    val permit = acquire()
+    try body
+    finally permit.release()
+
+  /** Waits until no grant is out, so that whoever held one has returned it, and takes none. One that comes for a grant
+    * afterwards is given it. If the caller is cancelled while it waits, it has taken none either.
+    * {{{
+    * close(socket) // whoever reads now fails
+    * reading.joinAll() // and has done so
+    * }}}
+    */
+  def joinAll()(using Async): Unit =
+    if initialValue == 1 then acquire().release() // a lock, as most are: nothing to keep count of
+    else if initialValue == 2 then
+      val first = acquire()
+      try acquire().release()
+      finally first.release()
+    else if initialValue > 0 then
+      var held = List.empty[Semaphore.Guard]
+      try for _ <- 1 to initialValue do held = acquire() :: held
+      finally held.foreach(_.release())
+
   private object guard extends Semaphore.Guard:
     /** Increase the number of grants available to this semaphore, possibly waking up a waiting [[acquire]].
       */
